@@ -23,8 +23,9 @@
 //!   promote mixed operands to `f64` — identical to `icmp`/`fcmp`.
 //! - `rt_eq` on `(Long, Long)` is `i64` equality.  Other operand types keep
 //!   the boxed call (`Value` equality has cross-variant rules).
-//! - `rt_div` truncates `(Long, Long)` and yields nil for division by zero —
-//!   not expressible unboxed, so only all-`Double` `Div` becomes `fdiv`.
+//! - Exact division can return a Ratio or BigInt and can throw on zero.
+//!   Two `Double` operands always produce an IEEE 754 double, so that
+//!   case can use an unboxed `fdiv`.
 //!   `Rem` and `Mod` stay boxed for every operand representation; in
 //!   particular, `Mod` must retain divisor-sign semantics for negative longs.
 //! - Truthiness of an unboxed long/double is constant `true` (every number is
@@ -151,8 +152,8 @@ pub fn infer(func: &IrFunction, specs: &[Repr]) -> HashMap<VarId, Repr> {
                             KnownFn::UncheckedAdd
                             | KnownFn::UncheckedSub
                             | KnownFn::UncheckedMul => unchecked_arith_result(a, b),
-                            // Long/Long division truncates and nil-guards; only
-                            // the all-double case is expressible unboxed.
+                            // IEEE 754 division for two doubles includes
+                            // division by zero, infinities and NaN.
                             KnownFn::Div => match (a, b) {
                                 (Some(Repr::Double), Some(Repr::Double)) => Some(Repr::Double),
                                 (None, _) | (_, None) => None,

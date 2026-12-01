@@ -2583,17 +2583,23 @@ pub fn builtin_mul(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_div(args: &[Value]) -> ValueResult<Value> {
-    if args.is_empty() {
-        return Err(ValueError::ArityError {
-            name: "/".into(),
-            expected: "1+".into(),
-            got: 0,
-        });
-    }
-    if args.len() == 1 {
-        // (/ x) => 1/x — produce a ratio for integers
-        return builtin_div(&[Value::Long(1), args[0].clone()]);
+/// Core `/` semantics shared by the evaluator, IR interpreter and native bridge.
+pub fn builtin_div(args: &[Value]) -> ValueResult<Value> {
+    match args {
+        [] => {
+            return Err(ValueError::ArityError {
+                name: "/".into(),
+                expected: "1+".into(),
+                got: 0,
+            });
+        }
+        [arg] => return builtin_div(&[Value::Long(1), arg.clone()]),
+        // Only an exact quotient that fits in a Long can skip ratio arithmetic.
+        // checked_rem also excludes a zero divisor and Long::MIN / -1.
+        [Value::Long(a), Value::Long(b)] if a.checked_rem(*b) == Some(0) => {
+            return Ok(Value::Long(a / b));
+        }
+        _ => {}
     }
     let cat = widest_category(args)?;
     match cat {
@@ -4405,17 +4411,22 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
-    let raw = numeric_as_i64(&args[1])?;
-    let default = args.get(2).cloned();
-    if matches!(args[0].unwrap_meta(), Value::Nil) {
-        return Ok(default.unwrap_or(Value::Nil));
+    nth(&args[0], &args[1], args.get(2))
+}
+
+/// Core `nth` semantics for two arguments or an explicit not-found default.
+pub fn nth(coll: &Value, index: &Value, default: Option<&Value>) -> ValueResult<Value> {
+    let raw = numeric_as_i64(index)?;
+    let coll = coll.unwrap_meta();
+    if matches!(coll, Value::Nil) {
+        return Ok(default.cloned().unwrap_or(Value::Nil));
     }
     // A negative index is always out of range.  Handle it before the `as usize`
     // cast so the seq paths below don't walk a (possibly infinite) lazy seq up
     // to usize::MAX.  Matches Clojure: throw, or return the not-found default.
     if raw < 0 {
         return match default {
-            Some(d) => Ok(d),
+            Some(d) => Ok(d.clone()),
             None => Err(ValueError::IndexOutOfBounds {
                 idx: raw as usize,
                 count: 0,
@@ -4423,40 +4434,31 @@ fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
         };
     }
     let idx = raw as usize;
-    match &args[0].unwrap_meta() {
+    match coll {
         Value::LazySeq(_) | Value::Cons(_) => {
-            let mut iter = ValueIter::new(args[0].clone());
+            let mut iter = ValueIter::new(coll.clone());
             let result = iter.nth(idx);
             if let Some(err) = iter.take_error() {
                 return Err(err);
             }
-            nth_or_not_found(result, default.as_ref(), idx, idx + 1)
+            nth_or_not_found(result, default, idx, idx + 1)
         }
         Value::List(l) => nth_or_not_found(
             l.get().iter().nth(idx).cloned(),
-            default.as_ref(),
+            default,
             idx,
             l.get().count(),
         ),
         Value::Vector(v) => {
-            if idx >= v.get().count() && default.is_none() {
-                Err(ValueError::IndexOutOfBounds {
-                    idx,
-                    count: v.get().count(),
-                })
-            } else {
-                Ok(v.get().nth(idx).cloned().or(default).unwrap_or(Value::Nil))
-            }
+            nth_or_not_found(v.get().nth(idx).cloned(), default, idx, v.get().count())
         }
         Value::TransientVector(v) => {
-            nth_or_not_found(v.get().get(idx), default.as_ref(), idx, v.get().count())
+            nth_or_not_found(v.get().get(idx), default, idx, v.get().count())
         }
-        Value::Str(s) => nth_or_not_found(
-            s.get().chars().nth(idx).map(Value::Char),
-            default.as_ref(),
-            idx,
-            s.get().chars().count(),
-        ),
+        Value::Str(s) => match s.get().chars().nth(idx) {
+            Some(c) => Ok(Value::Char(c)),
+            None => nth_or_not_found(None, default, idx, s.get().chars().count()),
+        },
         Value::Matcher(m) => {
             let capture = m
                 .get()
@@ -4467,7 +4469,7 @@ fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
                 Some(group) => Value::string(group.clone()),
                 None => Value::Nil,
             });
-            nth_or_not_found(result, default.as_ref(), idx, count)
+            nth_or_not_found(result, default, idx, count)
         }
         Value::ObjectArray(_)
         | Value::BooleanArray(_)
@@ -4478,13 +4480,8 @@ fn builtin_nth(args: &[Value]) -> ValueResult<Value> {
         | Value::CharArray(_)
         | Value::FloatArray(_)
         | Value::DoubleArray(_) => {
-            let values = value_to_seq(args[0].unwrap_meta())?;
-            nth_or_not_found(
-                values.get(idx).cloned(),
-                default.as_ref(),
-                idx,
-                values.len(),
-            )
+            let values = value_to_seq(coll)?;
+            nth_or_not_found(values.get(idx).cloned(), default, idx, values.len())
         }
         v => Err(ValueError::WrongType {
             expected: "sequential",

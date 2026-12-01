@@ -211,8 +211,10 @@ fn test_arithmetic() {
 (println (- 10 4))
 (println (* 6 7))
 (println (/ 15 3))
+(println (/ 3 2))
+(println (try (/ 1 0) (catch Exception e (ex-message e))))
 "#,
-        "5\n6\n42\n5",
+        "5\n6\n42\n5\n3/2\ndivide by zero",
     );
 }
 
@@ -553,9 +555,10 @@ fn test_vector_ops() {
   (println (count v))
   (println (nth v 0))
   (println (nth v 2))
+  (println (try (nth v 3) (catch Exception e (ex-message e))))
   (println (conj v 4)))
 "#,
-        "3\n1\n3\n[1 2 3 4]",
+        "3\n1\n3\nindex out of bounds: 3 >= 3\n[1 2 3 4]",
     );
 }
 
