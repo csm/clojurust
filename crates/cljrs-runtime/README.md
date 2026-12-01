@@ -121,6 +121,8 @@ tests/
                                      built-in kinds
   bigdecimal_hash.rs               — `1M`/`1.0M`: equal decimals hash equally; map/set
                                      lookup, assoc, dissoc before and after growth (#512)
+  value_laws.rs                    — deterministic and generated value equality, hashing,
+                                     collection updates and sorted comparison laws (#519)
   closure_body_sharing.rs          — re-evaluating a `fn` literal shares its body
                                      `Arc` across instances while captures, arity ids
                                      and `::kw` param resolution stay per instance, and
