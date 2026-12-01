@@ -508,7 +508,7 @@ fn signal_error(error: cljrs_value::ValueError) -> *const Value {
         ValueError::Cancelled => ResourceError::Cancelled,
         ValueError::MemoryLimitExceeded(fault) => ResourceError::Memory(fault),
         ValueError::Thrown(value) => return unsafe { rt_throw(box_val(value)) },
-        other => return throw_str(other.to_string()),
+        other => return throw_error(other),
     };
     PENDING_RESOURCE_ERROR.with(|slot| {
         slot.borrow_mut().get_or_insert(resource);
@@ -528,15 +528,15 @@ fn compiled_result(ptr: *const Value) -> cljrs_value::ValueResult<Value> {
 }
 
 fn throw_str(msg: String) -> *const Value {
-    let exc = box_val(Value::Error(GcPtr::new(
-        cljrs_value::error::ExceptionInfo::new(
-            cljrs_value::ValueError::Other(msg.clone()),
-            msg,
-            None,
-            None,
-        ),
+    throw_error(cljrs_value::ValueError::Other(msg))
+}
+
+fn throw_error(error: cljrs_value::ValueError) -> *const Value {
+    let msg = error.to_string();
+    let exc = Value::Error(GcPtr::new_critical(cljrs_value::error::ExceptionInfo::new(
+        error, msg, None, None,
     )));
-    unsafe { rt_throw(exc) }
+    unsafe { rt_throw(&exc) }
 }
 
 /// Raise an out-of-bounds condition carrying the structured
@@ -851,14 +851,10 @@ pub unsafe extern "C" fn rt_unchecked_mul(a: *const Value, b: *const Value) -> *
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_div(a: *const Value, b: *const Value) -> *const Value {
     bump_boxed_arith();
-    let a = unsafe { val_ref(a) };
-    let b = unsafe { val_ref(b) };
-    match (a, b) {
-        (Value::Long(x), Value::Long(y)) if *y != 0 => intern_long(x / y),
-        (Value::Double(x), Value::Double(y)) => box_val(Value::Double(x / y)),
-        (Value::Long(x), Value::Double(y)) => box_val(Value::Double(*x as f64 / y)),
-        (Value::Double(x), Value::Long(y)) => box_val(Value::Double(x / *y as f64)),
-        _ => rt_const_nil(),
+    let args = [unsafe { val_ref(a) }.clone(), unsafe { val_ref(b) }.clone()];
+    match cljrs_runtime::builtins::builtins::builtin_div(&args) {
+        Ok(value) => box_or_intern_val(value),
+        Err(error) => signal_error(error),
     }
 }
 
@@ -3099,34 +3095,39 @@ pub unsafe extern "C" fn rt_disj(set: *const Value, val: *const Value) -> *const
     }
 }
 
-/// `(nth coll idx)`.
+/// Destructuring lookup, equivalent to `(nth coll idx nil)`.
 ///
 /// # Safety
 /// Both pointers must be valid.
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_nth(coll: *const Value, idx: *const Value) -> *const Value {
-    let coll = unsafe { val_ref(coll) }.unwrap_meta();
-    let idx = unsafe { val_ref(idx) };
-    let i = match idx {
-        Value::Long(n) => *n as usize,
-        _ => return rt_const_nil(),
-    };
-    match coll {
-        // Return interior pointer for Vector — no alloc.
-        Value::Vector(v) => match v.get().nth(i) {
-            Some(val) => val as *const Value,
-            None => intern_nil(),
-        },
-        Value::List(l) => box_or_intern_val(l.get().iter().nth(i).cloned().unwrap_or(Value::Nil)),
-        Value::Str(s) => box_or_intern_val(
-            s.get()
-                .chars()
-                .nth(i)
-                .map(Value::Char)
-                .unwrap_or(Value::Nil),
-        ),
-        _ => intern_nil(),
+    rt_nth_impl(unsafe { val_ref(coll) }, unsafe { val_ref(idx) }, true)
+}
+
+/// Strict user lookup, `(nth coll idx)`.
+///
+/// # Safety
+/// Both pointers must be valid.
+#[unsafe(no_mangle)]
+#[cljrs_export_macro::catch_realization(throw_str, signal_error)]
+pub unsafe extern "C" fn rt_nth_strict(coll: *const Value, idx: *const Value) -> *const Value {
+    rt_nth_impl(unsafe { val_ref(coll) }, unsafe { val_ref(idx) }, false)
+}
+
+fn rt_nth_impl(coll: &Value, idx: &Value, lenient: bool) -> *const Value {
+    // A successful vector lookup can return an interior pointer. Misses,
+    // conversions and other collection types use the canonical builtin.
+    if let (Value::Vector(v), Value::Long(index)) = (coll.unwrap_meta(), idx)
+        && let Ok(index) = usize::try_from(*index)
+        && let Some(value) = v.get().nth(index)
+    {
+        return value;
+    }
+    let default = lenient.then_some(&Value::Nil);
+    match cljrs_runtime::builtins::builtins::nth(coll, idx, default) {
+        Ok(value) => box_or_intern_val(value),
+        Err(error) => signal_error(error),
     }
 }
 
@@ -4568,6 +4569,7 @@ pub fn anchor_rt_symbols() {
     std::hint::black_box(rt_dissoc as *const () as usize);
     std::hint::black_box(rt_disj as *const () as usize);
     std::hint::black_box(rt_nth as *const () as usize);
+    std::hint::black_box(rt_nth_strict as *const () as usize);
     std::hint::black_box(rt_kwargs_map as *const () as usize);
     std::hint::black_box(rt_contains as *const () as usize);
     std::hint::black_box(rt_seq as *const () as usize);

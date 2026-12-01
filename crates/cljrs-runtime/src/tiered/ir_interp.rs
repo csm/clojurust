@@ -1257,7 +1257,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         KnownFn::Add => builtin_arith(&args, "+"),
         KnownFn::Sub => builtin_arith(&args, "-"),
         KnownFn::Mul => builtin_arith(&args, "*"),
-        KnownFn::Div => builtin_arith(&args, "/"),
+        KnownFn::Div => builtin_call_native("/", &args),
         KnownFn::Rem => builtin_arith(&args, "rem"),
         KnownFn::Mod => builtin_call_native("mod", &args),
         KnownFn::UncheckedAdd => builtin_arith(&args, "unchecked-add"),
@@ -1387,8 +1387,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         }
         KnownFn::Nth => builtin_call_native("nth", &args),
         KnownFn::NthLenient => {
-            // Destructuring nth: out-of-bounds yields nil, never throws.  The
-            // 3-arg `nth` returns its default (nil here) for a short collection.
+            // A missing position uses the nil default. Realization can still fail.
             let mut args = args;
             args.push(Value::Nil);
             builtin_call_native("nth", &args)
@@ -1701,7 +1700,7 @@ fn known_fn_to_name(kf: &KnownFn) -> &'static str {
     }
 }
 
-/// Arithmetic dispatch for +, -, *, /, rem.
+/// Arithmetic dispatch for +, -, *, rem and the wrapping variants.
 fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
     if args.len() != 2 {
         return builtin_call_native(op, args);
@@ -1727,13 +1726,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
             "unchecked-add" => Ok(Value::Long(x.wrapping_add(*y))),
             "unchecked-subtract" => Ok(Value::Long(x.wrapping_sub(*y))),
             "unchecked-multiply" => Ok(Value::Long(x.wrapping_mul(*y))),
-            "/" => {
-                if *y == 0 {
-                    Err(EvalError::Runtime("Divide by zero".to_string()))
-                } else {
-                    Ok(Value::Long(x / y))
-                }
-            }
             "rem" => {
                 if *y == 0 {
                     Err(EvalError::Runtime("Divide by zero".to_string()))
@@ -1747,7 +1739,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
             "+" | "unchecked-add" => Ok(Value::Double(x + y)),
             "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
             "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-            "/" => Ok(Value::Double(x / y)),
             "rem" => Ok(Value::Double(x % y)),
             _ => builtin_call_native(op, args),
         },
@@ -1757,7 +1748,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-                "/" => Ok(Value::Double(x / y)),
                 "rem" => Ok(Value::Double(x % y)),
                 _ => builtin_call_native(op, args),
             }
@@ -1768,7 +1758,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(*x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(*x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(*x * y)),
-                "/" => Ok(Value::Double(*x / y)),
                 "rem" => Ok(Value::Double(*x % y)),
                 _ => builtin_call_native(op, args),
             }

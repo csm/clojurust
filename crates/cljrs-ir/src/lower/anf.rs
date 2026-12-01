@@ -2362,6 +2362,9 @@ fn lower_call(ctx: &mut LowerCtx, callee_form: &Form, arg_forms: &[Form]) -> R {
     if let Some(name) = sym_name
         && let Some(bare) = core_name
         && let Some(known) = resolve_known_core_fn(bare)
+        // Division chooses its numeric category across all operands before
+        // computing a result. Keep zero-arg and variadic calls on the builtin.
+        && (known != KnownFn::Div || matches!(arg_forms.len(), 1 | 2))
     {
         // `lower_known_call` falls back to a dynamic call for unsupported
         // arities; it needs the symbol as written to resolve the var.
@@ -2474,8 +2477,8 @@ fn lower_known_call(ctx: &mut LowerCtx, known: KnownFn, name: &str, arg_forms: &
         _ => {}
     }
 
-    // Binary-foldable arithmetic/comparison?
-    if is_binary_foldable(&known) {
+    // Division reaches this path only for binary calls and unary reciprocals.
+    if known == KnownFn::Div || is_binary_foldable(&known) {
         let arg_vars: Result<Vec<VarId>, _> =
             arg_forms.iter().map(|a| lower_form(ctx, a)).collect();
         let arg_vars = arg_vars?;
@@ -2549,7 +2552,6 @@ fn is_binary_foldable(kf: &KnownFn) -> bool {
         KnownFn::Add
             | KnownFn::Sub
             | KnownFn::Mul
-            | KnownFn::Div
             | KnownFn::Rem
             | KnownFn::Mod
             | KnownFn::Eq

@@ -1018,15 +1018,12 @@ impl KnownFn {
         match self {
             // Pure functions — no side effects, no allocation (result is scalar or reuses input)
             KnownFn::Get
-            | KnownFn::Nth
-            | KnownFn::NthLenient
             | KnownFn::Count
             | KnownFn::Contains
             | KnownFn::First
             | KnownFn::Add
             | KnownFn::Sub
             | KnownFn::Mul
-            | KnownFn::Div
             | KnownFn::Rem
             | KnownFn::Mod
             | KnownFn::UncheckedAdd
@@ -1045,6 +1042,10 @@ impl KnownFn {
             | KnownFn::IsEmpty
             | KnownFn::Peek
             | KnownFn::Identical => Effect::Pure,
+
+            // Division may allocate or throw. Both lookups can realize lazy
+            // sequences, whose callbacks can have arbitrary effects or throw.
+            KnownFn::Div | KnownFn::Nth | KnownFn::NthLenient => Effect::UnknownCall,
 
             // Allocating — return a new persistent collection
             KnownFn::Vector

@@ -229,6 +229,12 @@ overflow at every tier. `UncheckedAdd`/`UncheckedSub`/`UncheckedMul` are the
 wrapping counterparts (the `unchecked-*` family, plus `unchecked-inc`/`-dec`/
 `-negate` which lower to them). `inc`/`dec` lower to promoting `Add`/`Sub`.
 
+`Div` uses the core `/` builtin. For integer operands, the builtin returns
+an integer or an exact Ratio and throws on a zero divisor. Native code can
+emit IEEE 754 division for two unboxed doubles. Variadic `/` uses a single
+builtin call. The builtin chooses the numeric type from all operands
+before it divides.
+
 `CaseEq` is type-strict equality used by the `case` macro (`case=` builtin).
 Like Clojure's JVM semantics, `Long` and `BigInt` are interchangeable but mixed
 numeric types (`Long` vs `Double`) are never equal.  Always infers `Repr::Bool`.
@@ -238,12 +244,16 @@ operand (`Repr::LongArray`/`DoubleArray`) with an unboxed index, codegen loads/
 stores unboxed `i64`/`f64` elements; otherwise it uses a boxed bridge.  All
 paths bounds-check and throw on out-of-range access.
 
-`Nth` and `NthLenient` differ only in out-of-bounds behaviour: `Nth` is
-user-level `(nth coll idx)` and throws, while `NthLenient` is the
-sequential-destructuring nth (`(nth coll idx nil)`) emitted by the lowerer
-for `[a b c]` patterns — a short collection binds the missing positions to
-`nil` rather than throwing.  Both compile to the `rt_nth` bridge (already
-nil-on-OOB); the IR interpreter appends the nil default for `NthLenient`.
+`Nth` implements `(nth coll idx)` and throws for an out-of-bounds index.
+For a `nil` collection and a valid index, it returns `nil`.
+The lowerer emits `NthLenient` for sequential destructuring such as `[a b c]`.
+It uses `(nth coll idx nil)` to bind missing positions to `nil`.
+
+Native code uses `rt_nth_strict` for `Nth` and `rt_nth` for `NthLenient`.
+The IR interpreter and native bridges share the core `nth` implementation.
+Both bridges propagate errors from lazy sequences.
+If a nonnegative Long index selects a vector element, the native bridge
+can return the stored element directly.
 
 `KwargsMap` is the other lowering-only variant, and like `NthLenient` it is
 absent from `known.rs` so no user call site can reach it.  Both lowerers emit
