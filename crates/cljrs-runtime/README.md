@@ -121,6 +121,8 @@ tests/
                                      built-in kinds
   bigdecimal_hash.rs               — `1M`/`1.0M`: equal decimals hash equally; map/set
                                      lookup, assoc, dissoc before and after growth (#512)
+  shared_dag_hash.rs               — shared collections as map, set, and memoize keys,
+                                     plus deduplication, hash laws, and lazy mutation (#531)
   value_laws.rs                    — deterministic and generated value equality, hashing,
                                      collection updates and sorted comparison laws (#519)
   closure_body_sharing.rs          — re-evaluating a `fn` literal shares its body

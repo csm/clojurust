@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -661,10 +662,84 @@ fn value_to_seq_vec(v: &Value) -> Vec<Value> {
 
 impl ClojureHash for Value {
     fn clojure_hash(&self) -> u32 {
+        // The root cannot repeat through immutable edges. Bypass the memo for
+        // it so a scalar or a collection of scalars needs no table allocation.
+        HashContext::default().hash_uncached(self)
+    }
+}
+
+/// Reuse completed structural hashes within one traversal of persistent data.
+/// Addresses identify shared nodes. The hash still depends on their contents.
+#[derive(Default)]
+struct HashContext {
+    completed: Option<HashMap<*const (), u32>>,
+    unstable_reads: u64,
+    #[cfg(test)]
+    visits: usize,
+}
+
+impl HashContext {
+    fn hash(&mut self, value: &Value) -> u32 {
+        let address = match value {
+            Value::List(p) => std::ptr::from_ref(p.get()).cast(),
+            Value::Vector(p) => std::ptr::from_ref(p.get()).cast(),
+            Value::Map(MapValue::Array(p)) => std::ptr::from_ref(p.get()).cast(),
+            Value::Map(MapValue::Hash(p)) => std::ptr::from_ref(p.get()).cast(),
+            Value::Map(MapValue::Sorted(p)) => std::ptr::from_ref(p.get()).cast(),
+            Value::Set(SetValue::Hash(p)) => std::ptr::from_ref(p.get()).cast(),
+            Value::Set(SetValue::Sorted(p)) => std::ptr::from_ref(p.get()).cast(),
+            Value::Queue(p) => std::ptr::from_ref(p.get()).cast(),
+            Value::TypeInstance(p) => std::ptr::from_ref(p.get()).cast(),
+            Value::WithMeta(inner, _) | Value::Reduced(inner) => Arc::as_ptr(inner).cast(),
+            Value::BooleanArray(_)
+            | Value::ByteArray(_)
+            | Value::ShortArray(_)
+            | Value::IntArray(_)
+            | Value::CharArray(_)
+            | Value::LongArray(_)
+            | Value::FloatArray(_)
+            | Value::DoubleArray(_) => {
+                self.unstable_reads += 1;
+                return self.hash_uncached(value);
+            }
+            Value::ObjectArray(_)
+            | Value::TransientMap(_)
+            | Value::TransientSet(_)
+            | Value::TransientVector(_)
+            | Value::LazySeq(_)
+            | Value::Cons(_) => {
+                // Discard saved addresses before any user code can run.
+                // Snapshots and realized values hash in their own contexts.
+                self.unstable_reads += 1;
+                self.completed = None;
+                return self.hash_uncached(value);
+            }
+            _ => return self.hash_uncached(value),
+        };
+
+        if let Some(&hash) = self.completed.as_ref().and_then(|memo| memo.get(&address)) {
+            return hash;
+        }
+        let reads_before = self.unstable_reads;
+        let hash = self.hash_uncached(value);
+        // A persistent collection can contain mutable or lazy values at any
+        // depth. Revisit those branches on every occurrence, in traversal order.
+        if self.unstable_reads == reads_before {
+            self.completed
+                .get_or_insert_with(HashMap::new)
+                .insert(address, hash);
+        }
+        hash
+    }
+
+    fn hash_uncached(&mut self, value: &Value) -> u32 {
         crate::realization::check_stack();
-        match self {
-            Value::WithMeta(inner, _) => inner.clojure_hash(),
-            Value::Reduced(inner) => inner.clojure_hash(),
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        match value {
+            Value::WithMeta(inner, _) | Value::Reduced(inner) => self.hash(inner),
             Value::Nil => 0,
             Value::Bool(b) => {
                 if *b { 1231 } else { 1237 } // Java Boolean.hashCode
@@ -704,31 +779,28 @@ impl ClojureHash for Value {
             Value::List(l) => {
                 let mut h: u32 = 1;
                 for v in l.get().iter() {
-                    h = hash_combine_ordered(h, v.clojure_hash());
+                    h = hash_combine_ordered(h, self.hash(v));
                 }
                 h
             }
             Value::Vector(v) => {
                 let mut h: u32 = 1;
                 for item in v.get().iter() {
-                    h = hash_combine_ordered(h, item.clojure_hash());
+                    h = hash_combine_ordered(h, self.hash(item));
                 }
                 h
             }
             Value::Map(m) => {
                 let mut h: u32 = 0;
                 m.for_each(|k, v| {
-                    h = hash_combine_unordered(
-                        h,
-                        hash_combine_ordered(k.clojure_hash(), v.clojure_hash()),
-                    );
+                    h = hash_combine_unordered(h, hash_combine_ordered(self.hash(k), self.hash(v)));
                 });
                 h
             }
             Value::Set(s) => {
                 let mut h: u32 = 0;
                 for k in s.iter() {
-                    h = hash_combine_unordered(h, k.clojure_hash());
+                    h = hash_combine_unordered(h, self.hash(k));
                 }
                 h
             }
@@ -840,7 +912,7 @@ impl ClojureHash for Value {
             Value::Queue(q) => {
                 let mut h: u32 = 1;
                 for v in q.get().iter() {
-                    h = hash_combine_ordered(h, v.clojure_hash());
+                    h = hash_combine_ordered(h, self.hash(v));
                 }
                 h
             }
@@ -859,7 +931,7 @@ impl ClojureHash for Value {
             Value::Cons(_) => {
                 // Hash like an ordered sequence.
                 let mut h: u32 = 1;
-                for v in value_to_seq_vec(self) {
+                for v in value_to_seq_vec(value) {
                     h = hash_combine_ordered(h, v.clojure_hash());
                 }
                 h
@@ -877,7 +949,7 @@ impl ClojureHash for Value {
                 ti.get().fields.for_each(|k, v| {
                     fields_hash = hash_combine_unordered(
                         fields_hash,
-                        hash_combine_ordered(k.clojure_hash(), v.clojure_hash()),
+                        hash_combine_ordered(self.hash(k), self.hash(v)),
                     );
                 });
                 hash_combine_ordered(tag_hash, fields_hash)
@@ -1608,6 +1680,83 @@ mod tests {
     }
     fn s(v: &str) -> Value {
         Value::string(v)
+    }
+
+    fn vector<const N: usize>(items: [Value; N]) -> Value {
+        Value::Vector(GcPtr::new(PersistentVector::from_iter(items)))
+    }
+
+    #[test]
+    fn shared_vector_hash_visits_distinct_nodes() {
+        let depth = 22;
+        let mut shared = vector([int(7)]);
+        let mut expected = hash_combine_ordered(1, hash_i64(7));
+        for _ in 0..depth {
+            shared = vector([shared.clone(), shared]);
+            expected = hash_combine_ordered(hash_combine_ordered(1, expected), expected);
+        }
+
+        // Both the first and repeated traversal must do work proportional to
+        // the allocated graph, even without any state from an earlier hash.
+        for _ in 0..2 {
+            let mut context = HashContext::default();
+            assert_eq!(context.hash_uncached(&shared), expected);
+            assert_eq!(context.visits, depth + 2); // vectors plus the scalar
+        }
+    }
+
+    #[test]
+    fn overlapping_predecessor_hashes_are_reused() {
+        let nodes = 31;
+        let (mut a, mut b) = (vector([int(0)]), vector([int(1)]));
+        let (mut a_hash, mut b_hash) = (
+            hash_combine_ordered(1, hash_i64(0)),
+            hash_combine_ordered(1, hash_i64(1)),
+        );
+        for _ in 2..nodes {
+            (a, b) = (b.clone(), vector([b, a]));
+            (a_hash, b_hash) = (
+                b_hash,
+                hash_combine_ordered(hash_combine_ordered(1, b_hash), a_hash),
+            );
+        }
+
+        let mut context = HashContext::default();
+        assert_eq!(context.hash_uncached(&b), b_hash);
+        assert_eq!(context.visits, nodes + 2); // vectors plus the two scalars
+    }
+
+    #[test]
+    fn flat_and_unary_hash_controls() {
+        let mut context = HashContext::default();
+        let mut value = vector([int(1), int(2), int(3)]);
+        let mut expected = (1..=3).fold(1, |hash, n| hash_combine_ordered(hash, hash_i64(n)));
+        assert_eq!(context.hash_uncached(&value), expected);
+        assert!(context.completed.is_none());
+
+        let depth = 22;
+        for _ in 0..depth {
+            value = vector([value]);
+            expected = hash_combine_ordered(1, expected);
+        }
+        let mut context = HashContext::default();
+        assert_eq!(context.hash_uncached(&value), expected);
+        assert_eq!(context.visits, depth + 4); // vectors plus the three scalars
+    }
+
+    #[test]
+    fn mutable_arrays_keep_enclosing_collections_out_of_the_memo() {
+        let array = GcPtr::new(Mutex::new(vec![1]));
+        let child = vector([Value::IntArray(array.clone())]);
+        let parent = vector([child]);
+        let mut context = HashContext::default();
+
+        assert_eq!(context.hash(&parent), parent.clojure_hash());
+        assert!(context.completed.is_none());
+
+        array.get().lock().unwrap()[0] = 2;
+        let expected = hash_combine_ordered(1, hash_combine_ordered(1, hash_combine_ordered(0, 2)));
+        assert_eq!(context.hash(&parent), expected);
     }
 
     #[test]
