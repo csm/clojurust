@@ -174,6 +174,64 @@ fn public_equality_is_nonreflexive_for_nan() {
 }
 
 #[test]
+fn vector_equality_and_comparison_keep_structural_fallbacks() {
+    check(
+        r#"
+        (let [graph (fn [n]
+                      (loop [i 5 x [n]]
+                        (if (zero? i) x (recur (dec i) [x x]))))
+              x (graph 1)
+              y (graph 1)
+              tagged (with-meta x {:tag true})]
+          (assert (not (identical? x y)) "independently constructed graphs")
+          (assert (and (= x y tagged) (zero? (compare x y)) (zero? (compare x tagged)))
+                  "structural fallback and transparent metadata")
+          (assert (and (not= x (graph 2)) (neg? (compare x (graph 2))))
+                  "an early leaf difference orders distinct graphs")
+          (assert (neg? (compare [0 {}] [1 {}])) "comparison stops at the first difference"))
+
+        (let [child (with-meta [##NaN] {:tag true})
+              x [child child]
+              base [0]
+              a (int-array [1])
+              arrays [[a]]
+              pending (lazy-seq (throw (ex-info "realized" {})))
+              lazy-vector [[pending]]]
+          (assert (and (not= x x) (zero? (compare x x))) "NaN has different equality and order")
+          (assert (= base base) "cache equality for the original vector")
+          (assert (zero? (compare base base)) "cache comparison for the original vector")
+          (let [updated (assoc base 0 child)]
+            (assert (not= updated updated) "assoc recomputes equality eligibility"))
+          (assert (not= arrays arrays) "array equality is unchanged")
+          (aset-int a 0 2)
+          (assert (not= arrays arrays) "mutating an array does not change that policy")
+          (assert (= lazy-vector lazy-vector) "same lazy child stays unrealized"))
+        "#,
+    )
+    .unwrap();
+
+    for (setup, kind) in [
+        ("[x [[{:a 1}]]]", "map"),
+        ("[x [[(int-array [1])]]]", "int-array"),
+        (
+            "[x [[(lazy-seq (throw (ex-info \"realized\" {})))]]]",
+            "lazyseq",
+        ),
+        (
+            "[base [0] _ (compare base base) x (assoc base 0 {})]",
+            "map",
+        ),
+    ] {
+        let src = format!("(let {setup} (compare x x))");
+        let err = common::eval_fresh(&src).expect_err(&src);
+        assert!(
+            err.contains(&format!("cannot compare {kind} to {kind}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn ordered_keys_follow_public_compare() {
     for (a, b, order) in [
         ("1", "1N", 0),

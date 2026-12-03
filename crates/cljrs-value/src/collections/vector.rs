@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::Value;
 use crate::collections::share_charge::{ShareCharge, vector_path_bytes};
 
@@ -20,6 +22,43 @@ pub struct PersistentVector {
     charge: ShareCharge,
     // Conservative summary, maintained by updates without scanning shared nodes.
     scalar_only: bool,
+    self_equal: OnceLock<bool>,
+    self_comparable: OnceLock<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum SelfComparison {
+    Equality,
+    Ordering,
+}
+
+impl SelfComparison {
+    fn cache(self, vector: &PersistentVector) -> &OnceLock<bool> {
+        match self {
+            Self::Equality => &vector.self_equal,
+            Self::Ordering => &vector.self_comparable,
+        }
+    }
+
+    fn accepts_leaf(self, value: &Value) -> bool {
+        match value {
+            // Equality is nonreflexive for NaN, while `compare` returns zero.
+            Value::Double(n) => !n.is_nan() || matches!(self, Self::Ordering),
+            Value::Nil
+            | Value::Bool(_)
+            | Value::Char(_)
+            | Value::Long(_)
+            | Value::BigInt(_)
+            | Value::BigDecimal(_)
+            | Value::Ratio(_)
+            | Value::Str(_)
+            | Value::Keyword(_)
+            | Value::Symbol(_)
+            | Value::Uuid(_) => true,
+            // Leave other types to the usual equality and comparison paths.
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn scalar(value: &Value) -> bool {
@@ -31,22 +70,12 @@ pub(crate) fn scalar(value: &Value) -> bool {
 
 impl PersistentVector {
     pub fn empty() -> Self {
-        Self {
-            inner: rpds::VectorSync::new_sync(),
-            is_map_entry: false,
-            charge: ShareCharge::full(),
-            scalar_only: true,
-        }
+        Self::from_vector_summary(rpds::VectorSync::new_sync(), true)
     }
 
     pub fn from_vector(vector: rpds::VectorSync<Value>) -> Self {
         let scalar_only = vector.iter().all(scalar);
-        Self {
-            scalar_only,
-            inner: vector,
-            is_map_entry: false,
-            charge: ShareCharge::full(),
-        }
+        Self::from_vector_summary(vector, scalar_only)
     }
 
     pub(crate) fn from_vector_summary(vector: rpds::VectorSync<Value>, scalar_only: bool) -> Self {
@@ -55,6 +84,8 @@ impl PersistentVector {
             scalar_only,
             is_map_entry: false,
             charge: ShareCharge::full(),
+            self_equal: OnceLock::new(),
+            self_comparable: OnceLock::new(),
         }
     }
 
@@ -69,6 +100,8 @@ impl PersistentVector {
             is_map_entry: true,
             scalar_only,
             charge: ShareCharge::full(),
+            self_equal: OnceLock::new(),
+            self_comparable: OnceLock::new(),
         }
     }
 
@@ -132,6 +165,8 @@ impl PersistentVector {
             inner,
             is_map_entry: false,
             scalar_only: self.scalar_only,
+            self_equal: OnceLock::new(),
+            self_comparable: OnceLock::new(),
         }
     }
 
@@ -160,6 +195,56 @@ impl PersistentVector {
     pub fn inner(&self) -> &rpds::VectorSync<Value> {
         &self.inner
     }
+
+    pub(crate) fn self_comparable(&self) -> bool {
+        self.can_shortcut(SelfComparison::Ordering)
+    }
+
+    fn can_shortcut(&self, check: SelfComparison) -> bool {
+        if let Some(&valid) = check.cache(self).get() {
+            return valid;
+        }
+
+        // Check each reachable vector at most once, in element order, without
+        // recursing on the native stack or realizing any unfamiliar values.
+        let mut parents = Vec::new();
+        let mut vector = self;
+        let mut elements = vector.iter();
+        loop {
+            let Some(element) = elements.next() else {
+                let _ = check.cache(vector).set(true);
+                let Some((parent, remaining)) = parents.pop() else {
+                    return true;
+                };
+                vector = parent;
+                elements = remaining;
+                continue;
+            };
+
+            let valid = match element.unwrap_meta() {
+                Value::Vector(child) => {
+                    let child = child.get();
+                    match check.cache(child).get() {
+                        Some(&valid) => valid,
+                        None => {
+                            parents.push((vector, elements));
+                            vector = child;
+                            elements = child.iter();
+                            continue;
+                        }
+                    }
+                }
+                leaf => check.accepts_leaf(leaf),
+            };
+            if !valid {
+                let _ = check.cache(vector).set(false);
+                for (parent, _) in parents {
+                    let _ = check.cache(parent).set(false);
+                }
+                return false;
+            }
+        }
+    }
 }
 
 impl std::iter::FromIterator<Value> for PersistentVector {
@@ -170,17 +255,15 @@ impl std::iter::FromIterator<Value> for PersistentVector {
             scalar_only &= scalar(&item);
             v = v.push_back(item);
         }
-        Self {
-            inner: v,
-            scalar_only,
-            is_map_entry: false,
-            charge: ShareCharge::full(),
-        }
+        Self::from_vector_summary(v, scalar_only)
     }
 }
 
 impl PartialEq for PersistentVector {
     fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) && self.can_shortcut(SelfComparison::Equality) {
+            return true;
+        }
         if self.inner.len() != other.inner.len() {
             return false;
         }

@@ -314,6 +314,38 @@ fn parse_records(tier: Tier, output: &Output) -> BTreeMap<String, Outcome> {
 }
 
 #[test]
+fn same_vector_checks_finish_on_shared_expression_graphs() {
+    let temp = tempfile::tempdir().expect("temporary harness directory");
+    let script = temp.path().join("shared_vector.cljrs");
+    std::fs::write(
+        &script,
+        r#"
+        (defn expression [depth]
+          (loop [i depth e [:const 2]]
+            (if (zero? i) e (recur (dec i) [:mul e e]))))
+
+        ;; This graph has 35 vector objects and over 17 billion unfolded leaves.
+        (let [x (expression 34)
+              before {:expression x :cursor [0 0]}
+              rebuilds (fn [unchanged?]
+                         (reduce + (for [i [1 2 3 4 5]]
+                                     (let [after (assoc before :cursor [i i])
+                                           old (:expression before)
+                                           new (:expression after)]
+                                       (assert (identical? old new) "cursor updates share the expression")
+                                       (if (unchanged? old new) 0 1)))))]
+          (assert (= 0 (rebuilds =) (rebuilds #(or (identical? %1 %2) (= %1 %2))))
+                  "neither unchanged-document gate rebuilds")
+          (assert (zero? (compare x x)) "the shared expression compares equal"))
+        "#,
+    )
+    .expect("write shared-vector program");
+
+    run_cli(&script, Tier::TreeWalk);
+    run_cli(&script, Tier::EagerIr);
+}
+
+#[test]
 fn values_and_errors_match_across_all_execution_tiers() {
     let temp = tempfile::tempdir().expect("temporary harness directory");
     let script = temp.path().join("tier_parity.cljrs");

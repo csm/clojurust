@@ -60,6 +60,9 @@ pub fn try_compare(a: &Value, b: &Value) -> ValueResult<Ordering> {
         )),
         (Value::Uuid(x), Value::Uuid(y)) => Ok(x.get().0.cmp(&y.get().0)),
         (Value::Vector(x), Value::Vector(y)) => {
+            if cljrs_gc::GcPtr::ptr_eq(x, y) && x.get().self_comparable() {
+                return Ok(Ordering::Equal);
+            }
             let mut xi = x.get().iter();
             let mut yi = y.get().iter();
             loop {
