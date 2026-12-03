@@ -494,16 +494,21 @@ fn default_fiber_stack_holds_moderate_non_tail_recursion() {
 fn native_recursion_over_nested_data_throws_before_the_guard_page() {
     // Printing, equality, hashing and comparison recurse in Rust without an
     // interpreter safepoint (issue #452). Each must throw a catchable error.
+    // Compare distinct vectors to exercise recursion. Same-object vectors
+    // with comparable descendants take the iterative identity path (#532).
     const SOURCE: &str = r#"
         (let [nest (fn [n] (loop [i 0 acc nil] (if (< i n) (recur (inc i) (list acc)) acc)))
+              nest-vector (fn [] (reduce (fn [acc _] [acc]) [] (range 32000)))
               deep (nest 32000)
               other (nest 32000)
-              vdeep (reduce (fn [acc _] [acc]) [] (range 32000))
+              vdeep (nest-vector)
+              vother (nest-vector)
               caught? (fn [f] (try (f) false
                                 (catch Exception e
                                   (some? (re-find #"stack overflow in native code" (ex-message e))))))]
           [(caught? #(pr-str deep)) (caught? #(str deep)) (caught? #(= deep other))
-           (caught? #(hash deep)) (caught? #(compare vdeep vdeep))
+           (caught? #(hash deep)) (caught? #(compare vdeep vother))
+           (= vdeep vdeep) (zero? (compare vdeep vdeep))
            (= 203 (count (pr-str (nest 100))))])"#;
     // The 32,000-level nesting must exceed the fiber stack, so pin a 1 MiB
     // stack instead of the much larger default (#454): under ASan's opt-level
@@ -556,7 +561,7 @@ fn native_recursion_over_nested_data_throws_before_the_guard_page() {
                     let result = task.into_task().await.unwrap();
                     assert_eq!(
                         result.to_string(),
-                        "[true true true true true true]",
+                        "[true true true true true true true true]",
                         "{mode:?}"
                     );
                 });
