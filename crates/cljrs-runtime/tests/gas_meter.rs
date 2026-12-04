@@ -98,6 +98,31 @@ fn native_traversals_charge_work_and_leave_scopes_healthy() {
     );
 }
 
+const WIDE_SHARED_VECTOR: &str = "(let [child (vec (range 20))] (vec (repeat 300 child)))";
+
+#[test]
+fn cold_same_vector_shortcuts_charge_gas() {
+    use cljrs_runtime::interp::eval::{eval, eval_with_gas};
+
+    let mut env = env();
+    let setup = form(&format!("(def fresh {WIDE_SHARED_VECTOR})"));
+    for (source, expected) in [
+        ("(= fresh fresh)", Value::Bool(true)),
+        ("(compare fresh fresh)", Value::Long(0)),
+    ] {
+        eval(&setup, &mut env).unwrap();
+        let call = form(source);
+        assert!(
+            matches!(
+                eval_with_gas(&call, &mut env, 20),
+                Err(EvalError::GasExhausted)
+            ),
+            "{source}"
+        );
+        assert_eq!(eval(&call, &mut env).unwrap(), expected);
+    }
+}
+
 #[test]
 fn interrupt_requested_at_native_checkpoint_stops_traversal() {
     use cljrs_runtime::env::gas::{InterruptFlag, InterruptGuard};
@@ -107,13 +132,34 @@ fn interrupt_requested_at_native_checkpoint_stops_traversal() {
     thread_local! {
         static FLAG: RefCell<Option<Arc<InterruptFlag>>> = const { RefCell::new(None) };
         static COMPLETED: Cell<bool> = const { Cell::new(false) };
+        static CHARGES: Cell<u64> = const { Cell::new(0) };
     }
     fn signal_then_charge(cost: u64) -> bool {
-        assert_eq!(cost, 64);
+        assert_eq!(cost, 64, "interrupt must occur inside the traversal");
         assert!(!COMPLETED.with(Cell::get));
         FLAG.with(|flag| flag.borrow().as_ref().unwrap().request());
         cljrs_runtime::env::gas::charge(cost)
     }
+    fn assert_interrupted(operation: impl FnOnce()) {
+        let flag = Arc::new(InterruptFlag::new(false));
+        FLAG.with(|slot| *slot.borrow_mut() = Some(flag.clone()));
+        COMPLETED.with(|done| done.set(false));
+        {
+            let _guard = InterruptGuard::install(flag.clone());
+            let result = cljrs_value::realization::with_work(signal_then_charge, || {
+                operation();
+                COMPLETED.with(|done| done.set(true));
+            });
+            assert!(matches!(result, Err(cljrs_value::ValueError::GasExhausted)));
+            assert!(flag.is_set());
+        }
+        assert!(cljrs_runtime::env::gas::charge(0));
+    }
+    fn count(cost: u64) -> bool {
+        CHARGES.with(|charges| charges.set(charges.get() + cost));
+        true
+    }
+
     let mut env = env();
     let shared = cljrs_runtime::interp::eval::eval(
         &form("(let [child [1 2]] (vec (repeat 200 child)))"),
@@ -123,29 +169,41 @@ fn interrupt_requested_at_native_checkpoint_stops_traversal() {
     let make_graph = form("(loop [i 12 x [0]] (if (zero? i) x (recur (dec i) [x x])))");
     let left = cljrs_runtime::interp::eval::eval(&make_graph, &mut env).unwrap();
     let right = cljrs_runtime::interp::eval::eval(&make_graph, &mut env).unwrap();
-    for operation in 0..3 {
-        let flag = Arc::new(InterruptFlag::new(false));
-        FLAG.with(|slot| *slot.borrow_mut() = Some(flag.clone()));
-        COMPLETED.with(|done| done.set(false));
-        {
-            let _guard = InterruptGuard::install(flag.clone());
-            let result = cljrs_value::realization::with_work(signal_then_charge, || {
-                match operation {
-                    0 => {
-                        shared.clojure_hash();
-                    }
-                    1 => {
-                        let _ = left == right;
-                    }
-                    _ => {
-                        let _ = cljrs_value::try_compare(&left, &right);
-                    }
-                }
-                COMPLETED.with(|done| done.set(true));
-            });
-            assert!(matches!(result, Err(cljrs_value::ValueError::GasExhausted)));
-            assert!(flag.is_set());
-        }
-        assert!(cljrs_runtime::env::gas::charge(0));
+    assert_interrupted(|| {
+        shared.clojure_hash();
+    });
+    assert_interrupted(|| {
+        assert_eq!(left, right);
+    });
+    assert_interrupted(|| {
+        assert_eq!(
+            cljrs_value::try_compare(&left, &right).unwrap(),
+            std::cmp::Ordering::Equal
+        );
+    });
+
+    for compare in [false, true] {
+        // Each operation receives its own vector and an initially cold cache.
+        let value = cljrs_runtime::interp::eval::eval(&form(WIDE_SHARED_VECTOR), &mut env).unwrap();
+        let operation = || {
+            if compare {
+                assert_eq!(
+                    cljrs_value::try_compare(&value, &value).unwrap(),
+                    std::cmp::Ordering::Equal
+                );
+            } else {
+                assert!(value.eq(&value));
+            }
+        };
+        // A failed scan must not publish an incomplete result in the cache.
+        assert_interrupted(operation);
+        assert_interrupted(operation);
+        operation();
+        CHARGES.with(|charges| charges.set(0));
+        cljrs_value::realization::with_work(count, operation).unwrap();
+        assert!(
+            CHARGES.with(Cell::get) < 64,
+            "completed cache should avoid another scan"
+        );
     }
 }
