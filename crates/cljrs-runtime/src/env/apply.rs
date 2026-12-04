@@ -411,28 +411,19 @@ pub fn apply_fn_body(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalRes
     let Value::Fn(f) = callee else {
         return apply_value(callee, args, env);
     };
-    cljrs_value::realization::catch(|| {
+    cljrs_value::realization::catch_value(|| {
         let _callee_root = crate::env::gc_roots::root_value(callee);
         let _args_root = crate::env::gc_roots::root_values(&args);
         crate::env::gc_roots::gc_safepoint(env)?;
         env.call_cljrs_fn(f.get(), &args)
     })
-    .unwrap_or_else(|message| {
-        Err(crate::env::error::value_error_to_eval_error(
-            cljrs_value::ValueError::Other(message),
-        ))
-    })
+    .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
 }
 
 /// Apply `callee` to the already-evaluated `args`.
 pub fn apply_value(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalResult {
-    cljrs_value::realization::catch(|| apply_value_inner(callee, args, env)).unwrap_or_else(
-        |message| {
-            Err(crate::env::error::value_error_to_eval_error(
-                cljrs_value::ValueError::Other(message),
-            ))
-        },
-    )
+    cljrs_value::realization::catch_value(|| apply_value_inner(callee, args, env))
+        .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
 }
 
 fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> EvalResult {

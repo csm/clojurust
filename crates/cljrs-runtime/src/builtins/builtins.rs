@@ -1985,6 +1985,10 @@ impl Iterator for ValueIter {
                         // `value_to_seq`, for the evaluator) turns back into
                         // the typed error.
                         Err(ValueError::Cancelled) => cljrs_value::parking::resume_cancelled(),
+                        #[cfg(panic = "unwind")]
+                        Err(ValueError::GasExhausted) => {
+                            cljrs_value::realization::resume_exhausted()
+                        }
                         Err(error) => {
                             self.error = Some(error);
                             self.current = Value::Nil;
@@ -2152,14 +2156,16 @@ pub(crate) fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
             // The evaluator calls this directly (`apply`), outside any
             // NativeFn boundary, so catch the iterator's cancellation unwind
             // here: callers get a typed error and `finally` still runs.
-            cljrs_value::parking::catch_cancelled(|| {
-                let mut iter = ValueIter::new(v.clone());
-                let result: Vec<Value> = iter.by_ref().collect();
-                match iter.take_error() {
-                    Some(err) => Err(err),
-                    None => Ok(result),
-                }
-            })?
+            cljrs_value::realization::catch_value(|| {
+                cljrs_value::parking::catch_cancelled(|| {
+                    let mut iter = ValueIter::new(v.clone());
+                    let result: Vec<Value> = iter.by_ref().collect();
+                    match iter.take_error() {
+                        Some(err) => Err(err),
+                        None => Ok(result),
+                    }
+                })
+            })??
         }
         Value::Nil => Ok(Vec::new()),
         _ => Err(ValueError::WrongType {
@@ -3120,6 +3126,10 @@ fn bigdec_to_ratio(bigdec: BigDecimal) -> ValueResult<Value> {
 // ── Comparison ────────────────────────────────────────────────────────────────
 
 fn builtin_eq(args: &[Value]) -> ValueResult<Value> {
+    crate::env::gas::with_native_work(|| builtin_eq_work(args))?
+}
+
+fn builtin_eq_work(args: &[Value]) -> ValueResult<Value> {
     if args.len() < 2 {
         return Ok(Value::Bool(true));
     }
@@ -3260,7 +3270,7 @@ fn builtin_identical(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_compare(args: &[Value]) -> ValueResult<Value> {
-    let ord = value_compare_result(&args[0], &args[1])?;
+    let ord = crate::env::gas::with_native_work(|| value_compare_result(&args[0], &args[1]))??;
     Ok(Value::Long(ord as i64))
 }
 
@@ -6616,7 +6626,7 @@ fn builtin_type(args: &[Value]) -> ValueResult<Value> {
 
 fn builtin_hash(args: &[Value]) -> ValueResult<Value> {
     use cljrs_value::ClojureHash;
-    Ok(Value::Long(args[0].clojure_hash() as i64))
+    crate::env::gas::with_native_work(|| Value::Long(args[0].clojure_hash() as i64))
 }
 
 fn builtin_name(args: &[Value]) -> ValueResult<Value> {

@@ -274,6 +274,18 @@ pub fn charge(cost: u64) -> bool {
     charged
 }
 
+/// Meter an explicitly selected native traversal when this evaluation has a
+/// gas meter or interrupt flag. Unmetered operations avoid the work hook.
+pub fn with_native_work<T>(operation: impl FnOnce() -> T) -> cljrs_value::ValueResult<T> {
+    if ACTIVE.with(|active| active.borrow().is_empty())
+        && INTERRUPTS.with(|flags| flags.borrow().is_empty())
+    {
+        Ok(operation())
+    } else {
+        cljrs_value::realization::with_work(charge, operation)
+    }
+}
+
 /// Peek at the native-tier exhaustion signal set by a failed charge.
 pub fn is_exhausted() -> bool {
     interrupt_requested()

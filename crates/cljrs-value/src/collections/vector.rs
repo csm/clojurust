@@ -221,6 +221,8 @@ impl PersistentVector {
                 continue;
             };
 
+            crate::realization::check_work();
+
             let valid = match element.unwrap_meta() {
                 Value::Vector(child) => {
                     let child = child.get();

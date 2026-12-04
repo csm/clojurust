@@ -1112,8 +1112,7 @@ impl NativeFn {
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {
                 crate::parking::catch_cancelled(|| {
-                    crate::realization::catch(|| func(args))
-                        .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                    crate::realization::catch_value(|| func(args)).unwrap_or_else(Err)
                 })?
             }),
         }
@@ -1135,8 +1134,7 @@ impl NativeFn {
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {
                 crate::parking::catch_cancelled(|| {
-                    crate::realization::catch(|| func(args))
-                        .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                    crate::realization::catch_value(|| func(args)).unwrap_or_else(Err)
                 })?
             }),
         }
@@ -1172,8 +1170,7 @@ impl NativeFn {
         let mut native = Self::with_closure(name, arity, move |args| func(&mut args.to_vec()));
         native.consuming_func = Some(Arc::new(move |args| {
             crate::parking::catch_cancelled(|| {
-                crate::realization::catch(|| func(args))
-                    .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                crate::realization::catch_value(|| func(args)).unwrap_or_else(Err)
             })?
         }));
         native
@@ -1190,8 +1187,7 @@ impl NativeFn {
         let mut native = Self::with_closure(name, arity, func);
         native.blocking_func = Some(Arc::new(move |args| {
             crate::parking::catch_cancelled(|| {
-                crate::realization::catch(|| blocking_func(args))
-                    .unwrap_or_else(|message| Err(crate::ValueError::Other(message)))
+                crate::realization::catch_value(|| blocking_func(args)).unwrap_or_else(Err)
             })?
         }));
         native
@@ -1528,6 +1524,10 @@ impl LazySeq {
             Ok(value) => value,
             // No error channel here: continue the cancellation as an unwind.
             Err(crate::ValueError::Cancelled) => crate::parking::resume_cancelled(),
+            #[cfg(panic = "unwind")]
+            Err(crate::ValueError::GasExhausted) => crate::realization::resume_exhausted(),
+            #[cfg(panic = "abort")]
+            Err(crate::ValueError::GasExhausted) => Value::Nil,
             Err(error) => {
                 // Infallible trait callers cannot return a transient wait
                 // error. Fail explicitly instead of silently losing data.
@@ -1596,10 +1596,10 @@ impl LazySeq {
             }
             // Cancellation is not the thunk's result: the guard returns it to
             // Pending for other readers, and the error propagates typed.
-            Err(crate::ValueError::Cancelled) => {
+            Err(error @ (crate::ValueError::Cancelled | crate::ValueError::GasExhausted)) => {
                 drop(thunk);
                 drop(guard);
-                return Err(crate::ValueError::Cancelled);
+                return Err(error);
             }
             Err(crate::ValueError::Thrown(thrown)) => {
                 let thrown = crate::publish::publish_for_owner(thrown, self as *const _ as usize);
@@ -1876,10 +1876,10 @@ impl Delay {
                 self as *const _ as usize,
             )),
             // As for lazy seqs: the guard leaves the thunk Pending.
-            Err(crate::ValueError::Cancelled) => {
+            Err(error @ (crate::ValueError::Cancelled | crate::ValueError::GasExhausted)) => {
                 drop(thunk);
                 drop(guard);
-                return Err(crate::ValueError::Cancelled);
+                return Err(error);
             }
             Err(crate::ValueError::Thrown(thrown)) => Err(crate::ValueError::Thrown(
                 crate::publish::publish_for_owner(thrown, self as *const _ as usize),

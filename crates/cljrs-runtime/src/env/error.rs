@@ -96,6 +96,7 @@ impl EvalError {
 /// intact); every other failure becomes its message, as before.
 pub fn eval_error_to_thunk_error(error: EvalError) -> ValueError {
     match error {
+        EvalError::GasExhausted => ValueError::GasExhausted,
         EvalError::Cancelled => ValueError::Cancelled,
         EvalError::Thrown(value) => ValueError::Thrown(value),
         other => ValueError::Other(other.to_string()),
@@ -106,6 +107,7 @@ pub fn eval_error_to_thunk_error(error: EvalError) -> ValueError {
 /// error, keeping cancellation uncatchable and a thrown value as itself.
 pub fn realize_error_to_eval_error(error: ValueError) -> EvalError {
     match error {
+        ValueError::GasExhausted => EvalError::GasExhausted,
         ValueError::Cancelled => EvalError::Cancelled,
         ValueError::Thrown(value) => EvalError::Thrown(value),
         other => EvalError::Runtime(other.to_string()),

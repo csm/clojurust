@@ -815,18 +815,14 @@ pub(crate) fn eval_fn_tail(form: &Form, env: &mut Env, param_frame: usize) -> Ev
         return eval(form, env);
     }
     // Mirror what `eval` does for any list form before dispatching it.
-    cljrs_value::realization::catch(|| {
+    cljrs_value::realization::catch_value(|| {
         if !crate::env::gas::charge(1) {
             return Err(EvalError::GasExhausted);
         }
         crate::env::policy::check_special(head)?;
         eval_loop_impl(&parts[1..], env, Some(param_frame))
     })
-    .unwrap_or_else(|message| {
-        Err(crate::env::error::value_error_to_eval_error(
-            ValueError::Other(message),
-        ))
-    })
+    .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
 }
 
 /// Replace with `nil` every binding in `env.frames[frame]` named by a simple

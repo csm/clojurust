@@ -197,6 +197,11 @@ const CLASSIFICATION: &[(&str, &str, Class)] = &[
         "SNAPSHOT_ROOTS",
         FiberWhen("cljrs-value/SNAPSHOT_ROOTS", !NO_GC),
     ),
+    (
+        "cljrs-value/src/realization.rs",
+        "WORK",
+        Fiber("cljrs-value/NATIVE_WORK"),
+    ),
     // ── cljrs-runtime ───────────────────────────────────────────────────────
     (
         "cljrs-runtime/src/env/gc_roots.rs",
