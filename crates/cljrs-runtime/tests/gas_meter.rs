@@ -46,3 +46,106 @@ fn recursive_work_exhausts_and_cannot_be_caught() {
         Err(EvalError::GasExhausted)
     ));
 }
+
+#[test]
+fn native_traversals_charge_work_and_leave_scopes_healthy() {
+    let mut env = env();
+    for source in [
+        "(def x (loop [i 25 x [0]] (if (zero? i) x (recur (dec i) [x x]))))",
+        "(def y (loop [i 25 x [0]] (if (zero? i) x (recur (dec i) [x x]))))",
+        "(def wide (vec (range 300)))",
+        "(def arr (int-array (range 300)))",
+    ] {
+        cljrs_runtime::interp::eval::eval(&form(source), &mut env).unwrap();
+    }
+    for source in [
+        "(hash wide)",
+        "(hash x)",
+        "(hash arr)",
+        "(= x y)",
+        "(compare x y)",
+    ] {
+        let wrapped = format!("(try {source} (catch :default e :caught))");
+        assert!(
+            matches!(
+                cljrs_runtime::interp::eval::eval_with_gas(&form(&wrapped), &mut env, 40),
+                Err(EvalError::GasExhausted)
+            ),
+            "{source}"
+        );
+        assert_eq!(
+            cljrs_runtime::interp::eval::eval(&form("(+ 1 2)"), &mut env).unwrap(),
+            Value::Long(3)
+        );
+    }
+    assert!(cljrs_runtime::interp::eval::eval(&form("(hash arr)"), &mut env).is_ok());
+    cljrs_runtime::interp::eval::eval(
+        &form("(def delayed (lazy-seq (do (hash wide) (list 1))))"),
+        &mut env,
+    )
+    .unwrap();
+    assert!(matches!(
+        cljrs_runtime::interp::eval::eval_with_gas(
+            &form("(try (= delayed [1]) (catch :default e :caught))"),
+            &mut env,
+            40
+        ),
+        Err(EvalError::GasExhausted)
+    ));
+    assert_eq!(
+        cljrs_runtime::interp::eval::eval(&form("(= delayed [1])"), &mut env).unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn interrupt_requested_at_native_checkpoint_stops_traversal() {
+    use cljrs_runtime::env::gas::{InterruptFlag, InterruptGuard};
+    use cljrs_value::ClojureHash;
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    thread_local! {
+        static FLAG: RefCell<Option<Arc<InterruptFlag>>> = const { RefCell::new(None) };
+        static COMPLETED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn signal_then_charge(cost: u64) -> bool {
+        assert_eq!(cost, 64);
+        assert!(!COMPLETED.with(Cell::get));
+        FLAG.with(|flag| flag.borrow().as_ref().unwrap().request());
+        cljrs_runtime::env::gas::charge(cost)
+    }
+    let mut env = env();
+    let shared = cljrs_runtime::interp::eval::eval(
+        &form("(let [child [1 2]] (vec (repeat 200 child)))"),
+        &mut env,
+    )
+    .unwrap();
+    let make_graph = form("(loop [i 12 x [0]] (if (zero? i) x (recur (dec i) [x x])))");
+    let left = cljrs_runtime::interp::eval::eval(&make_graph, &mut env).unwrap();
+    let right = cljrs_runtime::interp::eval::eval(&make_graph, &mut env).unwrap();
+    for operation in 0..3 {
+        let flag = Arc::new(InterruptFlag::new(false));
+        FLAG.with(|slot| *slot.borrow_mut() = Some(flag.clone()));
+        COMPLETED.with(|done| done.set(false));
+        {
+            let _guard = InterruptGuard::install(flag.clone());
+            let result = cljrs_value::realization::with_work(signal_then_charge, || {
+                match operation {
+                    0 => {
+                        shared.clojure_hash();
+                    }
+                    1 => {
+                        let _ = left == right;
+                    }
+                    _ => {
+                        let _ = cljrs_value::try_compare(&left, &right);
+                    }
+                }
+                COMPLETED.with(|done| done.set(true));
+            });
+            assert!(matches!(result, Err(cljrs_value::ValueError::GasExhausted)));
+            assert!(flag.is_set());
+        }
+        assert!(cljrs_runtime::env::gas::charge(0));
+    }
+}

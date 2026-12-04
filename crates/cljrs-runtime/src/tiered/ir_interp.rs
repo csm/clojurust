@@ -360,7 +360,7 @@ fn interpret_ir_inner(
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
 ) -> EvalResult {
-    cljrs_value::realization::catch(|| {
+    cljrs_value::realization::catch_value(|| {
         interpret_ir_body(
             ir_func,
             args,
@@ -371,11 +371,7 @@ fn interpret_ir_inner(
             inherited_region,
         )
     })
-    .unwrap_or_else(|message| {
-        Err(value_error_to_eval_error(cljrs_value::ValueError::Other(
-            message,
-        )))
-    })
+    .unwrap_or_else(|message| Err(value_error_to_eval_error(message)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1265,7 +1261,10 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         KnownFn::UncheckedMul => builtin_arith(&args, "unchecked-multiply"),
 
         // ── Comparison ──────────────────────────────────────────────────
-        KnownFn::Eq => Ok(Value::Bool(args.len() == 2 && args[0] == args[1])),
+        KnownFn::Eq => {
+            crate::env::gas::with_native_work(|| Value::Bool(args.len() == 2 && args[0] == args[1]))
+                .map_err(value_error_to_eval_error)
+        }
         KnownFn::CaseEq => {
             if args.len() != 2 {
                 return Ok(Value::Bool(false));

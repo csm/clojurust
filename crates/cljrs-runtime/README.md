@@ -531,6 +531,13 @@ Fiber cancellation is the separate, equally uncatchable `EvalError::Cancelled`.
 Exhaustion state is scoped per guard, so an exhausted inner evaluation cannot
 poison a healthy outer evaluation after the inner guard drops.
 
+On targets that support unwinding, `with_native_work(operation)` meters native
+traversals in `hash`, `=`, and `compare`, including optimized equality. It
+charges one credit for each visit to a value or collection slot. It charges in
+batches of 64 visits and charges any remaining visits at completion.
+Primitive array hashes release the array lock before they propagate exhaustion.
+On `panic=abort` targets, these operations have an interrupt checkpoint at completion.
+
 The same checkpoints observe interrupt flags. `InterruptFlag` is an
 `AtomicBool` paired with its own wake `Event` (`InterruptFlag::new(set: bool)`,
 `is_set() -> bool`, `request()`). `InterruptGuard::install(flag:

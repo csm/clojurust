@@ -1106,6 +1106,15 @@ The boundary catches only that payload. Ordinary panics and fiber cancellation c
 The evaluator and compiler ABI also install realization boundaries.
 Rust embedders can use `realization::catch(|| format!("{value}"))` for fallible printing.
 
+`realization::resume_exhausted` starts an unwind when a Rust trait cannot
+return an error. `realization::catch_value` catches this unwind and returns
+`ValueError::GasExhausted`.
+
+`realization::with_work(charge, operation)` installs a traversal checkpoint
+for the duration of an operation. The operation must support a safe unwind.
+The `charge` function must return a status without unwinding. The runtime
+suspends the current traversal checkpoint during a lazy sequence callback.
+
 `realization::check_stack()` fails through the same payload when the running fiber is within
 `cljrs_gc::fiber::NATIVE_STACK_MARGIN` of its guard page. `Value`'s `PartialEq`, `ClojureHash`,
 `Ord`, and `pr_str` call it on entry, so printing, comparing, or hashing deeply nested data on a

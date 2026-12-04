@@ -373,12 +373,22 @@ pub fn catch_realization(handler: TokenStream, item: TokenStream) -> TokenStream
     let handler = &handlers[0];
     let mut function = parse_macro_input!(item as ItemFn);
     let body = function.block;
-    let wrapped = quote!({
-        match cljrs_value::realization::catch(|| #body) {
-            Ok(value) => value,
-            Err(message) => #handler(message),
-        }
-    });
+    let wrapped = if let Some(error_handler) = handlers.get(1) {
+        quote!({
+            match cljrs_value::realization::catch_value(|| #body) {
+                Ok(value) => value,
+                Err(cljrs_value::ValueError::Other(message)) => #handler(message),
+                Err(error) => #error_handler(error),
+            }
+        })
+    } else {
+        quote!({
+            match cljrs_value::realization::catch(|| #body) {
+                Ok(value) => value,
+                Err(message) => #handler(message),
+            }
+        })
+    };
     function.block = if let Some(cancel_handler) = handlers.get(1) {
         Box::new(syn::parse_quote!({
             match cljrs_value::parking::catch_cancelled(|| #wrapped) {

@@ -101,11 +101,8 @@ pub(crate) fn eval_unscoped(form: &Form, env: &mut Env) -> EvalResult {
     ) {
         return eval_inner(form, env);
     }
-    cljrs_value::realization::catch(|| eval_inner(form, env)).unwrap_or_else(|message| {
-        Err(crate::env::error::value_error_to_eval_error(
-            cljrs_value::ValueError::Other(message),
-        ))
-    })
+    cljrs_value::realization::catch_value(|| eval_inner(form, env))
+        .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
 }
 
 fn eval_inner(form: &Form, env: &mut Env) -> EvalResult {

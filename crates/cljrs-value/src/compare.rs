@@ -34,6 +34,7 @@ use crate::value::Value;
 
 /// Compare two values under the language comparison policy.
 pub fn try_compare(a: &Value, b: &Value) -> ValueResult<Ordering> {
+    crate::realization::check_work();
     // Recurses through nested vectors without reaching a safepoint.
     crate::realization::check_stack();
     let a = a.unwrap_meta();
@@ -216,8 +217,17 @@ impl Eq for SortKey {}
 /// Run a tree operation, returning the first comparison error it raised.
 pub(crate) fn checked<T>(f: impl FnOnce() -> T) -> ValueResult<T> {
     let outer = PENDING.with(|p| p.borrow_mut().take());
+    struct Restore(Option<ValueError>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PENDING.with(|p| {
+                p.replace(self.0.take());
+            });
+        }
+    }
+    let _restore = Restore(outer);
     let out = f();
-    let err = PENDING.with(|p| std::mem::replace(&mut *p.borrow_mut(), outer));
+    let err = PENDING.with(|p| p.borrow_mut().take());
     match err {
         None => Ok(out),
         Some(e) => Err(e),

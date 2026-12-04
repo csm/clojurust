@@ -64,13 +64,17 @@ Properties worth knowing:
   leaves the enclosing evaluation able to continue.
 - **Async tasks carry the meter with them** — compiled state machines capture the
   active meter stack when spawned and reinstall it when polled.
-- **Unmetered code is free.** With no meter installed, `charge` always succeeds;
-  metering costs a thread-local check.
+- **Interrupts can operate without a gas meter.** An `InterruptGuard` installs
+  a flag for the evaluation. A request on that flag makes the next checkpoint fail.
 
-Because charging is per evaluation step rather than per wall-clock tick, a
-budget is reproducible across machines — but it is not a timeout. A native
-function that blocks (a slow syscall in a host-provided builtin) consumes no
-gas. Keep host builtins non-blocking, or enforce time separately.
+On targets that support unwinding, the runtime also charges for native
+collection traversals in `hash`, `=`, and `compare`. It charges one credit per
+visit to a value or collection slot, in batches of up to 64. Each checkpoint
+also observes the interrupt flag. On `panic=abort` targets, the interrupt
+checkpoint for these traversals runs at completion.
+
+A gas budget measures execution work. A blocking host function can wait
+without reaching a checkpoint. Use a separate deadline for wall-clock limits.
 
 ## Stack: the call-depth cap
 

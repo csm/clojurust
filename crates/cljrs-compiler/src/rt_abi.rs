@@ -896,7 +896,10 @@ pub unsafe extern "C" fn rt_eq(a: *const Value, b: *const Value) -> *const Value
     bump_boxed_arith();
     let a = unsafe { val_ref(a) };
     let b = unsafe { val_ref(b) };
-    intern_bool(a == b)
+    match cljrs_runtime::env::gas::with_native_work(|| a == b) {
+        Ok(result) => intern_bool(result),
+        Err(error) => signal_error(error),
+    }
 }
 
 /// Type-strict equality for the `case` macro: Long/BigInt are interchangeable;
@@ -3146,7 +3149,7 @@ pub unsafe extern "C" fn rt_kwargs_map(rest: *const Value) -> *const Value {
     let items = match cljrs_runtime::interp::destructure::value_to_seq_vec(unsafe { val_ref(rest) })
     {
         Ok(items) => items,
-        Err(error) => return throw_str(error.to_string()),
+        Err(error) => return signal_error(error),
     };
     match Value::from_kwargs_rest(items) {
         // The result is a map the caller just built, or — for a single trailing
@@ -3276,7 +3279,9 @@ pub unsafe extern "C" fn rt_lazy_seq(thunk_fn: *const Value) -> *const Value {
         fn force(&self) -> cljrs_value::ValueResult<Value> {
             let _root = cljrs_runtime::env::gc_roots::root_value(&self.0);
             cljrs_runtime::env::callback::invoke(&self.0, vec![]).map_err(|e| match e {
-                cljrs_value::ValueError::Cancelled | cljrs_value::ValueError::Thrown(_) => e,
+                cljrs_value::ValueError::Cancelled
+                | cljrs_value::ValueError::GasExhausted
+                | cljrs_value::ValueError::Thrown(_) => e,
                 other => cljrs_value::ValueError::Other(format!("{other}")),
             })
         }
@@ -5800,6 +5805,28 @@ mod tests {
         let c = rt_const_long(6);
         let result2 = unsafe { rt_eq(a, c) };
         assert!(matches!(unsafe { &*result2 }, Value::Bool(false)));
+    }
+
+    #[test]
+    fn test_eq_native_work_exhaustion_is_typed() {
+        use cljrs_runtime::env::gas::{GasGuard, GasMeter};
+        let left = Value::Vector(GcPtr::new(PersistentVector::from_iter(
+            (0..200).map(Value::Long),
+        )));
+        let right = Value::Vector(GcPtr::new(PersistentVector::from_iter(
+            (0..200).map(Value::Long),
+        )));
+        let meter = GasMeter::new(10);
+        {
+            let _guard = GasGuard::install(meter);
+            let result = unsafe { rt_eq(&left, &right) };
+            assert!(matches!(
+                compiled_result(result),
+                Err(cljrs_value::ValueError::GasExhausted)
+            ));
+        }
+        let result = unsafe { rt_eq(&left, &right) };
+        assert!(matches!(compiled_result(result), Ok(Value::Bool(true))));
     }
 
     #[test]
