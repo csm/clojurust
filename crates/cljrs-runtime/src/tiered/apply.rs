@@ -157,7 +157,8 @@ fn try_ir_path(
         .jit()
         .record_call(arity_id, Arc::clone(&ir_func), profile_args);
 
-    Some(execute_ir(f, arity, &ir_func, args, caller_env))
+    let liveness = caller_env.globals.ir_cache().liveness(arity_id, &ir_func);
+    Some(execute_ir(f, arity, &ir_func, args, caller_env, liveness))
 }
 
 /// Whether all IR functionality is disabled (`CLJRS_NO_IR`).  Cached: the
@@ -330,6 +331,7 @@ fn execute_ir(
     ir_func: &cljrs_ir::IrFunction,
     args: &[Value],
     caller_env: &mut Env,
+    liveness: Option<Arc<cljrs_ir::liveness::Liveness>>,
 ) -> EvalResult {
     let _caller_root = crate::env::gc_roots::push_env_root(caller_env);
     let mut env = Env::with_closure(caller_env.globals.clone(), &f.defining_ns, f);
@@ -379,13 +381,14 @@ fn execute_ir(
     // OSR (Phase 10.4) is enabled here — this path has a stable arity
     // identity, so a hot loop inside a single call can promote to native
     // code mid-run.
-    let result = crate::tiered::ir_interp::interpret_ir_with_osr(
+    let result = crate::tiered::ir_interp::interpret_ir_with_liveness(
         ir_func,
         ir_args,
         &caller_env.globals,
         &f.defining_ns,
         &mut env,
         Some(arity.ir_arity_id),
+        liveness,
     );
 
     crate::env::callback::pop_eval_context();
@@ -473,7 +476,11 @@ fn call_jit_native(
     if caller_env.globals.jit().is_deopt_result(result_ptr) {
         caller_env.globals.jit().record_deopt(arity.ir_arity_id);
         if let Some(ir_func) = caller_env.globals.ir_cache().get(arity.ir_arity_id) {
-            return execute_ir(f, arity, &ir_func, args, caller_env);
+            let liveness = caller_env
+                .globals
+                .ir_cache()
+                .liveness(arity.ir_arity_id, &ir_func);
+            return execute_ir(f, arity, &ir_func, args, caller_env, liveness);
         }
         return crate::interp::apply::call_cljrs_fn(f, args, caller_env);
     }

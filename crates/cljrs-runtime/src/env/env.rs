@@ -66,6 +66,18 @@ impl Frame {
         }
         None
     }
+
+    /// Retire the newest binding with `name` by replacing it with `Nil`.
+    pub fn retire_binding(&mut self, name: &str) {
+        if let Some((_, value)) = self
+            .bindings
+            .iter_mut()
+            .rev()
+            .find(|(binding_name, _)| binding_name.as_ref() == name)
+        {
+            *value = Value::Nil;
+        }
+    }
 }
 
 // ── GlobalEnv ─────────────────────────────────────────────────────────────────
@@ -1187,6 +1199,17 @@ impl Env {
         }
         // If there are no frames, the binding is silently dropped.
         // Callers must push a frame first.
+    }
+
+    /// Replace a local binding in the newest frame with `Nil`.
+    ///
+    /// This is used by the IR interpreter after SSA liveness has proved that
+    /// a parameter is no longer observable; it leaves shadowing/frame shape
+    /// unchanged while removing the obsolete GC reference.
+    pub fn retire_binding(&mut self, name: &str) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.retire_binding(name);
+        }
     }
 
     /// Look up `name`: local frames (innermost first), then the current namespace.
