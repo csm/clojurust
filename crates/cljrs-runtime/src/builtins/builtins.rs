@@ -2133,7 +2133,7 @@ impl Iterator for ValueIter {
 
 // ── Helper: value to sequence vector (eager — use only when random access is needed) ──
 
-pub(crate) fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
+pub fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
     match v {
         Value::List(_)
         | Value::Map(_)
@@ -2737,7 +2737,16 @@ pub fn builtin_mod(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("mod by zero".into()));
             }
-            Ok(Value::Long(((a % b) + b) % b))
+            // Floor the truncated remainder.  `r + b` cannot overflow because
+            // the two have opposite signs, and `wrapping_rem` answers 0 for
+            // `Long/MIN_VALUE` by -1.
+            let r = a.wrapping_rem(b);
+            let floored = if r != 0 && (r < 0) != (b < 0) {
+                r + b
+            } else {
+                r
+            };
+            Ok(Value::Long(floored))
         }
     }
 }
@@ -2793,7 +2802,7 @@ fn builtin_rem(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("rem by zero".into()));
             }
-            Ok(Value::Long(a % b))
+            Ok(Value::Long(a.wrapping_rem(b)))
         }
     }
 }
@@ -2845,7 +2854,8 @@ fn builtin_quot(args: &[Value]) -> ValueResult<Value> {
             if b == 0 {
                 return Err(ValueError::Other("quot by zero".into()));
             }
-            Ok(Value::Long(a / b))
+            // As in Clojure, `Long/MIN_VALUE` by -1 wraps rather than traps.
+            Ok(Value::Long(a.wrapping_div(b)))
         }
     }
 }
@@ -3526,7 +3536,8 @@ fn builtin_empty_q(args: &[Value]) -> ValueResult<Value> {
             let realized = s.get().try_realize()?;
             return builtin_empty_q(&[realized]);
         }
-        Value::Cons(c) => matches!(c.get().head, Value::Nil),
+        // A cons cell always has a head, even when that head is nil.
+        Value::Cons(_) => false,
         Value::Queue(q) => q.get().count() == 0,
         _ => {
             return Err(ValueError::WrongType {

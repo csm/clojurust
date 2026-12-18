@@ -40,6 +40,9 @@ pub type CodegenResult<T> = Result<T, CodegenError>;
 /// Cached `FuncId`s for runtime bridge functions.
 struct RuntimeFuncs {
     rt_safepoint: FuncId,
+    rt_frame_mark: FuncId,
+    rt_frame_return: FuncId,
+    rt_frame_recur: FuncId,
     rt_error_flag_ptr: FuncId,
     rt_native_frame_depth: FuncId,
     rt_native_frame_cleanup: FuncId,
@@ -368,6 +371,7 @@ impl<M: Module> Compiler<M> {
                     ptr_type: self.ptr_type,
                     var_map: HashMap::new(),
                     block_map: HashMap::new(),
+                    loop_marks: HashMap::new(),
                     user_funcs: &self.user_funcs,
                     region_param: None,
                     reprs,
@@ -479,6 +483,10 @@ struct FunctionTranslator<'a, 'b, M: Module> {
     user_funcs: &'b HashMap<Arc<str>, FuncId>,
     /// Maps IR BlockId → Cranelift Block.
     block_map: HashMap<BlockId, cranelift_codegen::ir::Block>,
+    /// The allocation-root mark of each loop header (`RecurJump` target),
+    /// taken on every edge that enters the loop from outside and released to
+    /// on each back-edge.
+    loop_marks: HashMap<BlockId, Variable>,
     /// The hidden trailing region parameter (`*mut Region`), present iff the
     /// function being translated is a region-parameterised variant
     /// (`IrFunction::takes_region_param`).  Bound by `Inst::RegionParam`.
@@ -551,6 +559,7 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
             }
 
             self.enter_native_frame();
+            self.declare_loop_marks(ir_func)?;
             // GC safepoint at function entry.
             self.emit_safepoint()?;
         }
@@ -588,6 +597,70 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
         }
 
         self.builder.seal_all_blocks();
+        Ok(())
+    }
+
+    /// Declare a mark variable per loop header, defined on every path.
+    fn declare_loop_marks(&mut self, ir_func: &IrFunction) -> CodegenResult<()> {
+        for block in &ir_func.blocks {
+            if let Terminator::RecurJump { target, .. } = &block.terminator
+                && !self.loop_marks.contains_key(target)
+            {
+                let var = self.builder.declare_var(types::I64);
+                let mark = self.call_rt_0(self.rt.rt_frame_mark)?;
+                self.builder.def_var(var, mark);
+                self.loop_marks.insert(*target, var);
+            }
+        }
+        Ok(())
+    }
+
+    /// Before an ordinary jump or branch to `target`: if it is a loop header,
+    /// this edge enters the loop, so re-take its mark here.  Everything
+    /// allocated up to this point stays rooted across the iterations.
+    fn mark_loop_entry(&mut self, target: BlockId) -> CodegenResult<()> {
+        if let Some(&var) = self.loop_marks.get(&target) {
+            let mark = self.call_rt_0(self.rt.rt_frame_mark)?;
+            self.builder.def_var(var, mark);
+        }
+        Ok(())
+    }
+
+    /// At a back-edge to `target`, release the finished iteration's
+    /// allocations.  Only the boxed `recur` arguments are live beyond it from
+    /// inside the loop; the bridge may replace them with rooted copies.
+    fn emit_loop_release(
+        &mut self,
+        target: BlockId,
+        boxed: &mut [(usize, cranelift_codegen::ir::Value)],
+        args: &mut [BlockArg],
+    ) -> CodegenResult<()> {
+        let Some(&var) = self.loop_marks.get(&target) else {
+            return Ok(());
+        };
+        let mark = self.builder.use_var(var);
+        let n = boxed.len();
+        let slot = self
+            .builder
+            .create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                (n.max(1) * 8) as u32,
+                3,
+            ));
+        for (i, (_, val)) in boxed.iter().enumerate() {
+            self.builder.ins().stack_store(*val, slot, (i * 8) as i32);
+        }
+        let addr = self.builder.ins().stack_addr(self.ptr_type, slot, 0);
+        let count = self.builder.ins().iconst(types::I64, n as i64);
+        let release = self.import_func(self.rt.rt_frame_recur);
+        self.builder.ins().call(release, &[mark, addr, count]);
+        for (i, (position, _)) in boxed.iter().enumerate() {
+            let reloaded = self
+                .builder
+                .ins()
+                .stack_load(self.ptr_type, slot, (i * 8) as i32);
+            args[*position] = BlockArg::Value(reloaded);
+        }
         Ok(())
     }
 
@@ -727,6 +800,7 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
             self.region_param = Some(params[ir_func.params.len()]);
         }
 
+        self.declare_loop_marks(ir_func)?;
         self.emit_safepoint()?;
         let entry = self.block_map[&ir_func.blocks[0].id];
         self.builder.ins().jump(entry, &[]);
@@ -1310,6 +1384,7 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
             }
 
             Terminator::Jump(target) => {
+                self.mark_loop_entry(*target)?;
                 let clif_block = self.block_map[target];
                 let phi_args = self.collect_phi_args(*target, current_block_id, ir_func)?;
                 self.builder.ins().jump(clif_block, &phi_args);
@@ -1320,6 +1395,8 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
                 then_block,
                 else_block,
             } => {
+                self.mark_loop_entry(*then_block)?;
+                self.mark_loop_entry(*else_block)?;
                 let then_b = self.block_map[then_block];
                 let else_b = self.block_map[else_block];
                 let then_args = self.collect_phi_args(*then_block, current_block_id, ir_func)?;
@@ -1349,14 +1426,13 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
             }
 
             Terminator::RecurJump { target, args } => {
-                // GC safepoint before looping back, so tight recur
-                // loops cooperate with the collector.
-                self.emit_safepoint()?;
                 let clif_block = self.block_map[target];
                 // Recur args feed the target's phis positionally; coerce each
                 // to its phi's representation (boxing into boxed phis).
                 let target_block = ir_func.blocks.iter().find(|b| b.id == *target);
                 let mut arg_vals: Vec<BlockArg> = Vec::with_capacity(args.len());
+                // Boxed arguments, by position: what survives the iteration.
+                let mut boxed = Vec::new();
                 match target_block {
                     Some(tb) => {
                         for (a, phi) in args.iter().zip(tb.phis.iter()) {
@@ -1364,15 +1440,26 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
                                 Inst::Phi(dst, _) => self.repr_of(*dst),
                                 _ => Repr::Boxed,
                             };
-                            arg_vals.push(BlockArg::Value(self.coerce_to(*a, target_repr)?));
+                            let val = self.coerce_to(*a, target_repr)?;
+                            if !matches!(target_repr, Repr::Long | Repr::Double | Repr::Bool) {
+                                boxed.push((arg_vals.len(), val));
+                            }
+                            arg_vals.push(BlockArg::Value(val));
                         }
                     }
                     None => {
                         for a in args {
-                            arg_vals.push(BlockArg::Value(self.use_var_boxed(*a)?));
+                            let val = self.use_var_boxed(*a)?;
+                            boxed.push((arg_vals.len(), val));
+                            arg_vals.push(BlockArg::Value(val));
                         }
                     }
                 }
+                self.emit_loop_release(*target, &mut boxed, &mut arg_vals)?;
+                // GC safepoint before looping back, so tight recur loops
+                // cooperate with the collector.  It follows the release so a
+                // collection here can reclaim the finished iteration.
+                self.emit_safepoint()?;
                 self.builder.ins().jump(clif_block, &arg_vals);
             }
 
@@ -1530,6 +1617,8 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
             self.rt.rt_truthiness,
             self.rt.rt_gas_charge,
             self.rt.rt_deopt,
+            self.rt.rt_frame_mark,
+            self.rt.rt_frame_return,
         ]
         .contains(&function)
         {
@@ -2544,9 +2633,25 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
         for a in args {
             arg_vals.push(self.use_var_boxed(*a)?);
         }
-        let call = self.builder.ins().call(func_ref, &arg_vals);
+        self.emit_scoped_call(func_ref, &arg_vals)
+    }
+
+    /// Call a user function directly, inside an allocation frame.
+    ///
+    /// Dynamic calls get a frame from the callee's wrapper; a direct call has
+    /// none, so without this its temporaries stay rooted until the outermost
+    /// compiled function returns.
+    fn emit_scoped_call(
+        &mut self,
+        func_ref: cranelift_codegen::ir::FuncRef,
+        arg_vals: &[cranelift_codegen::ir::Value],
+    ) -> CodegenResult<cranelift_codegen::ir::Value> {
+        let mark = self.call_rt_0(self.rt.rt_frame_mark)?;
+        let call = self.builder.ins().call(func_ref, arg_vals);
+        let raw = self.builder.inst_results(call)[0];
+        let result = self.call_rt_2(self.rt.rt_frame_return, mark, raw)?;
         self.emit_error_check()?;
-        Ok(self.builder.inst_results(call)[0])
+        Ok(result)
     }
 
     /// Like [`emit_direct_call`](Self::emit_direct_call) but appends one
@@ -2567,9 +2672,7 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
             arg_vals.push(self.use_var_boxed(*a)?);
         }
         arg_vals.push(extra);
-        let call = self.builder.ins().call(func_ref, &arg_vals);
-        self.emit_error_check()?;
-        Ok(self.builder.inst_results(call)[0])
+        self.emit_scoped_call(func_ref, &arg_vals)
     }
 
     /// Emit an unknown function call through `rt_call_ic` — `rt_call` with a
@@ -2749,6 +2852,9 @@ fn declare_runtime_funcs<M: Module>(
 
     Ok(RuntimeFuncs {
         rt_safepoint,
+        rt_frame_mark: declare_rt(module, "rt_frame_mark", &[], types::I64)?,
+        rt_frame_return: declare_rt(module, "rt_frame_return", &[types::I64, ptr], ptr)?,
+        rt_frame_recur: declare_rt_void(module, "rt_frame_recur", &[types::I64, ptr, types::I64])?,
         rt_error_flag_ptr: declare_rt(module, "rt_error_flag_ptr", &[], ptr)?,
         rt_native_frame_depth: declare_rt(module, "rt_native_frame_depth", &[], ptr)?,
         rt_native_frame_cleanup: declare_rt_void(module, "rt_native_frame_cleanup", &[ptr])?,

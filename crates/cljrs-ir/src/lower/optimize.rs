@@ -855,8 +855,60 @@ fn wrap_function_region(mut ir_func: IrFunction) -> IrFunction {
     ir_func
 }
 
+/// Whether one call of `ir_func` does a bounded amount of work: no loops, and
+/// nothing that runs other code.
+///
+/// A function-scoped region is also where the runtime bridges put their own
+/// collection results while it is open, including those of every callee, and
+/// none of it is freed until the function returns.  Around a `-main`, or any
+/// function that drives the program, that is all of memory.
+fn does_bounded_work(ir_func: &IrFunction) -> bool {
+    ir_func.blocks.iter().all(|block| {
+        !matches!(block.terminator, Terminator::RecurJump { .. })
+            && block.insts.iter().all(|inst| match inst {
+                Inst::Call(..) | Inst::CallDirect(..) | Inst::CallWithRegion(..) => false,
+                Inst::CallKnown(_, known, _) => !runs_unbounded_work(known),
+                _ => true,
+            })
+    })
+}
+
+/// Known functions that call back into user code, or walk a sequence that may
+/// be produced by it.
+fn runs_unbounded_work(known: &KnownFn) -> bool {
+    !matches!(
+        known,
+        KnownFn::Vector
+            | KnownFn::HashMap
+            | KnownFn::HashSet
+            | KnownFn::List
+            | KnownFn::Assoc
+            | KnownFn::Dissoc
+            | KnownFn::Conj
+            | KnownFn::Disj
+            | KnownFn::Get
+            | KnownFn::Nth
+            | KnownFn::Contains
+            | KnownFn::Add
+            | KnownFn::Sub
+            | KnownFn::Mul
+            | KnownFn::Div
+            | KnownFn::Rem
+            | KnownFn::Mod
+            | KnownFn::Eq
+            | KnownFn::Lt
+            | KnownFn::Gt
+            | KnownFn::Lte
+            | KnownFn::Gte
+            | KnownFn::IsNil
+            | KnownFn::IsVector
+            | KnownFn::IsMap
+            | KnownFn::IsSeq
+    )
+}
+
 /// Apply function-scope region wrapping to every function in the tree that is
-/// provably scalar-returning.  Subfunctions are processed first so the parent's
+/// provably scalar-returning and does bounded work.  Subfunctions are processed first so the parent's
 /// analysis sees final instruction shapes.
 fn wrap_scalar_returning(ir_func: IrFunction) -> IrFunction {
     let mut ir_func = ir_func;
@@ -866,7 +918,7 @@ fn wrap_scalar_returning(ir_func: IrFunction) -> IrFunction {
         .map(wrap_scalar_returning)
         .collect();
 
-    if is_scalar_returning(&ir_func) {
+    if is_scalar_returning(&ir_func) && does_bounded_work(&ir_func) {
         wrap_function_region(ir_func)
     } else {
         ir_func

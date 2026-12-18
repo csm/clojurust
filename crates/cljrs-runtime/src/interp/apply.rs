@@ -361,10 +361,8 @@ fn eval_method_call(method: &str, arg_forms: &[Form], env: &mut Env) -> EvalResu
         )));
     }
     let target = eval(&arg_forms[0], env)?;
-    let args: Vec<Value> = arg_forms[1..]
-        .iter()
-        .map(|f| eval(f, env))
-        .collect::<EvalResult<_>>()?;
+    let _target_root = crate::env::gc_roots::root_value(&target);
+    let args = crate::interp::eval::eval_rooted(&arg_forms[1..], env)?;
 
     dispatch_method(method, &target, &args)
 }
@@ -1029,11 +1027,10 @@ fn handle_vswap(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let vol_val = eval(&arg_forms[0], env)?;
+    let _vol_val_root = crate::env::gc_roots::root_value(&vol_val);
     let f = eval(&arg_forms[1], env)?;
-    let extra: Vec<Value> = arg_forms[2..]
-        .iter()
-        .map(|a| eval(a, env))
-        .collect::<EvalResult<_>>()?;
+    let _f_root = crate::env::gc_roots::root_value(&f);
+    let extra = crate::interp::eval::eval_rooted(&arg_forms[2..], env)?;
 
     match vol_val {
         Value::Volatile(v) => {
@@ -1083,6 +1080,7 @@ fn handle_vreset(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let vol_val = eval(&arg_forms[0], env)?;
+    let _vol_val_root = crate::env::gc_roots::root_value(&vol_val);
     let new_val = eval(&arg_forms[1], env)?;
     match &vol_val {
         Value::Volatile(v) => {
@@ -1125,10 +1123,7 @@ fn handle_atom_call(arg_forms: &[Form], env: &mut Env) -> EvalResult {
     // Atom container outlives all scratch regions.
     #[cfg(feature = "no-gc")]
     let _static_ctx = cljrs_gc::alloc_ctx::StaticCtxGuard::new();
-    let args: Vec<Value> = arg_forms
-        .iter()
-        .map(|f| eval(f, env))
-        .collect::<EvalResult<_>>()?;
+    let args = crate::interp::eval::eval_rooted(arg_forms, env)?;
     eval_atom(args, env)
 }
 
@@ -1267,6 +1262,7 @@ fn handle_reset_bang(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let atom_val = eval(&arg_forms[0], env)?;
+    let _atom_val_root = crate::env::gc_roots::root_value(&atom_val);
     let new_val = eval(&arg_forms[1], env)?;
 
     let atom = match &atom_val {
@@ -1305,10 +1301,7 @@ fn validate_atom_value(atom: &GcPtr<Atom>, new_val: &Value, env: &mut Env) -> Ev
 // ── swap! ─────────────────────────────────────────────────────────────────────
 
 fn handle_swap_call(arg_forms: &[Form], env: &mut Env) -> EvalResult {
-    let evaled: Vec<Value> = arg_forms
-        .iter()
-        .map(|f| eval(f, env))
-        .collect::<EvalResult<_>>()?;
+    let evaled = crate::interp::eval::eval_rooted(arg_forms, env)?;
     eval_swap_bang(evaled, env)
 }
 
@@ -1325,6 +1318,7 @@ fn handle_with_bindings(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let map_val = eval(&arg_forms[0], env)?;
+    let _map_val_root = crate::env::gc_roots::root_value(&map_val);
     let func_val = eval(&arg_forms[1], env)?;
 
     let mut frame: HashMap<usize, Value> = HashMap::new();
@@ -1357,11 +1351,10 @@ fn handle_alter_var_root(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let var_val = eval(&arg_forms[0], env)?;
+    let _var_val_root = crate::env::gc_roots::root_value(&var_val);
     let f = eval(&arg_forms[1], env)?;
-    let extra: Vec<Value> = arg_forms[2..]
-        .iter()
-        .map(|form| eval(form, env))
-        .collect::<EvalResult<_>>()?;
+    let _f_root = crate::env::gc_roots::root_value(&f);
+    let extra = crate::interp::eval::eval_rooted(&arg_forms[2..], env)?;
 
     let vp = match &var_val {
         Value::Var(vp) => vp.clone(),
@@ -1398,11 +1391,10 @@ fn handle_vary_meta(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let obj = eval(&arg_forms[0], env)?;
+    let _obj_root = crate::env::gc_roots::root_value(&obj);
     let f = eval(&arg_forms[1], env)?;
-    let extra: Vec<Value> = arg_forms[2..]
-        .iter()
-        .map(|form| eval(form, env))
-        .collect::<EvalResult<_>>()?;
+    let _f_root = crate::env::gc_roots::root_value(&f);
+    let extra = crate::interp::eval::eval_rooted(&arg_forms[2..], env)?;
 
     let current_meta = match &obj {
         Value::Var(vp) => vp.get().get_meta().unwrap_or(Value::Nil),
@@ -1950,11 +1942,10 @@ fn handle_alter_meta(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let obj = eval(&arg_forms[0], env)?;
+    let _obj_root = crate::env::gc_roots::root_value(&obj);
     let f = eval(&arg_forms[1], env)?;
-    let extra: Vec<Value> = arg_forms[2..]
-        .iter()
-        .map(|form| eval(form, env))
-        .collect::<EvalResult<_>>()?;
+    let _f_root = crate::env::gc_roots::root_value(&f);
+    let extra = crate::interp::eval::eval_rooted(&arg_forms[2..], env)?;
 
     let current_meta = match &obj {
         Value::Var(vp) => vp
@@ -1982,6 +1973,7 @@ fn handle_ns_resolve(arg_forms: &[Form], env: &mut Env) -> EvalResult {
         });
     }
     let ns_arg = eval(&arg_forms[0], env)?;
+    let _ns_arg_root = crate::env::gc_roots::root_value(&ns_arg);
     let sym_arg = eval(&arg_forms[1], env)?;
     let ns_name = ns_name_from_val(&ns_arg)?;
     let sym_name = match &sym_arg {
