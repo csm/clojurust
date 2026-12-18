@@ -75,6 +75,14 @@ impl Registers {
         self.expired_in[index] = Some(region);
     }
 
+    fn retain_live(&mut self, live: &cljrs_ir::liveness::LiveSet) {
+        for (index, value) in self.values.iter_mut().enumerate() {
+            if !live.contains(VarId(index as u32)) {
+                *value = None;
+            }
+        }
+    }
+
     fn get_cloned(&self, id: VarId) -> Value {
         self.get(id).clone()
     }
@@ -330,7 +338,7 @@ pub fn interpret_ir(
     ns: &Arc<str>,
     env: &mut Env,
 ) -> EvalResult {
-    interpret_ir_with_osr(ir_func, args, globals, ns, env, None)
+    interpret_ir_with_liveness(ir_func, args, globals, ns, env, None, None)
 }
 
 /// Like [`interpret_ir`], with OSR enabled when `osr_arity_id` is given.
@@ -347,7 +355,32 @@ pub fn interpret_ir_with_osr(
     env: &mut Env,
     osr_arity_id: Option<u64>,
 ) -> EvalResult {
-    interpret_ir_inner(ir_func, args, globals, ns, env, osr_arity_id, None)
+    interpret_ir_inner(ir_func, args, globals, ns, env, osr_arity_id, None, None)
+}
+
+/// Execute IR with exact snapshot liveness metadata.
+///
+/// The metadata is advisory: rejected or absent analysis retains the
+/// conservative whole-register-root behavior.
+pub fn interpret_ir_with_liveness(
+    ir_func: &IrFunction,
+    args: Vec<Value>,
+    globals: &Arc<GlobalEnv>,
+    ns: &Arc<str>,
+    env: &mut Env,
+    osr_arity_id: Option<u64>,
+    liveness: Option<Arc<cljrs_ir::liveness::Liveness>>,
+) -> EvalResult {
+    interpret_ir_inner(
+        ir_func,
+        args,
+        globals,
+        ns,
+        env,
+        osr_arity_id,
+        None,
+        liveness,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,6 +392,7 @@ fn interpret_ir_inner(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
+    liveness: Option<Arc<cljrs_ir::liveness::Liveness>>,
 ) -> EvalResult {
     cljrs_value::realization::catch_value(|| {
         interpret_ir_body(
@@ -369,6 +403,7 @@ fn interpret_ir_inner(
             env,
             osr_arity_id,
             inherited_region,
+            liveness.as_deref(),
         )
     })
     .unwrap_or_else(|message| Err(value_error_to_eval_error(message)))
@@ -383,6 +418,7 @@ fn interpret_ir_body(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
+    liveness: Option<&cljrs_ir::liveness::Liveness>,
 ) -> EvalResult {
     // GC safepoint at function entry.  Root the arguments first: a caller
     // such as a native `reduce` may hold the only reference to them.
@@ -468,6 +504,18 @@ fn interpret_ir_body(
             }
         }
 
+        if let Some(liveness) = liveness
+            && let Some(block_liveness) = liveness.blocks.get(&block.id)
+            && let Some(boundary) = block_liveness.boundaries.first()
+        {
+            regs.retain_live(boundary);
+            for (name, var) in &ir_func.params {
+                if !boundary.contains(*var) {
+                    env.retire_binding(name);
+                }
+            }
+        }
+
         // OSR transfer: once a hot loop header's compilation has been
         // requested, check for published native code each time we re-enter the
         // header (i.e. after its phis — the loop variables — are resolved).
@@ -495,7 +543,7 @@ fn interpret_ir_body(
         }
 
         // Execute instructions.
-        for inst in &block.insts {
+        for (index, inst) in block.insts.iter().enumerate() {
             execute_inst(
                 inst,
                 &mut regs,
@@ -505,6 +553,12 @@ fn interpret_ir_body(
                 ns,
                 env,
             )?;
+            if let Some(liveness) = liveness
+                && let Some(block_liveness) = liveness.blocks.get(&block.id)
+                && let Some(boundary) = block_liveness.boundaries.get(index + 1)
+            {
+                regs.retain_live(boundary);
+            }
         }
 
         // Execute terminator.
@@ -513,6 +567,11 @@ fn interpret_ir_body(
                 return Ok(regs.get_cloned(*var_id));
             }
             Terminator::Jump(target) => {
+                if let Some(liveness) = liveness
+                    && let Some(edge) = liveness.edges.get(&(block.id, *target))
+                {
+                    regs.retain_live(edge);
+                }
                 prev_block_id = block.id;
                 current_block_idx = resolve(target);
             }
@@ -525,6 +584,11 @@ fn interpret_ir_body(
                 let cond_val = regs.get(*cond);
                 let truthy = is_truthy(cond_val);
                 let target = if truthy { then_block } else { else_block };
+                if let Some(liveness) = liveness
+                    && let Some(edge) = liveness.edges.get(&(block.id, *target))
+                {
+                    regs.retain_live(edge);
+                }
                 current_block_idx = resolve(target);
             }
             Terminator::RecurJump { target, args: _ } => {
@@ -532,6 +596,11 @@ fn interpret_ir_body(
                 // file, which is rooted for the whole call, so the previous
                 // iterations' allocations need no alloc-frame roots: release
                 // them so the dead intermediates are collectable.
+                if let Some(liveness) = liveness
+                    && let Some(edge) = liveness.edges.get(&(block.id, *target))
+                {
+                    regs.retain_live(edge);
+                }
                 alloc_frame.release();
 
                 // GC safepoint at loop back-edge.
@@ -785,6 +854,7 @@ fn execute_inst(
                 env,
                 None,
                 regions.lookup(*region),
+                None,
             )?;
             regions.record_allocation(*region, *dst);
             regs.set(*dst, result);

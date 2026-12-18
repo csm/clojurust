@@ -12,6 +12,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod fnref;
+pub mod liveness;
 pub mod lower;
 pub mod osr;
 pub mod verify;
