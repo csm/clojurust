@@ -1295,9 +1295,9 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
             Ok(Value::Bool(result))
         }
         KnownFn::Lt | KnownFn::Gt | KnownFn::Lte | KnownFn::Gte => builtin_compare(known_fn, &args),
-        KnownFn::Identical => Ok(Value::Bool(
-            args.len() == 2 && std::ptr::eq(&args[0] as *const _, &args[1] as *const _),
-        )),
+        // The IR hands this two clones, so comparing their addresses answered
+        // false for every pair; the builtin owns the identity rules.
+        KnownFn::Identical => builtin_call_native("identical?", &args),
 
         // ── Type predicates ─────────────────────────────────────────────
         //
@@ -1318,7 +1318,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         ))),
         KnownFn::IsMap => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
-            Some(Value::Map(_))
+            Some(Value::Map(_) | Value::TypeInstance(_))
         ))),
         KnownFn::IsNumber => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
@@ -1529,7 +1529,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
             let mut args = args;
             let f = args.remove(0);
             let last = args.pop().unwrap();
-            let spread = crate::interp::destructure::value_to_seq_vec(&last)
+            let spread = crate::builtins::builtins::value_to_seq(&last)
                 .map_err(crate::env::error::value_error_to_eval_error)?;
             args.extend(spread);
             apply_value(&f, args, env)
@@ -1699,7 +1699,8 @@ fn known_fn_to_name(kf: &KnownFn) -> &'static str {
     }
 }
 
-/// Arithmetic dispatch for +, -, *, rem and the wrapping variants.
+/// Arithmetic dispatch for +, -, * and the wrapping variants, with other
+/// operations going to their builtin.
 fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
     if args.len() != 2 {
         return builtin_call_native(op, args);
@@ -1725,20 +1726,12 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
             "unchecked-add" => Ok(Value::Long(x.wrapping_add(*y))),
             "unchecked-subtract" => Ok(Value::Long(x.wrapping_sub(*y))),
             "unchecked-multiply" => Ok(Value::Long(x.wrapping_mul(*y))),
-            "rem" => {
-                if *y == 0 {
-                    Err(EvalError::Runtime("Divide by zero".to_string()))
-                } else {
-                    Ok(Value::Long(x % y))
-                }
-            }
             _ => builtin_call_native(op, args),
         },
         (Value::Double(x), Value::Double(y)) => match op {
             "+" | "unchecked-add" => Ok(Value::Double(x + y)),
             "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
             "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-            "rem" => Ok(Value::Double(x % y)),
             _ => builtin_call_native(op, args),
         },
         (Value::Long(x), Value::Double(y)) => {
@@ -1747,7 +1740,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(x * y)),
-                "rem" => Ok(Value::Double(x % y)),
                 _ => builtin_call_native(op, args),
             }
         }
@@ -1757,7 +1749,6 @@ fn builtin_arith(args: &[Value], op: &str) -> EvalResult {
                 "+" | "unchecked-add" => Ok(Value::Double(*x + y)),
                 "-" | "unchecked-subtract" => Ok(Value::Double(*x - y)),
                 "*" | "unchecked-multiply" => Ok(Value::Double(*x * y)),
-                "rem" => Ok(Value::Double(*x % y)),
                 _ => builtin_call_native(op, args),
             }
         }

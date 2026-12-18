@@ -48,11 +48,6 @@ struct Candidate {
     /// VarIds (in the *callee's* scope) of the `Returns` allocs that should
     /// become `RegionAlloc` in the cloned variant.
     returns_allocs: HashSet<VarId>,
-    /// Number of leading capture parameters the callee expects (computed as
-    /// `callee.params.len() - args.len()`).  Always 0 or 1 for stage 4 —
-    /// candidates with multi-capture callees are rejected upstream because
-    /// we can't reconstruct the captures from a `Call` site.
-    capture_count: usize,
 }
 
 // ── Resolution helpers ──────────────────────────────────────────────────────
@@ -418,7 +413,6 @@ fn rewrite_call_with_region_scope(
     func: &mut IrFunction,
     dst: VarId,
     target_name: Arc<str>,
-    capture_count: usize,
 ) -> bool {
     let Some((block_idx, inst_idx)) = find_call_by_dst(func, dst) else {
         return false;
@@ -484,25 +478,13 @@ fn rewrite_call_with_region_scope(
     let region_var = VarId(func.next_var);
     func.next_var += 1;
 
-    // Replace `Call` with `CallWithRegion`.  If the callee expects a leading
-    // self/closure capture parameter (`capture_count == 1`) prepend the
-    // call's own `callee` VarId so the cloned variant receives the closure
-    // object as its first argument — matching the `do_inline` calling
-    // convention.
-    let Inst::Call(call_dst, callee, args) = func.blocks[block_idx].insts[inst_idx].clone() else {
+    // Replace `Call` with `CallWithRegion`.
+    let Inst::Call(call_dst, _, args) = func.blocks[block_idx].insts[inst_idx].clone() else {
         return false;
     };
     debug_assert_eq!(call_dst, dst);
-    let full_args: Vec<VarId> = if capture_count == 1 {
-        let mut v = Vec::with_capacity(args.len() + 1);
-        v.push(callee);
-        v.extend(args);
-        v
-    } else {
-        args
-    };
     func.blocks[block_idx].insts[inst_idx] =
-        Inst::CallWithRegion(dst, target_name, full_args, region_var);
+        Inst::CallWithRegion(dst, target_name, args, region_var);
 
     apply_region_scope(func, scope, region_var);
 
@@ -554,20 +536,12 @@ fn collect_candidates_in(
             let Some(callee_fn) = ctx.registry.get(&callee_name) else {
                 continue;
             };
-            // The callee's `params` includes leading capture parameters
-            // (typically 0 or 1: the self-ref of a top-level `defn`).  For
-            // stage 4 we can only reconstruct the call's full argument list
-            // when there are 0 captures (pass through `args` 1-to-1) or
-            // exactly 1 capture (prepend the call site's `callee_var`, which
-            // *is* the closure object and serves as the self-ref).  Anything
-            // beyond a single self-cap requires knowing which closed-over
-            // values to pass — information not present at the call site.
-            let total_params = callee_fn.params.len();
-            if total_params < args.len() {
-                continue;
-            }
-            let capture_count = total_params - args.len();
-            if capture_count > 1 {
+            // A `Call` supplies only the user arguments.  Leading parameters
+            // beyond those are captures, and for a named `defn` the capture is
+            // the Var holding the function (which the body `deref`s), not the
+            // callee value this site loads.  The call site cannot reconstruct
+            // them, so such callees stay dynamic, as in the inliner.
+            if callee_fn.params.len() != args.len() {
                 continue;
             }
             let mut returns_allocs = returns_allocs_of(callee_fn, ctx);
@@ -600,7 +574,6 @@ fn collect_candidates_in(
                     dst: *dst,
                     callee_fn_name: callee_name,
                     returns_allocs,
-                    capture_count,
                 },
             });
         }
@@ -677,12 +650,7 @@ pub fn promote_cross_fn_allocs(mut root: IrFunction, ctx: &EscapeContext) -> IrF
         };
 
         let caller = fn_at_path_mut(&mut root, &path);
-        let _ok = rewrite_call_with_region_scope(
-            caller,
-            candidate.dst,
-            target_name,
-            candidate.capture_count,
-        );
+        let _ok = rewrite_call_with_region_scope(caller, candidate.dst, target_name);
         // If rewrite failed, the clone we installed is dead but harmless.
         // It will only be referenced from `CallWithRegion` instructions.
     }

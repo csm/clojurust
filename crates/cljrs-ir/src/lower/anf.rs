@@ -2583,11 +2583,14 @@ fn emit_binary_fold(ctx: &mut LowerCtx, kf: KnownFn, args: Vec<VarId>) -> R {
             ))),
         },
         1 => match &kf {
-            KnownFn::Add | KnownFn::Mul => Ok(args[0]),
-            KnownFn::Sub => {
-                let zero = ctx.emit_const(Const::Long(0));
+            KnownFn::Add | KnownFn::Mul | KnownFn::Sub => {
+                // Unary `+` and `*` must still reject a non-number, and unary
+                // `-` must keep the sign of `(- 0.0)`, which `0 - x` loses.
+                // A multiplication by 1 or -1 does both.
+                let factor = if matches!(kf, KnownFn::Sub) { -1 } else { 1 };
+                let factor = ctx.emit_const(Const::Long(factor));
                 let dst = ctx.fresh_var();
-                ctx.emit(Inst::CallKnown(dst, KnownFn::Sub, vec![zero, args[0]]));
+                ctx.emit(Inst::CallKnown(dst, KnownFn::Mul, vec![factor, args[0]]));
                 Ok(dst)
             }
             KnownFn::Div => {
@@ -2694,39 +2697,6 @@ fn try_inline_expansion(
             ctx.emit(Inst::CallKnown(dst, KnownFn::Sub, vec![x, one]));
             Ok(Some(dst))
         }
-        "unchecked-inc" | "unchecked-inc-int" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("unchecked-inc needs 1 arg"))?,
-            )?;
-            let one = ctx.emit_const(Const::Long(1));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::UncheckedAdd, vec![x, one]));
-            Ok(Some(dst))
-        }
-        "unchecked-dec" | "unchecked-dec-int" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("unchecked-dec needs 1 arg"))?,
-            )?;
-            let one = ctx.emit_const(Const::Long(1));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::UncheckedSub, vec![x, one]));
-            Ok(Some(dst))
-        }
-        "unchecked-negate" | "unchecked-negate-int" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("unchecked-negate needs 1 arg"))?,
-            )?;
-            let zero = ctx.emit_const(Const::Long(0));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::UncheckedSub, vec![zero, x]));
-            Ok(Some(dst))
-        }
         "not" => {
             let x = lower_form(
                 ctx,
@@ -2747,16 +2717,6 @@ fn try_inline_expansion(
             ctx.emit(Inst::CallKnown(eq, KnownFn::Eq, vec![a, b]));
             Ok(Some(emit_not(ctx, eq)))
         }
-        "zero?" => {
-            let x = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("zero? needs 1 arg"))?,
-            )?;
-            let zero = ctx.emit_const(Const::Long(0));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::Eq, vec![x, zero]));
-            Ok(Some(dst))
-        }
         "pos?" => {
             let x = lower_form(
                 ctx,
@@ -2776,32 +2736,6 @@ fn try_inline_expansion(
             let dst = ctx.fresh_var();
             ctx.emit(Inst::CallKnown(dst, KnownFn::Lt, vec![x, zero]));
             Ok(Some(dst))
-        }
-        "even?" => {
-            let x = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("even? needs 1 arg"))?,
-            )?;
-            let two = ctx.emit_const(Const::Long(2));
-            let rem = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(rem, KnownFn::Rem, vec![x, two]));
-            let zero = ctx.emit_const(Const::Long(0));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::Eq, vec![rem, zero]));
-            Ok(Some(dst))
-        }
-        "odd?" => {
-            let x = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("odd? needs 1 arg"))?,
-            )?;
-            let two = ctx.emit_const(Const::Long(2));
-            let rem = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(rem, KnownFn::Rem, vec![x, two]));
-            let zero = ctx.emit_const(Const::Long(0));
-            let eq = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(eq, KnownFn::Eq, vec![rem, zero]));
-            Ok(Some(emit_not(ctx, eq)))
         }
         "true?" => {
             let x = lower_form(
@@ -2824,39 +2758,16 @@ fn try_inline_expansion(
             ctx.emit(Inst::CallKnown(dst, KnownFn::Identical, vec![x, f]));
             Ok(Some(dst))
         }
-        "max" => {
-            let a = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("max needs 2 args"))?,
-            )?;
-            let b = lower_form(
-                ctx,
-                args.get(1).ok_or_else(|| malformed("max needs 2 args"))?,
-            )?;
-            Ok(Some(emit_max(ctx, a, b)))
-        }
-        "min" => {
-            let a = lower_form(
-                ctx,
-                args.first().ok_or_else(|| malformed("min needs 2 args"))?,
-            )?;
-            let b = lower_form(
-                ctx,
-                args.get(1).ok_or_else(|| malformed("min needs 2 args"))?,
-            )?;
-            Ok(Some(emit_min(ctx, a, b)))
-        }
-        "empty?" => {
-            let x = lower_form(
-                ctx,
-                args.first()
-                    .ok_or_else(|| malformed("empty? needs 1 arg"))?,
-            )?;
-            let seq_dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(seq_dst, KnownFn::Seq, vec![x]));
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::CallKnown(dst, KnownFn::IsNil, vec![seq_dst]));
-            Ok(Some(dst))
+        // Only the two-argument form is inlined; other arities call the function.
+        "max" | "min" if args.len() == 2 => {
+            let a = lower_form(ctx, &args[0])?;
+            let b = lower_form(ctx, &args[1])?;
+            let prefers_a = if core_name == "max" {
+                KnownFn::Gte
+            } else {
+                KnownFn::Lte
+            };
+            Ok(Some(emit_extremum(ctx, prefers_a, a, b)))
         }
         _ => Ok(None),
     }
@@ -2889,49 +2800,51 @@ fn emit_not(ctx: &mut LowerCtx, x: VarId) -> VarId {
     dst
 }
 
-fn emit_max(ctx: &mut LowerCtx, a: VarId, b: VarId) -> VarId {
-    let cmp = ctx.fresh_var();
-    ctx.emit(Inst::CallKnown(cmp, KnownFn::Gt, vec![a, b]));
-    let then_block = ctx.fresh_block();
-    let else_block = ctx.fresh_block();
-    let join_block = ctx.fresh_block();
-    ctx.finish_block(Terminator::Branch {
-        cond: cmp,
-        then_block,
-        else_block,
-    });
-    ctx.start_block(then_block);
-    let then_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(else_block);
-    let else_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(join_block);
-    let dst = ctx.fresh_var();
-    ctx.emit_phi(dst, vec![(then_exit, a), (else_exit, b)]);
-    dst
-}
+/// `(if (prefers_a a b) a (if (<= a a) b a))`: the two-argument arity of
+/// `clojure.core/max` and `min`, which this must match exactly.  `(<= a a)` is
+/// false only for NaN.
+fn emit_extremum(ctx: &mut LowerCtx, prefers_a: KnownFn, a: VarId, b: VarId) -> VarId {
+    let take_a = ctx.fresh_block();
+    let test_nan = ctx.fresh_block();
+    let take_b = ctx.fresh_block();
+    let keep_nan = ctx.fresh_block();
+    let join = ctx.fresh_block();
 
-fn emit_min(ctx: &mut LowerCtx, a: VarId, b: VarId) -> VarId {
-    let cmp = ctx.fresh_var();
-    ctx.emit(Inst::CallKnown(cmp, KnownFn::Lt, vec![a, b]));
-    let then_block = ctx.fresh_block();
-    let else_block = ctx.fresh_block();
-    let join_block = ctx.fresh_block();
+    let preferred = ctx.fresh_var();
+    ctx.emit(Inst::CallKnown(preferred, prefers_a, vec![a, b]));
     ctx.finish_block(Terminator::Branch {
-        cond: cmp,
-        then_block,
-        else_block,
+        cond: preferred,
+        then_block: take_a,
+        else_block: test_nan,
     });
-    ctx.start_block(then_block);
-    let then_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(else_block);
-    let else_exit = ctx.current_block_id();
-    ctx.finish_block(Terminator::Jump(join_block));
-    ctx.start_block(join_block);
+
+    ctx.start_block(take_a);
+    let take_a_exit = ctx.current_block_id();
+    ctx.finish_block(Terminator::Jump(join));
+
+    ctx.start_block(test_nan);
+    let ordered = ctx.fresh_var();
+    ctx.emit(Inst::CallKnown(ordered, KnownFn::Lte, vec![a, a]));
+    ctx.finish_block(Terminator::Branch {
+        cond: ordered,
+        then_block: take_b,
+        else_block: keep_nan,
+    });
+
+    ctx.start_block(take_b);
+    let take_b_exit = ctx.current_block_id();
+    ctx.finish_block(Terminator::Jump(join));
+
+    ctx.start_block(keep_nan);
+    let keep_nan_exit = ctx.current_block_id();
+    ctx.finish_block(Terminator::Jump(join));
+
+    ctx.start_block(join);
     let dst = ctx.fresh_var();
-    ctx.emit_phi(dst, vec![(then_exit, a), (else_exit, b)]);
+    ctx.emit_phi(
+        dst,
+        vec![(take_a_exit, a), (take_b_exit, b), (keep_nan_exit, a)],
+    );
     dst
 }
 

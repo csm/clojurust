@@ -1,6 +1,6 @@
 //! Compile a single [`IrFunction`] to native code via Cranelift JIT.
 
-use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Module};
 
 use crate::codegen::new_compiler_from_module;
@@ -27,6 +27,32 @@ pub(crate) struct CompiledFn {
 // that holds the pointer; the module is `Send`.
 unsafe impl Send for CompiledFn {}
 
+/// Address space reserved for one module's code and data.  Only the pages a
+/// module actually fills are ever committed.
+const MODULE_ARENA_BYTES: usize = 16 << 20;
+
+/// A `JITBuilder` with the runtime symbols registered and all of the module's
+/// memory drawn from one contiguous reservation.
+///
+/// The default provider allocates code and constant data separately from the
+/// system allocator.  Once the managed heap has grown by gigabytes the two can
+/// land more than 2 GiB apart, beyond the reach of a PC-relative reference:
+/// relocation then panics, and whatever was being compiled stays interpreted
+/// for the rest of the process.
+fn new_jit_builder() -> Result<JITBuilder, String> {
+    let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
+        .map_err(|e| format!("JITBuilder::new: {e}"))?;
+    let arena = ArenaMemoryProvider::new_with_size(MODULE_ARENA_BYTES)
+        .map_err(|e| format!("reserve JIT memory: {e}"))?;
+    builder.memory_provider(Box::new(arena));
+
+    // Register all rt_abi runtime bridge symbols so JIT-emitted IMPORT calls
+    // resolve in-process.  Without explicit registration, dlsym would be used;
+    // on most platforms, static-binary symbols are not dlsym-visible.
+    register_rt_abi_symbols(&mut builder);
+    Ok(builder)
+}
+
 /// Compile `ir_func` to native code, returning the function pointer and the
 /// owning module.  `func_name` only names the symbol inside this module
 /// (each compilation gets its own `JITModule`).
@@ -39,13 +65,7 @@ pub(crate) fn compile_jit(
     ir_func: &IrFunction,
     specs: &[Repr],
 ) -> Result<CompiledFn, String> {
-    let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
-        .map_err(|e| format!("JITBuilder::new: {e}"))?;
-
-    // Register all rt_abi runtime bridge symbols so JIT-emitted IMPORT calls
-    // resolve in-process.  Without explicit registration, dlsym would be used;
-    // on most platforms, static-binary symbols are not dlsym-visible.
-    register_rt_abi_symbols(&mut builder);
+    let builder = new_jit_builder()?;
 
     let jit_module = JITModule::new(builder);
     let ptr_type = jit_module.isa().pointer_type();
@@ -102,9 +122,7 @@ pub(crate) fn compile_jit_poll(
     func_name: &str,
     ir_func: &IrFunction,
 ) -> Result<CompiledFn, String> {
-    let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
-        .map_err(|e| format!("JITBuilder::new: {e}"))?;
-    register_rt_abi_symbols(&mut builder);
+    let builder = new_jit_builder()?;
 
     let jit_module = JITModule::new(builder);
     let ptr_type = jit_module.isa().pointer_type();
@@ -189,6 +207,9 @@ fn register_rt_abi_symbols(builder: &mut JITBuilder) {
     #[rustfmt::skip]
     let symbols: &[(&str, *const u8)] = &[
         sym!(rt_safepoint),
+        sym!(rt_frame_mark),
+        sym!(rt_frame_return),
+        sym!(rt_frame_recur),
         sym!(rt_error_pending),
         sym!(rt_error_flag_ptr),
         sym!(rt_native_frame_depth),

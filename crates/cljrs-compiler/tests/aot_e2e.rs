@@ -894,9 +894,9 @@ fn test_str_concat() {
         r#"
 (println (str "a" "b" "c"))
 (println (str 1 "-" 2 "-" 3))
-(println (str nil))
+(println (str "[" (str nil) "]"))
 "#,
-        "abc\n1-2-3\nnil",
+        "abc\n1-2-3\n[]",
     );
 }
 
@@ -3416,4 +3416,104 @@ fn aot_versioned_symbols_resolve_per_isolate() {
         .unwrap();
     let stdout = run_binary("versioned-isolates", &binary);
     assert_eq!(stdout.trim(), "1 2\n[1 1 1]\n3", "{stdout}");
+}
+
+// ── Compiled helpers must agree with the interpreter ─────────────────────────
+
+/// The `rt_*` bridges have native fast paths for common types.  Each of these
+/// inputs misses the fast path, and used to get nil, false or the input back.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_collection_ops_handle_uncommon_inputs() {
+    assert_output(
+        "uncommon_inputs",
+        r#"
+(defn do-assoc [c k v] (assoc c k v))
+(defn do-conj [c v] (conj c v))
+(defn do-get [c k] (get c k))
+(defn do-lt [a b] (< a b))
+(defn do-seq [c] (seq c))
+(defn do-cons [x c] (cons x c))
+(defn do-empty [c] (empty? c))
+(defn -main [& _]
+  (println (do-assoc [1 2 3] 1 :b) (do-assoc nil :a 1))
+  (println (do-conj nil 1) (do-conj {} [:a 1]))
+  (println (do-get #{:a} :a) (do-get "abc" 1))
+  (println (do-lt 1 (/ 3 2)) (do-lt 1 (bigint "100000000000000000000")))
+  (println (vector? (do-seq [1 2])) (do-cons 0 [1 2]))
+  (println (do-empty "") (do-empty [1])))
+"#,
+        "[1 :b 3] {:a 1}\n(1) {:a 1}\n:a b\ntrue true\nfalse (0 1 2)\ntrue false",
+    );
+}
+
+/// A named `defn` takes the Var it recurses through as a hidden first
+/// parameter.  Region promotion passed the function value there instead.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_recursive_fn_with_discarded_collection_result() {
+    assert_output(
+        "recursive_region",
+        r#"
+(defn tree [d] (if (zero? d) [nil nil] [(tree (dec d)) (tree (dec d))]))
+(defn -main [& _]
+  (dotimes [_ 3] (tree 3))
+  (println :ok))
+"#,
+        ":ok",
+    );
+}
+
+/// Allocations made under a long-running compiled `-main`, through both loop
+/// back-edges and direct calls, must be collectable, and what is still live
+/// must survive the collections.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_loop_and_call_temporaries_are_reclaimed() {
+    let source = r#"
+(defn pick [n] (first [[n (str "s" n)] :x]))
+(defn tree [d] (if (zero? d) [nil nil] [(tree (dec d)) (tree (dec d))]))
+(defn size [t] (let [[l r] t] (if l (+ 1 (size l) (size r)) 1)))
+(defn -main [& _]
+  (let [keep (tree 6)]
+    (loop [i 0, last-pick (pick 0), total 0]
+      (if (< i 3000)
+        (let [p (pick i)]
+          (when-not (= (nth last-pick 1) (str "s" (nth last-pick 0)))
+            (println "corrupt" i))
+          (recur (inc i) p (+ total (size (tree 4)))))
+        (println total (size keep) (nth last-pick 1))))))
+"#;
+    assert_output("reclaim", source, "93000 127 s2999");
+
+    let dir = std::env::temp_dir().join("cljrs_aot_tests");
+    let stats = dir.join("reclaim_gc_stats.txt");
+    let output = Command::new(dir.join("reclaim_bin"))
+        .env("CLJRS_MEMORY_SOFT_LIMIT_MB", "4")
+        .env("CLJRS_GC_STATS", &stats)
+        .output()
+        .expect("run reclaim binary");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "93000 127 s2999"
+    );
+
+    let report = std::fs::read_to_string(&stats).expect("GC stats");
+    let count = |label: &str| -> u64 {
+        report
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .and_then(|rest| rest.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no {label} in:\n{report}"))
+    };
+    let allocated = report
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("GC allocations:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .expect("allocation count");
+    assert!(
+        count("Objects freed by GC:") > allocated / 2,
+        "most temporaries should be freed:\n{report}"
+    );
 }

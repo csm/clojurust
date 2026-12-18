@@ -729,6 +729,7 @@ fn eval_virtualized_chain(
         // Evaluate the non-collection arguments.
         let mut args = vec![transient.clone()];
         for arg_form in expr_forms.iter().skip(2) {
+            let _args_root = crate::env::gc_roots::root_values(&args);
             args.push(eval(arg_form, env)?);
         }
 
@@ -957,11 +958,9 @@ fn eval_loop_impl(args: &[Form], env: &mut Env, retire_frame: Option<usize>) -> 
 }
 
 fn eval_recur(args: &[Form], env: &mut Env) -> EvalResult {
-    let vals: Vec<Value> = args
-        .iter()
-        .map(|f| eval(f, env))
-        .collect::<EvalResult<_>>()?;
-    Err(EvalError::Recur(vals))
+    Err(EvalError::Recur(crate::interp::eval::eval_rooted(
+        args, env,
+    )?))
 }
 
 /// Eval body forms, propagating Recur without catching it.
@@ -2101,6 +2100,7 @@ fn eval_alias(args: &[Form], env: &mut Env) -> EvalResult {
         ));
     }
     let alias_val = eval(&args[0], env)?;
+    let _alias_val_root = crate::env::gc_roots::root_value(&alias_val);
     let ns_val = eval(&args[1], env)?;
 
     let alias_name = extract_ns_name(&alias_val)?;
