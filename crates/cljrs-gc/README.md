@@ -212,8 +212,10 @@ runtime fault, which the interpreter resolves at its next safepoint.
 
 Program-lifetime pointer safe to share across isolate threads.  Backed by the
 global `StaticArena` (in `no-gc` builds) or `Box::leak` (in GC builds).
-Unlike `GcPtr`, it wraps `*const T` directly (no `GcBox` header) and is
-`Send + Sync`.
+Unlike `GcPtr`, it wraps `*const T` directly (no `GcBox` header).  Like
+`&'static T`, it is `Send + Sync` only when `T: Sync`: all copies share one
+pointee, so a type with unsynchronised interior mutability (e.g. `Cell`)
+must not cross threads.
 
 ```rust
 pub struct StaticGcPtr<T: 'static>(NonNull<T>);
@@ -223,6 +225,8 @@ impl<T: 'static> StaticGcPtr<T> {
     pub fn ptr_eq(a: &Self, b: &Self) -> bool
 }
 impl<T: 'static> Clone for StaticGcPtr<T> { /* O(1) NonNull copy */ }
+unsafe impl<T: Sync + 'static> Send for StaticGcPtr<T> {}
+unsafe impl<T: Sync + 'static> Sync for StaticGcPtr<T> {}
 
 /// Allocate `value` as program-lifetime memory.
 /// no-gc: StaticArena bump-alloc; GC: Box::leak.

@@ -803,13 +803,30 @@ impl<T: Trace + 'static> Drop for GcPtr<T> {
 /// `StaticGcPtr<T>` wraps `*const T` — it does **not** involve a `GcBox`
 /// header — so it is independent of the GC build mode and carries no GC
 /// overhead.
+///
+/// `StaticGcPtr<T>` is `Send`/`Sync` only when `T: Sync`, because all copies
+/// share the same pointee.  A pointer to a type with unsynchronised interior
+/// mutability cannot cross threads:
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<cljrs_gc::StaticGcPtr<std::cell::Cell<u8>>>();
+/// ```
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<cljrs_gc::StaticGcPtr<std::cell::Cell<u8>>>();
+/// ```
 pub struct StaticGcPtr<T: 'static>(NonNull<T>);
 
-// SAFETY: program-lifetime allocations are never moved, freed, or mutated
-// after the initial write.  The stored types (Keyword, Symbol, …) are
-// themselves `Sync` (no unsynchronised interior mutability).
-unsafe impl<T: 'static> Send for StaticGcPtr<T> {}
-unsafe impl<T: 'static> Sync for StaticGcPtr<T> {}
+// SAFETY: program-lifetime allocations are never moved or freed, so a
+// `StaticGcPtr<T>` behaves exactly like a `&'static T`: every copy hands out
+// shared `&T` borrows of one pointee, and the pointee is never dropped.  Like
+// `&T`, it is therefore `Send` and `Sync` only when `T: Sync`; without that
+// bound a `Cell` (or any other unsynchronised interior mutability) stored
+// here could be mutated from two threads at once (issue #553).
+unsafe impl<T: Sync + 'static> Send for StaticGcPtr<T> {}
+unsafe impl<T: Sync + 'static> Sync for StaticGcPtr<T> {}
 
 impl<T: 'static> StaticGcPtr<T> {
     /// Borrow the contained value.
@@ -1589,6 +1606,21 @@ mod nogc_stubs {
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod static_gc_ptr_tests {
+    use super::StaticGcPtr;
+
+    /// Positive control for the `compile_fail` doctests on `StaticGcPtr`:
+    /// a `Sync` pointee keeps the pointer `Send + Sync` (issue #553).
+    #[test]
+    fn static_gc_ptr_is_send_sync_for_sync_pointee() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<StaticGcPtr<u8>>();
+        assert_send_sync::<StaticGcPtr<String>>();
+        assert_send_sync::<StaticGcPtr<std::sync::Mutex<u8>>>();
+    }
+}
 
 #[cfg(all(test, not(feature = "no-gc")))]
 mod tests {
