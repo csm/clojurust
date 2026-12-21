@@ -37,7 +37,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use web_time::Instant;
 
 use cljrs_ir::IrFunction;
@@ -53,7 +53,7 @@ pub enum IrCacheEntry {
     /// Successfully lowered IR function.
     Cached {
         ir: Arc<IrFunction>,
-        liveness: OnceLock<Option<Arc<cljrs_ir::liveness::Liveness>>>,
+        liveness: Option<Arc<cljrs_ir::liveness::Liveness>>,
         /// Coarse seconds (see [`now_secs`]) of the last [`IrCache::get`] hit.
         last_access: AtomicU64,
     },
@@ -112,26 +112,23 @@ impl IrCache {
         }
     }
 
-    /// Return liveness for the exact cached IR snapshot.
-    ///
-    /// `expected` prevents stale metadata from being used after an entry is
-    /// rebound or replaced. Unsupported metadata keeps the interpreter path
-    /// conservative.
-    pub fn liveness(
+    /// Fetch one consistent IR/analysis snapshot under a single read lock.
+    pub fn get_with_liveness(
         &self,
         id: u64,
-        expected: &Arc<IrFunction>,
-    ) -> Option<Arc<cljrs_ir::liveness::Liveness>> {
+    ) -> Option<(Arc<IrFunction>, Option<Arc<cljrs_ir::liveness::Liveness>>)> {
         let guard = self.entries.read().unwrap();
-        let IrCacheEntry::Cached { ir, liveness, .. } = guard.get(&id)? else {
-            return None;
-        };
-        if !Arc::ptr_eq(ir, expected) {
-            return None;
+        match guard.get(&id) {
+            Some(IrCacheEntry::Cached {
+                ir,
+                liveness,
+                last_access,
+            }) => {
+                last_access.store(now_secs(), Ordering::Relaxed);
+                Some((ir.clone(), liveness.clone()))
+            }
+            _ => None,
         }
-        liveness
-            .get_or_init(|| cljrs_ir::liveness::analyze(&ir.blocks).ok().map(Arc::new))
-            .clone()
     }
 
     /// Check if lowering should be attempted for this arity.
@@ -142,11 +139,13 @@ impl IrCache {
 
     /// Store a successful IR compilation result.
     pub fn store(&self, id: u64, ir: Arc<IrFunction>) {
+        // Do the fixpoint before taking the cache write lock.
+        let liveness = cljrs_ir::liveness::analyze(&ir.blocks).ok().map(Arc::new);
         self.entries.write().unwrap().insert(
             id,
             IrCacheEntry::Cached {
                 ir,
-                liveness: OnceLock::new(),
+                liveness,
                 last_access: AtomicU64::new(now_secs()),
             },
         );
@@ -220,15 +219,21 @@ mod liveness_tests {
         let cache = IrCache::new();
         let old = fixture();
         cache.store(17, old.clone());
-        let first = cache.liveness(17, &old).unwrap();
-        assert!(Arc::ptr_eq(&first, &cache.liveness(17, &old).unwrap()));
+        let (old_ir, first) = cache.get_with_liveness(17).unwrap();
+        let first = first.unwrap();
+        assert!(Arc::ptr_eq(&old_ir, &old));
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.get_with_liveness(17).unwrap().1.unwrap()
+        ));
 
         let new = fixture();
         cache.store(17, new.clone());
-        assert!(cache.liveness(17, &old).is_none());
-        assert!(cache.liveness(17, &new).is_some());
+        let (new_ir, new_live) = cache.get_with_liveness(17).unwrap();
+        assert!(Arc::ptr_eq(&new_ir, &new));
+        assert!(!Arc::ptr_eq(&first, &new_live.unwrap()));
 
         cache.invalidate(17);
-        assert!(cache.liveness(17, &new).is_none());
+        assert!(cache.get_with_liveness(17).is_none());
     }
 }

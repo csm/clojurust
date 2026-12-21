@@ -31,13 +31,19 @@ impl LiveSet {
 pub struct BlockLiveness {
     pub live_in: LiveSet,
     pub live_out: LiveSet,
-    pub boundaries: Vec<LiveSet>,
+    /// Registers to clear after each instruction.
+    pub after_inst: Vec<Vec<VarId>>,
+    /// Phi destinations not needed after entering this block.
+    pub dead_phis: Vec<VarId>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Liveness {
     pub blocks: HashMap<BlockId, BlockLiveness>,
-    pub edges: HashMap<(BlockId, BlockId), LiveSet>,
+    /// Values to clear after choosing the outgoing edge.
+    pub edges: HashMap<(BlockId, BlockId), Vec<VarId>>,
+    /// Incoming edge values no longer needed after parallel phi copies.
+    pub after_phis: HashMap<(BlockId, BlockId), Vec<VarId>>,
 }
 
 pub fn analyze(blocks: &[Block]) -> Result<Liveness, String> {
@@ -151,33 +157,64 @@ pub fn analyze(blocks: &[Block]) -> Result<Liveness, String> {
             vars: live_out_vars,
         };
 
-        let mut live_after = live_out.clone();
-        for var in terminator_uses(&block.terminator) {
-            live_after.vars.insert(var);
-        }
-        let mut boundaries = vec![LiveSet::default(); block.insts.len() + 1];
+        // Work backwards once, retaining only the delta at each instruction.
+        // A dead destination must be retired even if it was never live.
+        let mut live_after = live_out.vars.clone();
+        let mut after_inst = vec![Vec::new(); block.insts.len()];
         for (index, inst) in block.insts.iter().enumerate().rev() {
-            boundaries[index + 1] = live_after.clone();
+            let mut before = live_after.clone();
             if let Some(dst) = inst.dst() {
-                live_after.vars.remove(&dst);
+                before.remove(&dst);
+                if !live_after.contains(&dst) {
+                    after_inst[index].push(dst);
+                }
             }
-            live_after.vars.extend(inst.uses());
+            before.extend(inst.uses());
+            after_inst[index].extend(before.difference(&live_after).copied());
+            after_inst[index].sort_unstable_by_key(|v| v.0);
+            after_inst[index].dedup();
+            live_after = before;
         }
-        boundaries[0] = live_after.clone();
+        let dead_phis = block
+            .phis
+            .iter()
+            .filter_map(Inst::dst)
+            .filter(|v| !live_after.contains(v))
+            .collect();
 
         blocks_out.insert(
             block.id,
             BlockLiveness {
                 live_in: live_in.get(&block.id).cloned().unwrap_or_default(),
                 live_out,
-                boundaries,
+                after_inst,
+                dead_phis,
             },
+        );
+    }
+
+    // At the edge, clear only values no longer required by that successor.
+    // After copying phis, clear incoming operands that the successor no longer
+    // needs. This second phase is deliberately after OSR has read the phis.
+    let mut after_phis = HashMap::new();
+    let mut edge_kills = HashMap::new();
+    for ((from, to), live) in edges {
+        let outgoing = &blocks_out[&from].live_out.vars;
+        let incoming = &blocks_out[&to].live_in.vars;
+        edge_kills.insert(
+            (from, to),
+            outgoing.difference(&live.vars).copied().collect(),
+        );
+        after_phis.insert(
+            (from, to),
+            live.vars.difference(incoming).copied().collect(),
         );
     }
 
     Ok(Liveness {
         blocks: blocks_out,
-        edges,
+        edges: edge_kills,
+        after_phis,
     })
 }
 
@@ -228,12 +265,57 @@ mod tests {
 
         let liveness = analyze(&f.blocks).unwrap();
         let block = &liveness.blocks[&entry];
-        assert_eq!(block.boundaries.len(), 4);
-        assert!(block.boundaries[0].is_empty());
-        assert!(block.boundaries[1].contains(v1));
-        assert!(block.boundaries[2].contains(v1));
-        assert!(block.boundaries[2].contains(v2));
-        assert!(block.boundaries[3].contains(v3));
+        assert_eq!(block.after_inst.len(), 3);
+        assert!(block.after_inst[0].is_empty());
+        assert!(block.after_inst[1].is_empty());
+        assert!(block.after_inst[2].contains(&v1));
+        assert!(block.after_inst[2].contains(&v2));
+        assert!(!block.after_inst[2].contains(&v3));
+    }
+
+    #[test]
+    fn dead_results_and_untaken_branch_values_are_retired() {
+        let mut f = IrFunction::new(None, None);
+        let entry = f.fresh_block();
+        let yes = f.fresh_block();
+        let no = f.fresh_block();
+        let cond = f.fresh_var();
+        let left = f.fresh_var();
+        let right = f.fresh_var();
+        let unused = f.fresh_var();
+        f.blocks.push(Block {
+            id: entry,
+            phis: vec![],
+            insts: vec![
+                Inst::Const(cond, Const::Bool(true)),
+                Inst::Const(left, Const::Long(1)),
+                Inst::Const(right, Const::Long(2)),
+                Inst::Const(unused, Const::Long(3)),
+            ],
+            terminator: Terminator::Branch {
+                cond,
+                then_block: yes,
+                else_block: no,
+            },
+        });
+        f.blocks.push(Block {
+            id: yes,
+            phis: vec![],
+            insts: vec![],
+            terminator: Terminator::Return(left),
+        });
+        f.blocks.push(Block {
+            id: no,
+            phis: vec![],
+            insts: vec![],
+            terminator: Terminator::Return(right),
+        });
+        let live = analyze(&f.blocks).unwrap();
+        assert!(live.blocks[&entry].after_inst[3].contains(&unused));
+        assert!(live.edges[&(entry, yes)].contains(&right));
+        assert!(live.edges[&(entry, yes)].contains(&cond));
+        assert!(!live.edges[&(entry, yes)].contains(&left));
+        assert!(live.edges[&(entry, no)].contains(&left));
     }
 
     #[test]
@@ -263,9 +345,9 @@ mod tests {
         let liveness = analyze(&f.blocks).unwrap();
         let entry_edge = &liveness.edges[&(entry, header)];
         let back_edge = &liveness.edges[&(header, header)];
-        assert!(entry_edge.contains(initial));
-        assert!(!entry_edge.contains(next));
-        assert!(back_edge.contains(next));
-        assert!(!back_edge.contains(initial));
+        assert!(!entry_edge.contains(&initial));
+        assert!(!back_edge.contains(&next));
+        assert!(liveness.after_phis[&(entry, header)].contains(&initial));
+        assert!(liveness.after_phis[&(header, header)].contains(&next));
     }
 }

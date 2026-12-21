@@ -38,7 +38,7 @@ pub(crate) fn eager_lower_enabled() -> bool {
 }
 
 pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalResult {
-    if let Some(result) = try_compiled(f, args, caller_env) {
+    if let Some(result) = try_compiled(f, &mut CallArguments::Borrowed(args), caller_env) {
         return result;
     }
     // 4. Tree-walking interpreter.
@@ -50,12 +50,12 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
 /// Compiled tiers (JIT-native, IR) borrow the arguments and keep their own
 /// conservative roots; only the tree-walking fallback takes ownership, so it
 /// can release parameters the body no longer uses.
-pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
+pub fn call_cljrs_fn_owned(f: &CljxFn, mut args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
     {
         // The caller handed its only copy over: root it while compiled tiers
         // borrow it.
         let _args_root = crate::env::gc_roots::root_values(&args);
-        if let Some(result) = try_compiled(f, &args, caller_env) {
+        if let Some(result) = try_compiled(f, &mut CallArguments::Owned(&mut args), caller_env) {
             return result;
         }
     }
@@ -63,10 +63,34 @@ pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -
     crate::interp::apply::call_cljrs_fn_owned(f, args, caller_env)
 }
 
+enum CallArguments<'a> {
+    Borrowed(&'a [Value]),
+    Owned(&'a mut [Value]),
+}
+
+impl CallArguments<'_> {
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Owned(v) => v,
+        }
+    }
+
+    fn retire_owned(&mut self) {
+        if let Self::Owned(values) = self {
+            values.fill(Value::Nil);
+        }
+    }
+}
+
 /// Steps 1–3 of [`call_cljrs_fn`]: run `f` natively or as IR when available.
 /// `None` means the call must be tree-walked.
-fn try_compiled(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> Option<EvalResult> {
-    let arity = match select_arity(f, args.len()) {
+fn try_compiled(
+    f: &CljxFn,
+    args: &mut CallArguments<'_>,
+    caller_env: &mut Env,
+) -> Option<EvalResult> {
+    let arity = match select_arity(f, args.as_slice().len()) {
         Ok(arity) => arity,
         Err(e) => return Some(Err(e)),
     };
@@ -80,7 +104,14 @@ fn try_compiled(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> Option<Eval
         if caller_env.globals.tier_state().jit_enabled()
             && let Some((fn_ptr, epoch)) = caller_env.globals.jit().get_native_fn(arity_id)
         {
-            return Some(call_jit_native(f, fn_ptr, epoch, arity, args, caller_env));
+            return Some(call_jit_native(
+                f,
+                fn_ptr,
+                epoch,
+                arity,
+                args.as_slice(),
+                caller_env,
+            ));
         }
 
         // 2. IR interpreter (also bumps invocation counter).
@@ -114,7 +145,7 @@ cljrs_gc::mutator_slot!("cljrs-runtime/IR_LOWERING_ACTIVE", cell IR_LOWERING_ACT
 fn try_ir_path(
     f: &CljxFn,
     arity: &cljrs_value::CljxFnArity,
-    args: &[Value],
+    args: &mut CallArguments<'_>,
     caller_env: &mut Env,
 ) -> Option<EvalResult> {
     let arity_id = arity.ir_arity_id;
@@ -136,7 +167,7 @@ fn try_ir_path(
     }
 
     // Only use IR if already cached.
-    let ir_func = caller_env.globals.ir_cache().get(arity_id)?;
+    let (ir_func, liveness) = caller_env.globals.ir_cache().get_with_liveness(arity_id)?;
 
     // Async IR functions fall back to tree-walking.
     if ir_func.is_async {
@@ -148,16 +179,15 @@ fn try_ir_path(
     // hot.  Variadic arities profile only the fixed prefix — the rest-list
     // parameter is synthesized and must never be specialized.
     let profile_args = if arity.rest_param.is_some() {
-        &args[..arity.params.len().min(args.len())]
+        &args.as_slice()[..arity.params.len().min(args.as_slice().len())]
     } else {
-        args
+        args.as_slice()
     };
     caller_env
         .globals
         .jit()
         .record_call(arity_id, Arc::clone(&ir_func), profile_args);
 
-    let liveness = caller_env.globals.ir_cache().liveness(arity_id, &ir_func);
     Some(execute_ir(f, arity, &ir_func, args, caller_env, liveness))
 }
 
@@ -329,7 +359,7 @@ fn execute_ir(
     f: &CljxFn,
     arity: &cljrs_value::CljxFnArity,
     ir_func: &cljrs_ir::IrFunction,
-    args: &[Value],
+    args: &mut CallArguments<'_>,
     caller_env: &mut Env,
     liveness: Option<Arc<cljrs_ir::liveness::Liveness>>,
 ) -> EvalResult {
@@ -355,7 +385,7 @@ fn execute_ir(
     // prologue binds those names as IR registers, and re-binding them in the
     // env would evaluate every `:or` default a second time (destructuring
     // defaults are eager, so a side-effecting one would fire twice per call).
-    crate::interp::apply::bind_fn_params_positional(arity, args, &mut env)?;
+    crate::interp::apply::bind_fn_params_positional(arity, args.as_slice(), &mut env)?;
 
     // Push eval context so IR closures (which use with_eval_context) can
     // call back into the interpreter.
@@ -365,8 +395,8 @@ fn execute_ir(
     // must receive a list of the remaining args, not individual values.
     let ir_args = if arity.rest_param.is_some() {
         let n = arity.params.len();
-        let mut ir_args = args[..n.min(args.len())].to_vec();
-        let rest_items: Vec<Value> = args[n.min(args.len())..].to_vec();
+        let mut ir_args = args.as_slice()[..n.min(args.as_slice().len())].to_vec();
+        let rest_items: Vec<Value> = args.as_slice()[n.min(args.as_slice().len())..].to_vec();
         let rest_val = if rest_items.is_empty() {
             Value::Nil
         } else {
@@ -375,8 +405,12 @@ fn execute_ir(
         ir_args.push(rest_val);
         ir_args
     } else {
-        args.to_vec()
+        args.as_slice().to_vec()
     };
+
+    // The owned argument slots are no longer needed once the IR environment
+    // and argument vector exist. Borrowed/JIT calls leave caller storage intact.
+    args.retire_owned();
 
     // OSR (Phase 10.4) is enabled here — this path has a stable arity
     // identity, so a hot loop inside a single call can promote to native
@@ -475,12 +509,19 @@ fn call_jit_native(
     // recompile is published.
     if caller_env.globals.jit().is_deopt_result(result_ptr) {
         caller_env.globals.jit().record_deopt(arity.ir_arity_id);
-        if let Some(ir_func) = caller_env.globals.ir_cache().get(arity.ir_arity_id) {
-            let liveness = caller_env
-                .globals
-                .ir_cache()
-                .liveness(arity.ir_arity_id, &ir_func);
-            return execute_ir(f, arity, &ir_func, args, caller_env, liveness);
+        if let Some((ir_func, liveness)) = caller_env
+            .globals
+            .ir_cache()
+            .get_with_liveness(arity.ir_arity_id)
+        {
+            return execute_ir(
+                f,
+                arity,
+                &ir_func,
+                &mut CallArguments::Borrowed(args),
+                caller_env,
+                liveness,
+            );
         }
         return crate::interp::apply::call_cljrs_fn(f, args, caller_env);
     }

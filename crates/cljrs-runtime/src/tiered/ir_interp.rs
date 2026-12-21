@@ -75,11 +75,9 @@ impl Registers {
         self.expired_in[index] = Some(region);
     }
 
-    fn retain_live(&mut self, live: &cljrs_ir::liveness::LiveSet) {
-        for (index, value) in self.values.iter_mut().enumerate() {
-            if !live.contains(VarId(index as u32)) {
-                *value = None;
-            }
+    fn retire(&mut self, dead: &[VarId]) {
+        for id in dead {
+            self.values[id.0 as usize] = None;
         }
     }
 
@@ -362,7 +360,7 @@ pub fn interpret_ir_with_osr(
 ///
 /// The metadata is advisory: rejected or absent analysis retains the
 /// conservative whole-register-root behavior.
-pub fn interpret_ir_with_liveness(
+pub(crate) fn interpret_ir_with_liveness(
     ir_func: &IrFunction,
     args: Vec<Value>,
     globals: &Arc<GlobalEnv>,
@@ -466,6 +464,31 @@ fn interpret_ir_body(
         }
     };
 
+    // LoadLocal reads names outside SSA. Duplicated names may shadow one
+    // another, so leave both cases rooted rather than retire the wrong slot.
+    let mut pending_params: Vec<_> = if liveness.is_some() {
+        ir_func
+            .params
+            .iter()
+            .filter(|(name, _)| {
+                ir_func
+                    .params
+                    .iter()
+                    .filter(|(other, _)| other == name)
+                    .count()
+                    == 1
+                    && !ir_func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.insts.iter().chain(&b.phis))
+                        .any(|inst| matches!(inst, Inst::LoadLocal(_, local) if local == name))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut first_entry = true;
+
     // Start at block 0.
     let mut current_block_idx: usize = 0;
     let mut prev_block_id = BlockId(u32::MAX); // sentinel
@@ -504,18 +527,6 @@ fn interpret_ir_body(
             }
         }
 
-        if let Some(liveness) = liveness
-            && let Some(block_liveness) = liveness.blocks.get(&block.id)
-            && let Some(boundary) = block_liveness.boundaries.first()
-        {
-            regs.retain_live(boundary);
-            for (name, var) in &ir_func.params {
-                if !boundary.contains(*var) {
-                    env.retire_binding(name);
-                }
-            }
-        }
-
         // OSR transfer: once a hot loop header's compilation has been
         // requested, check for published native code each time we re-enter the
         // header (i.e. after its phis — the loop variables — are resolved).
@@ -542,6 +553,33 @@ fn interpret_ir_body(
             }
         }
 
+        // OSR reads the header phis before cleanup. Retire the first-entry
+        // registers and predecessor-specific phi operands only after the
+        // transfer attempt.
+        if let Some(liveness) = liveness
+            && let Some(block_live) = liveness.blocks.get(&block.id)
+        {
+            if first_entry {
+                for (_, var) in &ir_func.params {
+                    if !block_live.live_in.contains(*var) {
+                        regs.retire(&[*var]);
+                    }
+                }
+            } else if let Some(dead) = liveness.after_phis.get(&(prev_block_id, block.id)) {
+                regs.retire(dead);
+            }
+            regs.retire(&block_live.dead_phis);
+            pending_params.retain(|(name, var)| {
+                if block_live.live_in.contains(*var) {
+                    true
+                } else {
+                    env.retire_binding(name);
+                    false
+                }
+            });
+        }
+        first_entry = false;
+
         // Execute instructions.
         for (index, inst) in block.insts.iter().enumerate() {
             execute_inst(
@@ -555,9 +593,9 @@ fn interpret_ir_body(
             )?;
             if let Some(liveness) = liveness
                 && let Some(block_liveness) = liveness.blocks.get(&block.id)
-                && let Some(boundary) = block_liveness.boundaries.get(index + 1)
+                && let Some(dead) = block_liveness.after_inst.get(index)
             {
-                regs.retain_live(boundary);
+                regs.retire(dead);
             }
         }
 
@@ -570,7 +608,7 @@ fn interpret_ir_body(
                 if let Some(liveness) = liveness
                     && let Some(edge) = liveness.edges.get(&(block.id, *target))
                 {
-                    regs.retain_live(edge);
+                    regs.retire(edge);
                 }
                 prev_block_id = block.id;
                 current_block_idx = resolve(target);
@@ -587,7 +625,7 @@ fn interpret_ir_body(
                 if let Some(liveness) = liveness
                     && let Some(edge) = liveness.edges.get(&(block.id, *target))
                 {
-                    regs.retain_live(edge);
+                    regs.retire(edge);
                 }
                 current_block_idx = resolve(target);
             }
@@ -599,7 +637,7 @@ fn interpret_ir_body(
                 if let Some(liveness) = liveness
                     && let Some(edge) = liveness.edges.get(&(block.id, *target))
                 {
-                    regs.retain_live(edge);
+                    regs.retire(edge);
                 }
                 alloc_frame.release();
 
@@ -2077,5 +2115,67 @@ mod arith_tests {
         )
         .unwrap();
         assert_eq!(r, Value::Long(-2));
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use cljrs_ir::{Block, Terminator};
+
+    fn run(ir: &IrFunction, args: Vec<Value>) -> (Value, Env) {
+        let _mutator = cljrs_gc::register_mutator();
+        let globals = crate::Runtime::builder().build().unwrap().into_globals();
+        let mut env = Env::new(globals.clone(), "user");
+        env.push_frame();
+        for ((name, _), arg) in ir.params.iter().zip(&args) {
+            env.bind(name.clone(), arg.clone());
+        }
+        let liveness = Arc::new(cljrs_ir::liveness::analyze(&ir.blocks).unwrap());
+        let value = interpret_ir_with_liveness(
+            ir,
+            args,
+            &globals,
+            &Arc::from("user"),
+            &mut env,
+            None,
+            Some(liveness),
+        )
+        .unwrap();
+        (value, env)
+    }
+
+    #[test]
+    fn load_local_keeps_named_parameter() {
+        let mut f = IrFunction::new(None, None);
+        let entry = f.fresh_block();
+        let param = f.fresh_var();
+        let loaded = f.fresh_var();
+        f.params.push((Arc::from("x"), param));
+        f.blocks.push(Block {
+            id: entry,
+            phis: vec![],
+            insts: vec![Inst::LoadLocal(loaded, Arc::from("x"))],
+            terminator: Terminator::Return(loaded),
+        });
+        assert_eq!(run(&f, vec![Value::Long(42)]).0, Value::Long(42));
+    }
+
+    #[test]
+    fn duplicate_parameters_do_not_retire_shadowing_slot() {
+        let mut f = IrFunction::new(None, None);
+        let entry = f.fresh_block();
+        let first = f.fresh_var();
+        let second = f.fresh_var();
+        f.params = vec![(Arc::from("x"), first), (Arc::from("x"), second)];
+        f.blocks.push(Block {
+            id: entry,
+            phis: vec![],
+            insts: vec![],
+            terminator: Terminator::Return(second),
+        });
+        let (result, env) = run(&f, vec![Value::Long(1), Value::Long(2)]);
+        assert_eq!(result, Value::Long(2));
+        assert_eq!(env.lookup("x"), Some(Value::Long(2)));
     }
 }

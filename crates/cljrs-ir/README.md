@@ -23,8 +23,8 @@ src/
              StateLoad, AsyncSuspend, AsyncResume) and the poll-function markers
              on IrFunction (is_async_poll_fn, async_resume_blocks) live here.
   liveness.rs — SSA live-variable analysis with phi operands attributed to
-                predecessor edges; supplies per-instruction register-retirement
-                boundaries to the IR interpreter
+                predecessor edges; supplies per-instruction and per-edge register-retirement
+                deltas to the IR interpreter
   fnref.rs — the one exhaustive definition of function-reference sites
              (subfunction names, AllocClosure arity names, CallWithRegion /
              CallDirect targets): visitors and the tree remapper that every
@@ -154,11 +154,13 @@ pub mod liveness {
     pub struct BlockLiveness {
         pub live_in: LiveSet,
         pub live_out: LiveSet,
-        pub boundaries: Vec<LiveSet>,
+        pub after_inst: Vec<Vec<VarId>>,
+        pub dead_phis: Vec<VarId>,
     }
     pub struct Liveness {
         pub blocks: HashMap<BlockId, BlockLiveness>,
-        pub edges: HashMap<(BlockId, BlockId), LiveSet>,
+        pub edges: HashMap<(BlockId, BlockId), Vec<VarId>>,
+        pub after_phis: HashMap<(BlockId, BlockId), Vec<VarId>>,
     }
 }
 ```
