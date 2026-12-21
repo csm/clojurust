@@ -150,6 +150,7 @@ pub struct Block {
 
 pub mod liveness {
     pub fn analyze(blocks: &[Block]) -> Result<Liveness, String>;
+    pub fn analyze_function(function: &IrFunction) -> Result<Liveness, String>;
     pub struct LiveSet; // contains(VarId), iter(), is_empty()
     pub struct BlockLiveness {
         pub live_in: LiveSet,
@@ -158,6 +159,7 @@ pub mod liveness {
         pub dead_phis: Vec<VarId>,
     }
     pub struct Liveness {
+        pub retirable_params: Vec<usize>,
         pub blocks: HashMap<BlockId, BlockLiveness>,
         pub edges: HashMap<(BlockId, BlockId), Vec<VarId>>,
         pub after_phis: HashMap<(BlockId, BlockId), Vec<VarId>>,

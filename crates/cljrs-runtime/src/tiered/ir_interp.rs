@@ -464,29 +464,16 @@ fn interpret_ir_body(
         }
     };
 
-    // LoadLocal reads names outside SSA. Duplicated names may shadow one
-    // another, so leave both cases rooted rather than retire the wrong slot.
-    let mut pending_params: Vec<_> = if liveness.is_some() {
-        ir_func
-            .params
-            .iter()
-            .filter(|(name, _)| {
-                ir_func
-                    .params
-                    .iter()
-                    .filter(|(other, _)| other == name)
-                    .count()
-                    == 1
-                    && !ir_func
-                        .blocks
-                        .iter()
-                        .flat_map(|b| b.insts.iter().chain(&b.phis))
-                        .any(|inst| matches!(inst, Inst::LoadLocal(_, local) if local == name))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Eligibility is computed once for the exact cached function snapshot.
+    // Block-only analysis has no eligibility data and keeps all bindings.
+    let mut pending_params: Vec<_> = liveness
+        .map(|live| {
+            live.retirable_params
+                .iter()
+                .map(|&i| &ir_func.params[i])
+                .collect()
+        })
+        .unwrap_or_default();
     let mut first_entry = true;
 
     // Start at block 0.
@@ -2131,7 +2118,7 @@ mod retirement_tests {
         for ((name, _), arg) in ir.params.iter().zip(&args) {
             env.bind(name.clone(), arg.clone());
         }
-        let liveness = Arc::new(cljrs_ir::liveness::analyze(&ir.blocks).unwrap());
+        let liveness = Arc::new(cljrs_ir::liveness::analyze_function(ir).unwrap());
         let value = interpret_ir_with_liveness(
             ir,
             args,
@@ -2177,5 +2164,56 @@ mod retirement_tests {
         let (result, env) = run(&f, vec![Value::Long(1), Value::Long(2)]);
         assert_eq!(result, Value::Long(2));
         assert_eq!(env.lookup("x"), Some(Value::Long(2)));
+    }
+    #[test]
+    fn subfunction_load_local_must_preserve_outer_binding() {
+        let mut inner = IrFunction::new(Some(Arc::from("inner")), None);
+        let ib = inner.fresh_block();
+        let rparam = inner.fresh_var();
+        let v = inner.fresh_var();
+        inner.blocks.push(Block {
+            id: ib,
+            phis: vec![],
+            insts: vec![
+                Inst::RegionParam(rparam),
+                Inst::LoadLocal(v, Arc::from("x")),
+            ],
+            terminator: Terminator::Return(v),
+        });
+        let mut outer = IrFunction::new(None, None);
+        let ob = outer.fresh_block();
+        let x = outer.fresh_var();
+        let region = outer.fresh_var();
+        let result = outer.fresh_var();
+        let is_nil = outer.fresh_var();
+        outer.params.push((Arc::from("x"), x));
+        outer.subfunctions.push(inner);
+        outer.blocks.push(Block {
+            id: ob,
+            phis: vec![],
+            insts: vec![
+                Inst::RegionStart(region),
+                Inst::CallWithRegion(result, Arc::from("inner"), vec![], region),
+                Inst::CallKnown(is_nil, cljrs_ir::KnownFn::IsNil, vec![result]),
+                Inst::RegionEnd(region),
+            ],
+            terminator: Terminator::Return(is_nil),
+        });
+        cljrs_ir::verify::verify_fn_refs(&outer).unwrap();
+        let _mutator = cljrs_gc::register_mutator();
+        let globals = crate::Runtime::builder().build().unwrap().into_globals();
+        let mut env = Env::new(globals.clone(), "user");
+        env.push_frame();
+        env.bind(Arc::from("x"), Value::Long(42));
+        let conservative = interpret_ir(
+            &outer,
+            vec![Value::Long(42)],
+            &globals,
+            &Arc::from("user"),
+            &mut env,
+        )
+        .unwrap();
+        assert_eq!(conservative, Value::Bool(false));
+        assert_eq!(run(&outer, vec![Value::Long(42)]).0, conservative);
     }
 }

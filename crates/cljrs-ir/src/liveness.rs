@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{Block, BlockId, Inst, Terminator, VarId};
+use crate::{Block, BlockId, Inst, IrFunction, Terminator, VarId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LiveSet {
@@ -39,6 +39,9 @@ pub struct BlockLiveness {
 
 #[derive(Debug, Clone)]
 pub struct Liveness {
+    /// Indices into the exact function's params that can be retired by name.
+    /// Empty for block-only analysis, which lacks the function tree.
+    pub retirable_params: Vec<usize>,
     pub blocks: HashMap<BlockId, BlockLiveness>,
     /// Values to clear after choosing the outgoing edge.
     pub edges: HashMap<(BlockId, BlockId), Vec<VarId>>,
@@ -46,6 +49,41 @@ pub struct Liveness {
     pub after_phis: HashMap<(BlockId, BlockId), Vec<VarId>>,
 }
 
+/// Analyze a complete function snapshot, including named reads in nested IR.
+/// Region calls execute subfunctions with the same environment, so a named
+/// read anywhere in the tree conservatively protects that parameter binding.
+pub fn analyze_function(function: &IrFunction) -> Result<Liveness, String> {
+    let mut result = analyze(&function.blocks)?;
+    let mut reads = HashSet::new();
+    let mut pending = vec![function];
+    while let Some(f) = pending.pop() {
+        for inst in f.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.insts)) {
+            if let Inst::LoadLocal(_, name) = inst {
+                reads.insert(name.as_ref());
+            }
+        }
+        pending.extend(f.subfunctions.iter());
+    }
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for (name, _) in &function.params {
+        if !seen.insert(name.as_ref()) {
+            duplicates.insert(name.as_ref());
+        }
+    }
+    result.retirable_params = function
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (name, _))| {
+            (!reads.contains(name.as_ref()) && !duplicates.contains(name.as_ref())).then_some(i)
+        })
+        .collect();
+    Ok(result)
+}
+
+/// Analyze SSA registers only. Parameter bindings remain conservative because
+/// a block list does not include the complete function tree.
 pub fn analyze(blocks: &[Block]) -> Result<Liveness, String> {
     if blocks.is_empty() {
         return Err("IR liveness: function has no blocks".into());
@@ -212,6 +250,7 @@ pub fn analyze(blocks: &[Block]) -> Result<Liveness, String> {
     }
 
     Ok(Liveness {
+        retirable_params: Vec::new(),
         blocks: blocks_out,
         edges: edge_kills,
         after_phis,
@@ -244,6 +283,43 @@ fn terminator_uses(term: &Terminator) -> Vec<VarId> {
 mod tests {
     use super::*;
     use crate::{Block, Const, IrFunction};
+
+    #[test]
+    fn parameter_eligibility_includes_nested_named_reads_and_duplicates() {
+        use std::sync::Arc;
+        let mut root = IrFunction::new(None, None);
+        let block = root.fresh_block();
+        let x = root.fresh_var();
+        let free = root.fresh_var();
+        let duplicate_a = root.fresh_var();
+        let duplicate_b = root.fresh_var();
+        root.params = vec![
+            (Arc::from("x"), x),
+            (Arc::from("free"), free),
+            (Arc::from("dup"), duplicate_a),
+            (Arc::from("dup"), duplicate_b),
+        ];
+        root.blocks.push(Block {
+            id: block,
+            phis: vec![],
+            insts: vec![],
+            terminator: Terminator::Return(free),
+        });
+        let mut middle = IrFunction::new(None, None);
+        let mut inner = IrFunction::new(None, None);
+        let nested_block = inner.fresh_block();
+        let loaded = inner.fresh_var();
+        inner.blocks.push(Block {
+            id: nested_block,
+            phis: vec![],
+            insts: vec![Inst::LoadLocal(loaded, Arc::from("x"))],
+            terminator: Terminator::Return(loaded),
+        });
+        middle.subfunctions.push(inner);
+        root.subfunctions.push(middle);
+        assert_eq!(analyze_function(&root).unwrap().retirable_params, vec![1]);
+        assert!(analyze(&root.blocks).unwrap().retirable_params.is_empty());
+    }
 
     #[test]
     fn straight_line_boundaries_track_last_use() {

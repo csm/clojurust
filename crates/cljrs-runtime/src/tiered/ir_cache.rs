@@ -140,7 +140,7 @@ impl IrCache {
     /// Store a successful IR compilation result.
     pub fn store(&self, id: u64, ir: Arc<IrFunction>) {
         // Do the fixpoint before taking the cache write lock.
-        let liveness = cljrs_ir::liveness::analyze(&ir.blocks).ok().map(Arc::new);
+        let liveness = cljrs_ir::liveness::analyze_function(&ir).ok().map(Arc::new);
         self.entries.write().unwrap().insert(
             id,
             IrCacheEntry::Cached {
