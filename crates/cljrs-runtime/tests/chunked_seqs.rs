@@ -124,3 +124,50 @@ fn keep_and_keep_indexed_are_lazy() {
         "(0 1)"
     );
 }
+
+#[test]
+fn a_chunked_seq_behaves_like_any_seq() {
+    // `s` starts part-way into a chunk and spans a chunk boundary.
+    let check = |expr: &str, expected: &str| {
+        let src = format!("(let [s (rest (seq (vec (range 34))))] {expr})");
+        assert_eq!(shows(&src), expected, "{expr}");
+    };
+    let items: Vec<String> = (1..34).map(|i| i.to_string()).collect();
+    let printed = format!("({})", items.join(" "));
+    check("s", &printed);
+    check(
+        "[(seq? s) (list? s) (coll? s) (sequential? s)]",
+        "[true false true true]",
+    );
+    check(
+        "[(first s) (second s) (nth s 32) (count s) (empty? s)]",
+        "[1 2 33 33 false]",
+    );
+    check(
+        "[(= s (range 1 34)) (= (range 1 34) s) (= s (vec s))]",
+        "[true true true]",
+    );
+    check("(get {(vec (range 1 34)) :found} s)", ":found");
+    check(
+        "[(first (cons 0 s)) (first (conj s 0)) (count (conj s 0))]",
+        "[0 0 34]",
+    );
+    check("(count (into s [:a :b]))", "35");
+    check("[(reduce + s) (apply + s) (last s)]", "[561 561 33]");
+    check("(let [[a b & more] s] [a b (first more)])", "[1 2 3]");
+    check("(count (vec (concat s s)))", "66");
+    check("(first (reverse s))", "33");
+}
+
+#[test]
+fn a_seq_with_a_nil_head_is_not_empty() {
+    assert_eq!(
+        shows("[(empty? (seq [nil])) (empty? (cons nil (lazy-seq nil)))]"),
+        "[false false]"
+    );
+}
+
+#[test]
+fn a_macro_can_return_a_chunked_seq_as_code() {
+    assert_eq!(shows("(do (defmacro m [] (seq ['+ 1 2])) (m))"), "3");
+}

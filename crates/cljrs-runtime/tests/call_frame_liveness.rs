@@ -95,25 +95,54 @@ fn growth(src: &str, expected: i64, env: &mut Env, samples: &Mutex<Vec<usize>>) 
     samples[1] as isize - samples[0] as isize
 }
 
+/// A chunked source allocates two objects per 32 elements, not two per element:
+/// 125 chunks lie between the samples.
+const CHUNKED_BOUNDED: isize = 50;
+const CHUNKED_RETAINED: isize = 200;
+
+const CHUNKED_BOUNDED_CASES: &[(&str, &str, i64)] = &[
+    ("chunked reduce", "(reduce + (map probe (range 8000)))", SUM),
+    (
+        "chunked loop",
+        "(loop [s (map probe (range 8000)) acc 0]
+           (if-let [s (seq s)] (recur (next s) (+ acc (first s))) acc))",
+        SUM,
+    ),
+];
+
+const CHUNKED_RETAINED_CASES: &[(&str, &str, i64)] = &[(
+    "chunked global head",
+    "(def chunked-source (map probe (range 8000))) (reduce + chunked-source)",
+    SUM,
+)];
+
 const BOUNDED_CASES: &[(&str, &str, i64)] = &[
-    ("reduce/2", "(reduce + (map probe (range 8000)))", SUM),
-    ("reduce/3", "(reduce + 0 (map probe (range 8000)))", SUM),
+    (
+        "reduce/2",
+        "(reduce + (map probe (take 8000 (range))))",
+        SUM,
+    ),
+    (
+        "reduce/3",
+        "(reduce + 0 (map probe (take 8000 (range))))",
+        SUM,
+    ),
     (
         "reduce alias",
-        "(def my-reduce reduce) (my-reduce + (map probe (range 8000)))",
+        "(def my-reduce reduce) (my-reduce + (map probe (take 8000 (range))))",
         SUM,
     ),
     (
         "heap accumulator",
         "(:sum (reduce (fn [m x] (assoc m :sum (+ (:sum m) x)))
-                       {:sum 0} (map probe (range 8000))))",
+                       {:sum 0} (map probe (take 8000 (range)))))",
         SUM,
     ),
     (
         "fn recur",
         "(defn consume-recur [s acc]
            (if-let [s (seq s)] (recur (next s) (+ acc (first s))) acc))
-         (consume-recur (map probe (range 8000)) 0)",
+         (consume-recur (map probe (take 8000 (range))) 0)",
         SUM,
     ),
     (
@@ -121,12 +150,12 @@ const BOUNDED_CASES: &[(&str, &str, i64)] = &[
         "(defn consume-loop [s]
            (loop [s s acc 0]
              (if-let [s (seq s)] (recur (next s) (+ acc (first s))) acc)))
-         (consume-loop (map probe (range 8000)))",
+         (consume-loop (map probe (take 8000 (range))))",
         SUM,
     ),
     (
         "top-level loop",
-        "(loop [s (map probe (range 8000)) acc 0]
+        "(loop [s (map probe (take 8000 (range))) acc 0]
            (if-let [s (seq s)] (recur (next s) (+ acc (first s))) acc))",
         SUM,
     ),
@@ -135,18 +164,18 @@ const BOUNDED_CASES: &[(&str, &str, i64)] = &[
 const RETAINED_CASES: &[(&str, &str, i64)] = &[
     (
         "global head",
-        "(def source (map probe (range 8000))) (reduce + source)",
+        "(def source (map probe (take 8000 (range)))) (reduce + source)",
         SUM,
     ),
     (
         "local used later",
-        "(let [s (map probe (range 8000))] (+ (reduce + s) (count s)))",
+        "(let [s (map probe (take 8000 (range)))] (+ (reduce + s) (count s)))",
         SUM + 8000,
     ),
     (
         "captured head",
         "(defn hold [s] (fn [] s))
-         (let [g (hold (map probe (range 8000)))] (+ (reduce + (g)) (count (g))))",
+         (let [g (hold (map probe (take 8000 (range))))] (+ (reduce + (g)) (count (g))))",
         SUM + 8000,
     ),
     (
@@ -155,7 +184,7 @@ const RETAINED_CASES: &[(&str, &str, i64)] = &[
            (let [total (loop [s s acc 0]
                          (if-let [s (seq s)] (recur (next s) (+ acc (first s))) acc))]
              (+ total (count s))))
-         (later (map probe (range 8000)))",
+         (later (map probe (take 8000 (range))))",
         SUM + 8000,
     ),
     (
@@ -165,7 +194,7 @@ const RETAINED_CASES: &[(&str, &str, i64)] = &[
            (try (loop [s s acc 0]
                   (if-let [s (seq s)] (recur (next s) (+ acc (first s))) acc))
                 (finally (reset! seen (count s)))))
-         (+ (fin (map probe (range 8000))) @seen)",
+         (+ (fin (map probe (take 8000 (range)))) @seen)",
         SUM + 8000,
     ),
     (
@@ -173,7 +202,7 @@ const RETAINED_CASES: &[(&str, &str, i64)] = &[
         "(defn cap [s]
            (loop [f (fn [] s) s s acc 0]
              (if-let [s (seq s)] (recur f (next s) (+ acc (first s))) (+ acc (count (f))))))
-         (cap (map probe (range 8000)))",
+         (cap (map probe (take 8000 (range))))",
         SUM + 8000,
     ),
 ];
@@ -271,6 +300,20 @@ fn obsolete_call_frame_references_do_not_pin_lazy_prefixes() {
                     let grew = growth(src, *expected, &mut env, &samples);
                     assert!(
                         grew >= RETAINED,
+                        "{mode:?} {name}: a reachable head must be retained (grew {grew})"
+                    );
+                }
+                for (name, src, expected) in CHUNKED_BOUNDED_CASES {
+                    let grew = growth(src, *expected, &mut env, &samples);
+                    assert!(
+                        grew < CHUNKED_BOUNDED,
+                        "{mode:?} {name}: live objects grew by {grew} while consuming"
+                    );
+                }
+                for (name, src, expected) in CHUNKED_RETAINED_CASES {
+                    let grew = growth(src, *expected, &mut env, &samples);
+                    assert!(
+                        grew >= CHUNKED_RETAINED,
                         "{mode:?} {name}: a reachable head must be retained (grew {grew})"
                     );
                 }

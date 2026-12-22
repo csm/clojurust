@@ -143,6 +143,13 @@ fn scan(v: &Value) -> Scan {
             tag(p).join(scan(&c.head)).join(scan(&c.tail))
         }
 
+        Value::ChunkedCons(p) => {
+            let c = p.get();
+            c.chunk()
+                .iter()
+                .fold(tag(p).join(scan(c.rest())), |acc, e| acc.join(scan(e)))
+        }
+
         // Primitive arrays: contents are scalars; only the box matters.
         Value::IntArray(p) => tag(p),
         Value::LongArray(p) => tag(p),
@@ -557,6 +564,13 @@ pub(crate) fn prepare_definition(
                     p.get().head.clone(),
                     p.get().tail.clone()
                 ]),
+                Value::ChunkedCons(p) => {
+                    children!(p, |p: &cljrs_gc::GcPtr<crate::ChunkedCons>| {
+                        let mut children = p.get().chunk().to_vec();
+                        children.push(p.get().rest().clone());
+                        children
+                    })
+                }
                 Value::Vector(p) => children!(p, |p: &cljrs_gc::GcPtr<crate::PersistentVector>| p
                     .get()
                     .iter()
@@ -667,10 +681,26 @@ pub(crate) fn prepare_definition(
                 Value::Cons,
                 |p: &cljrs_gc::GcPtr<crate::CljxCons>, memo: &mut _| crate::CljxCons {
                     head: copy(p.get().head.clone(), memo),
-                    tail: copy(p.get().tail.clone(), memo),
-                    chunk_len: p.get().chunk_len,
+                    tail: copy(p.get().tail.clone(), memo)
                 }
             ),
+            Value::ChunkedCons(p) => {
+                let address = p.get() as *const _ as usize;
+                if let Some(value) = memo.get(&address) {
+                    value.clone()
+                } else {
+                    let items = p
+                        .get()
+                        .chunk()
+                        .iter()
+                        .map(|v| copy(v.clone(), memo))
+                        .collect();
+                    let rest = copy(p.get().rest().clone(), memo);
+                    let value = crate::ChunkedCons::seq(items, rest);
+                    memo.insert(address, value.clone());
+                    value
+                }
+            }
             Value::List(p) => collection!(
                 p,
                 Value::List,

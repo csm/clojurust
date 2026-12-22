@@ -1,7 +1,7 @@
 //! Chunked seqs.
 //!
-//! A chunk is a run of ordinary cons cells marked with
-//! [`CljxCons::chunk_len`]. Vectors and integer ranges produce chunks of
+//! A chunked seq is a [`Value::ChunkedCons`]: a view into a realized array,
+//! followed by the rest of the seq. Vectors and integer ranges produce chunks of
 //! [`CHUNK_SIZE`] elements, and the seq functions in `clojure.core` preserve
 //! them, so a mapping function runs a chunk at a time, as in Clojure on the JVM.
 
@@ -9,7 +9,7 @@ use crate::env::callback;
 use cljrs_gc::{GcPtr, Trace};
 use cljrs_value::collections::PersistentList;
 use cljrs_value::types::{LazySeq, Thunk};
-use cljrs_value::{CljxCons, PersistentVector, Value, ValueError, ValueResult};
+use cljrs_value::{ChunkedCons, PersistentVector, Value, ValueError, ValueResult};
 
 /// Elements per chunk in the seqs that the runtime produces.
 pub const CHUNK_SIZE: usize = 32;
@@ -38,7 +38,7 @@ fn vector_chunk(vector: &GcPtr<PersistentVector>, start: usize) -> Value {
     } else {
         Value::Nil
     };
-    CljxCons::chunk(items, rest)
+    ChunkedCons::seq(items, rest)
 }
 
 #[derive(Debug)]
@@ -92,7 +92,7 @@ impl Thunk for LongRangeThunk {
             Some(start) => lazy(LongRangeThunk { start, end, step }),
             None => Value::Nil,
         };
-        Ok(CljxCons::chunk(items, rest))
+        Ok(ChunkedCons::seq(items, rest))
     }
 }
 
@@ -108,10 +108,10 @@ pub(crate) fn builtin_long_range(args: &[Value]) -> ValueResult<Value> {
     })
 }
 
-/// The cell that starts a chunk, or an error for anything else.
-fn chunked_cell(value: &Value) -> ValueResult<&GcPtr<CljxCons>> {
+/// The chunked seq in `value`, or an error for anything else.
+fn chunked(value: &Value) -> ValueResult<&ChunkedCons> {
     match value.unwrap_meta() {
-        Value::Cons(c) if c.get().chunk_len > 0 => Ok(c),
+        Value::ChunkedCons(c) => Ok(c.get()),
         v => Err(ValueError::WrongType {
             expected: "chunked seq",
             got: v.type_name().to_string(),
@@ -119,39 +119,21 @@ fn chunked_cell(value: &Value) -> ValueResult<&GcPtr<CljxCons>> {
     }
 }
 
-/// Split a chunked seq into its first chunk and what follows it.
-pub(crate) fn split_chunk(value: &Value) -> ValueResult<(Vec<Value>, Value)> {
-    let cell = chunked_cell(value)?.get();
-    let len = cell.chunk_len;
-    let mut items = Vec::with_capacity(len);
-    items.push(cell.head.clone());
-    let mut tail = cell.tail.clone();
-    for _ in 1..len {
-        let Value::Cons(c) = tail else {
-            return Err(ValueError::Other("truncated chunk".into()));
-        };
-        items.push(c.get().head.clone());
-        tail = c.get().tail.clone();
-    }
-    Ok((items, tail))
-}
-
 pub(crate) fn builtin_chunked_seq_q(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Bool(chunked_cell(&args[0]).is_ok()))
+    Ok(Value::Bool(chunked(&args[0]).is_ok()))
 }
 
 pub(crate) fn builtin_chunk_first(args: &[Value]) -> ValueResult<Value> {
-    let (items, _) = split_chunk(&args[0])?;
+    let items = chunked(&args[0])?.chunk().iter().cloned();
     Ok(Value::Vector(GcPtr::new(PersistentVector::from_iter(
         items,
     ))))
 }
 
 pub(crate) fn builtin_chunk_rest(args: &[Value]) -> ValueResult<Value> {
-    let (_, rest) = split_chunk(&args[0])?;
-    Ok(match rest {
+    Ok(match chunked(&args[0])?.rest() {
         Value::Nil => Value::List(GcPtr::new(PersistentList::empty())),
-        rest => rest,
+        rest => rest.clone(),
     })
 }
 
@@ -165,59 +147,46 @@ pub(crate) fn builtin_chunk_cons(args: &[Value]) -> ValueResult<Value> {
         });
     };
     let items: Vec<Value> = chunk.get().iter().cloned().collect();
-    Ok(CljxCons::chunk(items, args[1].clone()))
+    Ok(ChunkedCons::seq(items, args[1].clone()))
 }
 
-// The chunk steps of `map`, `filter` and `keep`: each applies a function to a
-// whole chunk and returns the results as a new chunk. They are native because
-// an interpreted per-element loop costs several times as much as the call.
-// `callback::invoke` roots each result until the builtin returns.
-
-/// The function and the items of a `(step f chunk)` call.
-fn chunk_args(args: &[Value]) -> ValueResult<(&Value, impl Iterator<Item = &Value>)> {
-    let Value::Vector(chunk) = args[1].unwrap_meta() else {
-        return Err(ValueError::WrongType {
-            expected: "chunk",
-            got: args[1].type_name().to_string(),
-        });
-    };
-    Ok((&args[0], chunk.get().iter()))
-}
-
-fn new_chunk(items: Vec<Value>) -> Value {
-    Value::Vector(GcPtr::new(PersistentVector::from_iter(items)))
-}
+// The chunk steps of `map`, `filter` and `keep`. `(step f s more)` applies `f`
+// to the first chunk of `s` and returns a chunk of the results followed by
+// `more`. They are native to avoid an interpreted per-element loop and an
+// intermediate vector. `callback::invoke` roots each result until the builtin
+// returns.
 
 pub(crate) fn builtin_chunk_map(args: &[Value]) -> ValueResult<Value> {
-    let (f, items) = chunk_args(args)?;
-    let out = items
-        .map(|x| callback::invoke(f, vec![x.clone()]))
+    let out = chunked(&args[1])?
+        .chunk()
+        .iter()
+        .map(|x| callback::invoke(&args[0], vec![x.clone()]))
         .collect::<ValueResult<Vec<_>>>()?;
-    Ok(new_chunk(out))
+    Ok(ChunkedCons::seq(out, args[2].clone()))
 }
 
 pub(crate) fn builtin_chunk_filter(args: &[Value]) -> ValueResult<Value> {
-    let (pred, items) = chunk_args(args)?;
-    let mut out = Vec::new();
+    let items = chunked(&args[1])?.chunk();
+    let mut out = Vec::with_capacity(items.len());
     for x in items {
         if !matches!(
-            callback::invoke(pred, vec![x.clone()])?,
+            callback::invoke(&args[0], vec![x.clone()])?,
             Value::Nil | Value::Bool(false)
         ) {
             out.push(x.clone());
         }
     }
-    Ok(new_chunk(out))
+    Ok(ChunkedCons::seq(out, args[2].clone()))
 }
 
 pub(crate) fn builtin_chunk_keep(args: &[Value]) -> ValueResult<Value> {
-    let (f, items) = chunk_args(args)?;
-    let mut out = Vec::new();
+    let items = chunked(&args[1])?.chunk();
+    let mut out = Vec::with_capacity(items.len());
     for x in items {
-        let v = callback::invoke(f, vec![x.clone()])?;
+        let v = callback::invoke(&args[0], vec![x.clone()])?;
         if v != Value::Nil {
             out.push(v);
         }
     }
-    Ok(new_chunk(out))
+    Ok(ChunkedCons::seq(out, args[2].clone()))
 }

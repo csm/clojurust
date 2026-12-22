@@ -35,10 +35,10 @@ pub use shared::{ByteBlob, PromoteError, SharedAtom, SharedSlot, SharedValue, de
 pub use symbol::Symbol;
 pub use type_hint::TypeHint;
 pub use types::{
-    Agent, Arity, Atom, BoundFn, CljxCons, CljxFn, CljxFnArity, CljxFuture, CljxPromise, Delay,
-    DelayState, FUTURE_CANCELLED_MSG, FutureState, LazySeq, MultiFn, Namespace, NativeConsumingFn,
-    NativeFn, NativeFnFunc, NativeFnPtr, Protocol, ProtocolFn, ProtocolMethod, ReferClojureFilter,
-    Thunk, Var, Volatile, bump_protocol_generation, protocol_generation,
+    Agent, Arity, Atom, BoundFn, ChunkedCons, CljxCons, CljxFn, CljxFnArity, CljxFuture,
+    CljxPromise, Delay, DelayState, FUTURE_CANCELLED_MSG, FutureState, LazySeq, MultiFn, Namespace,
+    NativeConsumingFn, NativeFn, NativeFnFunc, NativeFnPtr, Protocol, ProtocolFn, ProtocolMethod,
+    ReferClojureFilter, Thunk, Var, Volatile, bump_protocol_generation, protocol_generation,
 };
 pub use value::{MapValue, ObjectArray, SetValue, TypeInstance, Value};
 
@@ -474,7 +474,10 @@ mod publication_review_tests {
                 );
                 let mut chain = Value::Nil;
                 for i in 0..30000 {
-                    chain = Value::Cons(GcPtr::new(CljxCons::new(Value::Long(i), chain)));
+                    chain = Value::Cons(GcPtr::new(CljxCons {
+                        head: Value::Long(i),
+                        tail: chain,
+                    }));
                 }
                 let atom = Atom::new(chain);
                 let mut current = atom.snapshot().value;

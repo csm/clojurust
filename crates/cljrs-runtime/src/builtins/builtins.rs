@@ -1370,13 +1370,13 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("chunk-rest", Arity::Fixed(1), chunk::builtin_chunk_rest),
         ("chunk-cons", Arity::Fixed(2), chunk::builtin_chunk_cons),
         ("long-range*", Arity::Fixed(3), chunk::builtin_long_range),
-        ("chunk-map*", Arity::Fixed(2), chunk::builtin_chunk_map),
+        ("chunk-map*", Arity::Fixed(3), chunk::builtin_chunk_map),
         (
             "chunk-filter*",
-            Arity::Fixed(2),
+            Arity::Fixed(3),
             chunk::builtin_chunk_filter,
         ),
-        ("chunk-keep*", Arity::Fixed(2), chunk::builtin_chunk_keep),
+        ("chunk-keep*", Arity::Fixed(3), chunk::builtin_chunk_keep),
         ("next", Arity::Fixed(1), builtin_next),
         ("cons", Arity::Fixed(2), builtin_cons),
         ("nth", Arity::Variadic { min: 2 }, builtin_nth),
@@ -1961,6 +1961,9 @@ pub const EXPERIMENTAL_SOURCE: &str = include_str!("experimental.cljrs");
 /// on first access, which is fine since they are already fully in memory.
 struct ValueIter {
     current: Value,
+    /// Position in `current`'s chunk, so that a chunked seq is walked without
+    /// allocating a view per element.
+    index: usize,
     error: Option<ValueError>,
 }
 
@@ -1968,6 +1971,7 @@ impl ValueIter {
     fn new(v: Value) -> Self {
         ValueIter {
             current: v,
+            index: 0,
             error: None,
         }
     }
@@ -2017,6 +2021,16 @@ impl Iterator for ValueIter {
                     let cell = c.get();
                     let head = cell.head.clone();
                     self.current = cell.tail.clone();
+                    return Some(head);
+                }
+                Value::ChunkedCons(c) => {
+                    let cell = c.get();
+                    let head = cell.chunk()[self.index].clone();
+                    self.index += 1;
+                    if self.index == cell.chunk().len() {
+                        self.index = 0;
+                        self.current = cell.rest().clone();
+                    }
                     return Some(head);
                 }
                 Value::List(l) => {
@@ -2158,6 +2172,7 @@ pub(crate) fn value_to_seq(v: &Value) -> ValueResult<Vec<Value>> {
         | Value::Vector(_)
         | Value::Queue(_)
         | Value::Cons(_)
+        | Value::ChunkedCons(_)
         | Value::LazySeq(_)
         | Value::ObjectArray(_)
         | Value::BooleanArray(_)
@@ -2202,6 +2217,7 @@ fn is_seqable(v: &Value) -> bool {
         | Value::Vector(_)
         | Value::Queue(_)
         | Value::Cons(_)
+        | Value::ChunkedCons(_)
         | Value::LazySeq(_)
         | Value::ObjectArray(_)
         | Value::BooleanArray(_)
@@ -3449,7 +3465,7 @@ fn builtin_ifn_q(args: &[Value]) -> ValueResult<Value> {
 fn builtin_seq_q(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(matches!(
         args[0].unwrap_meta(),
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_)
+        Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
     )))
 }
 
@@ -3543,7 +3559,7 @@ fn builtin_empty_q(args: &[Value]) -> ValueResult<Value> {
             let realized = s.get().try_realize()?;
             return builtin_empty_q(&[realized]);
         }
-        Value::Cons(c) => matches!(c.get().head, Value::Nil),
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
         Value::Queue(q) => q.get().count() == 0,
         _ => {
             return Err(ValueError::WrongType {
@@ -3773,8 +3789,11 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
                 }
             }
             // Conj onto lazy seq / cons: prepend like a list.
-            Value::LazySeq(_) | Value::Cons(_) => {
-                Value::Cons(GcPtr::new(CljxCons::new(v.clone(), result)))
+            Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+                Value::Cons(GcPtr::new(CljxCons {
+                    head: v.clone(),
+                    tail: result,
+                }))
             }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(v.clone()))),
             _ => {
@@ -4071,7 +4090,7 @@ fn builtin_get_in(args: &[Value]) -> ValueResult<Value> {
 fn builtin_count(args: &[Value]) -> ValueResult<Value> {
     let v = args[0].unwrap_meta();
     match v {
-        Value::LazySeq(_) | Value::Cons(_) => {
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
             // Walk and count elements lazily (linear time, no Vec alloc).
             let mut iter = ValueIter::new(v.clone());
             let n = iter.by_ref().count();
@@ -4109,7 +4128,10 @@ fn cons_from_iter(items: impl IntoIterator<Item = Value>) -> Value {
     let items: Vec<Value> = items.into_iter().collect();
     let mut result = Value::Nil;
     for item in items.into_iter().rev() {
-        result = Value::Cons(GcPtr::new(CljxCons::new(item, result)));
+        result = Value::Cons(GcPtr::new(CljxCons {
+            head: item,
+            tail: result,
+        }));
     }
     result
 }
@@ -4155,7 +4177,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
         val = realized;
     }
     match &val {
-        Value::Cons(_) => Ok(val), // cons is always non-empty
+        Value::Cons(_) | Value::ChunkedCons(_) => Ok(val), // cons is always non-empty
         Value::Nil => Ok(Value::Nil),
         Value::List(l) => {
             if l.get().is_empty() {
@@ -4297,6 +4319,7 @@ fn builtin_first(args: &[Value]) -> ValueResult<Value> {
     }
     match &val {
         Value::Cons(c) => Ok(c.get().head.clone()),
+        Value::ChunkedCons(c) => Ok(c.get().head().clone()),
         Value::Nil => Ok(Value::Nil),
         Value::List(l) => Ok(l.get().first().cloned().unwrap_or(Value::Nil)),
         Value::Vector(v) => Ok(v.get().nth(0).cloned().unwrap_or(Value::Nil)),
@@ -4344,6 +4367,10 @@ fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
                 tail => Ok(tail.clone()),
             }
         }
+        Value::ChunkedCons(c) => match c.get().tail() {
+            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::empty()))),
+            tail => Ok(tail),
+        },
         Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::empty()))),
         Value::List(l) => {
             // rest() returns Arc<PersistentList>; clone the pointed-to list.
@@ -4386,10 +4413,12 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
     let head = args[0].clone();
     match &args[1] {
         // Lazy tails produce a CljxCons to preserve laziness.
-        Value::LazySeq(_) | Value::Cons(_) => Ok(Value::Cons(GcPtr::new(CljxCons::new(
-            head,
-            args[1].clone(),
-        )))),
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+            Ok(Value::Cons(GcPtr::new(CljxCons {
+                head,
+                tail: args[1].clone(),
+            })))
+        }
         Value::Nil => {
             let new_list = PersistentList::cons(head, Arc::new(PersistentList::empty()));
             Ok(Value::List(GcPtr::new(new_list)))
@@ -4454,7 +4483,7 @@ pub fn nth(coll: &Value, index: &Value, default: Option<&Value>) -> ValueResult<
     }
     let idx = raw as usize;
     match coll {
-        Value::LazySeq(_) | Value::Cons(_) => {
+        Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
             let mut iter = ValueIter::new(coll.clone());
             let result = iter.nth(idx);
             if let Some(err) = iter.take_error() {
@@ -4625,10 +4654,9 @@ impl Thunk for ConcatThunk {
 
             // A chunked head contributes its whole chunk, so that `concat`
             // preserves chunking.
-            if matches!(&head, Value::Cons(c) if c.get().chunk_len > 0) {
-                let (items, rest) = chunk::split_chunk(&head)?;
-                colls[0] = rest;
-                return Ok(CljxCons::chunk(items, concat_lazy(colls)));
+            if let Value::ChunkedCons(c) = &head {
+                colls[0] = c.get().rest().clone();
+                return Ok(c.get().with_rest(concat_lazy(colls)));
             }
 
             let (first, rest) = concat_first_rest(&head)?;
@@ -4639,7 +4667,7 @@ impl Thunk for ConcatThunk {
                     // Rust stack — the next element is produced when the tail
                     // lazy-seq is realized later).
                     let tail = concat_lazy(colls);
-                    return Ok(Value::Cons(GcPtr::new(CljxCons::new(f, tail))));
+                    return Ok(Value::Cons(GcPtr::new(CljxCons { head: f, tail })));
                 }
                 None => {
                     colls.remove(0);
@@ -4663,6 +4691,7 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
 
     Ok(match val {
         Value::Nil => (None, Value::Nil),
+        Value::ChunkedCons(c) => (Some(c.get().head().clone()), c.get().tail()),
         Value::Cons(c) => {
             let c = c.get();
             (Some(c.head.clone()), c.tail.clone())
@@ -4758,6 +4787,7 @@ fn builtin_keys(args: &[Value]) -> ValueResult<Value> {
         | Value::Str(_)
         | Value::LazySeq(_)
         | Value::Cons(_)
+        | Value::ChunkedCons(_)
         | Value::ObjectArray(_)
         | Value::BooleanArray(_)
         | Value::ShortArray(_)
@@ -4899,8 +4929,11 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
                 }
                 Value::Map(m.try_assoc(pair[0].clone(), pair[1].clone())?)
             }
-            Value::LazySeq(_) | Value::Cons(_) => {
-                Value::Cons(GcPtr::new(CljxCons::new(item, result)))
+            Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
+                Value::Cons(GcPtr::new(CljxCons {
+                    head: item,
+                    tail: result,
+                }))
             }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(item))),
             other => {
@@ -5049,6 +5082,7 @@ fn builtin_vec(args: &[Value]) -> ValueResult<Value> {
     match coll {
         Value::List(_)
         | Value::Cons(_)
+        | Value::ChunkedCons(_)
         | Value::Set(_)
         | Value::Vector(_)
         | Value::Map(_)
@@ -5736,6 +5770,7 @@ fn builtin_set_fn(args: &[Value]) -> ValueResult<Value> {
             | Value::Map(_)
             | Value::LazySeq(_)
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::Vector(_)
             | Value::Str(_)
             | Value::Nil
@@ -6082,6 +6117,7 @@ fn seq_first_rest(v: &Value) -> ValueResult<Option<(Value, Value)>> {
     match v {
         Value::Nil => Ok(None),
         Value::LazySeq(ls) => seq_first_rest(&ls.get().try_realize()?),
+        Value::ChunkedCons(c) => Ok(Some((c.get().head().clone(), c.get().tail()))),
         Value::Cons(c) => {
             let cell = c.get();
             Ok(Some((cell.head.clone(), cell.tail.clone())))
@@ -6165,6 +6201,7 @@ fn builtin_select_keys(args: &[Value]) -> ValueResult<Value> {
                     | Value::List(_)
                     | Value::Set(_)
                     | Value::Cons(_)
+                    | Value::ChunkedCons(_)
                     | Value::LazySeq(_)
                     | Value::Nil
             ) {
@@ -6238,7 +6275,12 @@ fn builtin_shuffle(args: &[Value]) -> ValueResult<Value> {
     let mut rng = rand::rng();
     match &args[0] {
         // Collections, but not maps.
-        Value::List(_) | Value::Vector(_) | Value::Set(_) | Value::LazySeq(_) | Value::Cons(_) => {
+        Value::List(_)
+        | Value::Vector(_)
+        | Value::Set(_)
+        | Value::LazySeq(_)
+        | Value::Cons(_)
+        | Value::ChunkedCons(_) => {
             let mut items = value_to_seq(&args[0])?;
             items.shuffle(&mut rng);
             Ok(Value::Vector(GcPtr::new(PersistentVector::from_iter(
@@ -6264,6 +6306,7 @@ fn builtin_queue(args: &[Value]) -> ValueResult<Value> {
             | Value::Map(_)
             | Value::LazySeq(_)
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::ObjectArray(_)
             | Value::BooleanArray(_)
             | Value::ByteArray(_)
@@ -8782,7 +8825,10 @@ fn builtin_instance_q(args: &[Value]) -> ValueResult<Value> {
             )
         }
         "clojure.lang.ISeq" | "ISeq" => {
-            matches!(val, Value::List(_) | Value::Cons(_) | Value::LazySeq(_))
+            matches!(
+                val,
+                Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
+            )
         }
         "java.lang.Number" | "Number" => matches!(
             val,

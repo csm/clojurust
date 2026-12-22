@@ -201,7 +201,11 @@ pub enum SerializedValue {
     Cons {
         head: Box<SerializedValue>,
         tail: Box<SerializedValue>,
-        chunk_len: usize,
+    },
+
+    ChunkedCons {
+        items: Vec<SerializedValue>,
+        rest: Box<SerializedValue>,
     },
 
     // Records
@@ -314,7 +318,10 @@ impl SerializedValue {
                 .map(|(k, v)| k.byte_size() + v.byte_size())
                 .sum(),
 
-            SerializedValue::Cons { head, tail, .. } => head.byte_size() + tail.byte_size(),
+            SerializedValue::Cons { head, tail } => head.byte_size() + tail.byte_size(),
+            SerializedValue::ChunkedCons { items, rest } => {
+                items.iter().map(SerializedValue::byte_size).sum::<usize>() + rest.byte_size()
+            }
 
             SerializedValue::Error(e) => e.byte_size(),
 
@@ -407,7 +414,15 @@ impl SerializedValue {
 
             SerializedValue::TypeInstance { type_tag, fields } => type_tag.len() + pairs(fields),
 
-            SerializedValue::Cons { head, tail, .. } => {
+            SerializedValue::ChunkedCons { items, rest } => {
+                items
+                    .iter()
+                    .map(|item| NODE + item.owned_bytes())
+                    .sum::<usize>()
+                    + NODE
+                    + rest.owned_bytes()
+            }
+            SerializedValue::Cons { head, tail } => {
                 2 * NODE + head.owned_bytes() + tail.owned_bytes()
             }
 
@@ -868,7 +883,15 @@ fn ser(v: &Value, b: &mut Budget) -> Result<SerializedValue, CloneError> {
             Ok(SerializedValue::Cons {
                 head: ser_boxed(&c.head, b)?,
                 tail: ser_boxed(&c.tail, b)?,
-                chunk_len: c.chunk_len,
+            })
+        }
+
+        Value::ChunkedCons(p) => {
+            let c = p.get();
+            let items = ser_items(c.chunk().len(), c.chunk().iter(), b)?;
+            Ok(SerializedValue::ChunkedCons {
+                items,
+                rest: ser_boxed(c.rest(), b)?,
             })
         }
 
@@ -1202,18 +1225,18 @@ pub fn deserialize(sv: SerializedValue) -> Value {
             }
             Value::Queue(GcPtr::new(q))
         }
-        SerializedValue::Cons {
-            head,
-            tail,
-            chunk_len,
-        } => {
+        SerializedValue::Cons { head, tail } => {
             use crate::types::CljxCons;
             Value::Cons(GcPtr::new(CljxCons {
                 head: deserialize(*head),
                 tail: deserialize(*tail),
-                chunk_len,
             }))
         }
+
+        SerializedValue::ChunkedCons { items, rest } => crate::types::ChunkedCons::seq(
+            items.into_iter().map(deserialize).collect(),
+            deserialize(*rest),
+        ),
 
         SerializedValue::TypeInstance { type_tag, fields } => {
             use crate::value::TypeInstance;
@@ -1327,6 +1350,18 @@ mod tests {
             v = Value::Vector(GcPtr::new(PersistentVector::from_iter([v.clone(), v])));
         }
         v
+    }
+
+    #[test]
+    fn a_chunked_seq_stays_chunked() {
+        let rest = crate::types::ChunkedCons::seq(vec![Value::Long(3)], Value::Nil);
+        let seq = crate::types::ChunkedCons::seq(vec![Value::Long(1), Value::Long(2)], rest);
+        let copy = roundtrip(&seq);
+        assert_eq!(copy, seq);
+        let Value::ChunkedCons(c) = &copy else {
+            panic!("expected a chunked seq, got {}", copy.type_name());
+        };
+        assert_eq!(c.get().chunk().len(), 2);
     }
 
     #[test]

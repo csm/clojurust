@@ -1072,7 +1072,9 @@ pub fn vector_seq(vector: &GcPtr<PersistentVector>) -> Value; // nil when empty
 
 `clojure.core` has `chunked-seq?`, `chunk-first`, `chunk-rest`, `chunk-next`,
 `chunk-cons`, `chunk-buffer`, `chunk-append` and `chunk`. A chunk is a vector;
-a chunk buffer is a transient vector.
+a chunk buffer is a transient vector. The seq itself is a
+`Value::ChunkedCons` over a shared array, which the native steps behind `map`,
+`filter` and `keep` read and write directly.
 
 ## Module `interp`
 

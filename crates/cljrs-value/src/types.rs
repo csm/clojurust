@@ -1694,40 +1694,10 @@ impl cljrs_gc::Trace for LazySeq {
 ///
 /// Used when `cons` is called with a `LazySeq` or `Cons` tail, enabling lazy
 /// sequences without eagerly realizing them.
-///
-/// Chunked seqs are ordinary runs of cons cells: `chunk_len` records how many
-/// cells, this one included, remain in the current chunk. It is zero for an
-/// unchunked cell.
 #[derive(Debug, Clone)]
 pub struct CljxCons {
     pub head: Value,
     pub tail: Value,
-    pub chunk_len: usize,
-}
-
-impl CljxCons {
-    /// An unchunked cons cell.
-    pub fn new(head: Value, tail: Value) -> Self {
-        Self {
-            head,
-            tail,
-            chunk_len: 0,
-        }
-    }
-
-    /// One chunk holding `items`, followed by `rest`. Returns `rest` itself
-    /// when `items` is empty.
-    pub fn chunk(items: Vec<Value>, rest: Value) -> Value {
-        let mut result = rest;
-        for (index, head) in items.into_iter().rev().enumerate() {
-            result = Value::Cons(cljrs_gc::GcPtr::new(Self {
-                head,
-                tail: result,
-                chunk_len: index + 1,
-            }));
-        }
-        result
-    }
 }
 
 impl cljrs_gc::Trace for CljxCons {
@@ -1738,6 +1708,93 @@ impl cljrs_gc::Trace for CljxCons {
     fn trace(&self, visitor: &mut cljrs_gc::MarkVisitor) {
         self.head.trace(visitor);
         self.tail.trace(visitor);
+    }
+}
+
+// ── ChunkedCons ───────────────────────────────────────────────────────────────
+
+/// A seq over a realized array of elements (a chunk), followed by the rest of
+/// the seq.
+///
+/// Every view into one chunk shares its array, so stepping through it copies no
+/// elements, and native code can read a whole chunk as a slice. A view is never
+/// empty.
+#[derive(Debug, Clone)]
+pub struct ChunkedCons {
+    items: std::sync::Arc<[Value]>,
+    offset: usize,
+    rest: Value,
+}
+
+impl ChunkedCons {
+    /// A seq of `items` followed by `rest`. Returns `rest` itself when `items`
+    /// is empty.
+    pub fn seq(items: Vec<Value>, rest: Value) -> Value {
+        if items.is_empty() {
+            return rest;
+        }
+        Value::ChunkedCons(cljrs_gc::GcPtr::new(Self {
+            items: items.into(),
+            offset: 0,
+            rest,
+        }))
+    }
+
+    pub fn head(&self) -> &Value {
+        &self.items[self.offset]
+    }
+
+    /// The elements left in this chunk, `head` included.
+    pub fn chunk(&self) -> &[Value] {
+        &self.items[self.offset..]
+    }
+
+    /// What follows this chunk: nil or a seq.
+    pub fn rest(&self) -> &Value {
+        &self.rest
+    }
+
+    /// The seq after `head`. Allocates a view while the chunk has more.
+    pub fn tail(&self) -> Value {
+        if self.offset + 1 == self.items.len() {
+            return self.rest.clone();
+        }
+        Value::ChunkedCons(cljrs_gc::GcPtr::new(Self {
+            items: self.items.clone(),
+            offset: self.offset + 1,
+            rest: self.rest.clone(),
+        }))
+    }
+
+    /// The same chunk followed by `rest` instead, sharing the array.
+    pub fn with_rest(&self, rest: Value) -> Value {
+        Value::ChunkedCons(cljrs_gc::GcPtr::new(Self {
+            items: self.items.clone(),
+            offset: self.offset,
+            rest,
+        }))
+    }
+}
+
+impl cljrs_gc::Trace for ChunkedCons {
+    #[cfg(feature = "no-gc")]
+    fn immutable_children(&self) -> bool {
+        true
+    }
+    fn trace(&self, visitor: &mut cljrs_gc::MarkVisitor) {
+        for item in self.items.iter() {
+            item.trace(visitor);
+        }
+        self.rest.trace(visitor);
+    }
+
+    fn gc_size_extra(&self) -> usize {
+        // The shared array is charged to the first view only.
+        if self.offset == 0 {
+            self.items.len() * mem::size_of::<Value>()
+        } else {
+            0
+        }
     }
 }
 

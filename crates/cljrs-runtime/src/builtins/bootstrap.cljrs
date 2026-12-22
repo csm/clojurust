@@ -124,8 +124,7 @@
    (lazy-seq
      (when-let [s (seq coll)]
        (if (chunked-seq? s)
-         (chunk-cons (chunk-map* f (chunk-first s))
-                     (map f (chunk-rest s)))
+         (chunk-map* f s (map f (chunk-rest s)))
          (cons (f (first s)) (map f (rest s)))))))
   ([f c1 c2]
    (lazy-seq
@@ -167,8 +166,7 @@
    (lazy-seq
      (when-let [s (seq coll)]
        (if (chunked-seq? s)
-         (chunk-cons (chunk-filter* pred (chunk-first s))
-                     (filter pred (chunk-rest s)))
+         (chunk-filter* pred s (filter pred (chunk-rest s)))
          (let [f (first s) r (rest s)]
            (if (pred f)
              (cons f (filter pred r))
@@ -196,8 +194,7 @@
    (lazy-seq
      (when-let [s (seq coll)]
        (if (chunked-seq? s)
-         (chunk-cons (chunk-keep* f (chunk-first s))
-                     (keep f (chunk-rest s)))
+         (chunk-keep* f s (keep f (chunk-rest s)))
          (let [v (f (first s)) r (rest s)]
            (if (nil? v)
              (keep f r)

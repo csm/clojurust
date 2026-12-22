@@ -173,9 +173,12 @@ fn box_invoke_result(v: Value) -> *const Value {
         Value::Nil => intern_nil(),
         Value::Bool(b) => intern_bool(*b),
         Value::Long(n) => intern_long(*n),
-        Value::Vector(_) | Value::Set(_) | Value::List(_) | Value::Map(_) | Value::Cons(_) => {
-            box_coll_val(v)
-        }
+        Value::Vector(_)
+        | Value::Set(_)
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Cons(_)
+        | Value::ChunkedCons(_) => box_coll_val(v),
         _ => box_val(v),
     }
 }
@@ -1241,7 +1244,7 @@ pub unsafe extern "C" fn rt_region_alloc_cons(
 ) -> *const Value {
     let h = unsafe { val_ref(head) }.clone();
     let t = unsafe { val_ref(tail) }.clone();
-    let cons = CljxCons::new(h, t);
+    let cons = CljxCons { head: h, tail: t };
     let ptr = region_alloc_box(handle, cons);
     region_box_val(handle, Value::Cons(ptr))
 }
@@ -1404,7 +1407,7 @@ pub unsafe extern "C" fn rt_alloc_list(elems: *const *const Value, n: u64) -> *c
 pub unsafe extern "C" fn rt_alloc_cons(head: *const Value, tail: *const Value) -> *const Value {
     let h = unsafe { val_ref(head) }.clone();
     let t = unsafe { val_ref(tail) }.clone();
-    box_coll_val(Value::Cons(alloc_inner_coll(CljxCons::new(h, t))))
+    box_coll_val(Value::Cons(alloc_inner_coll(CljxCons { head: h, tail: t })))
 }
 
 // ── Collection operations ───────────────────────────────────────────────────
@@ -1452,13 +1455,17 @@ pub unsafe extern "C" fn rt_count(coll: *const Value) -> *const Value {
         // be walked and realized to be counted.  Without this arm `count`
         // returns 0 for every lazy seq, silently corrupting any
         // `(count (filter …))` computation.
-        Value::Cons(_) | Value::LazySeq(_) => {
+        Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_) => {
             let _root = cljrs_runtime::env::gc_roots::root_value(coll);
             let mut count = 0usize;
             let mut current = coll.clone();
             loop {
                 match current {
                     Value::Nil => break,
+                    Value::ChunkedCons(c) => {
+                        count += c.get().chunk().len();
+                        current = c.get().rest().clone();
+                    }
                     Value::Cons(c) => {
                         count += 1;
                         current = c.get().tail.clone();
@@ -1722,12 +1729,16 @@ fn realize_seq_elems(coll: &Value) -> cljrs_value::ValueResult<Option<Vec<Value>
         Value::Set(s) => Some(s.iter().cloned().collect()),
         Value::List(l) => Some(l.get().iter().cloned().collect()),
         Value::Nil => Some(Vec::new()),
-        Value::Cons(_) | Value::LazySeq(_) => {
+        Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_) => {
             let mut out = Vec::new();
             let mut current = coll.clone();
             loop {
                 match current {
                     Value::Nil => break,
+                    Value::ChunkedCons(c) => {
+                        out.extend_from_slice(c.get().chunk());
+                        current = c.get().rest().clone();
+                    }
                     Value::Cons(c) => {
                         out.push(c.get().head.clone());
                         current = c.get().tail.clone();
@@ -1863,7 +1874,7 @@ pub unsafe extern "C" fn rt_is_empty(coll: *const Value) -> *const Value {
         Value::Set(s) => s.is_empty(),
         Value::List(l) => l.get().is_empty(),
         Value::Nil => true,
-        Value::Cons(_) => false,
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
         _ => false,
     };
     intern_bool(empty)
@@ -1885,6 +1896,7 @@ pub unsafe extern "C" fn rt_first(coll: *const Value) -> *const Value {
         },
         Value::List(l) => box_or_intern_val(l.get().first().cloned().unwrap_or(Value::Nil)),
         Value::Cons(c) => box_or_intern_val(c.get().head.clone()),
+        Value::ChunkedCons(c) => box_or_intern_val(c.get().head().clone()),
         Value::Nil => intern_nil(),
         // Lazy sequences: realize one step, then take the first of that.
         Value::LazySeq(ls) => {
@@ -1927,6 +1939,10 @@ pub unsafe extern "C" fn rt_rest(coll: *const Value) -> *const Value {
             unsafe { rt_rest(seq) }
         }
         Value::Cons(c) => box_coll_val(c.get().tail.clone()),
+        Value::ChunkedCons(c) => match c.get().tail() {
+            Value::Nil => box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty()))),
+            tail => box_coll_val(tail),
+        },
         // `(rest nil)` / `(rest <empty>)` is the empty seq, never nil.
         Value::Nil => box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty()))),
         // Lazy sequences: realize one step, then take the rest of that.
@@ -2954,7 +2970,7 @@ pub unsafe extern "C" fn rt_is_seq(v: *const Value) -> *const Value {
     let v = unsafe { val_ref(v) };
     intern_bool(matches!(
         v,
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_)
+        Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
     ))
 }
 
@@ -3254,7 +3270,7 @@ pub unsafe extern "C" fn rt_seq(coll: *const Value) -> *const Value {
             }
         }
         // Already a seq — return same pointer.
-        Value::Cons(_) => coll,
+        Value::Cons(_) | Value::ChunkedCons(_) => coll,
         _ => rt_const_nil(),
     }
 }

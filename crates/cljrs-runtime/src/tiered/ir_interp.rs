@@ -640,7 +640,7 @@ fn execute_inst(
         Inst::AllocCons(dst, head, tail) => {
             let h = regs.get_cloned(*head);
             let t = regs.get_cloned(*tail);
-            regs.set(*dst, Value::Cons(GcPtr::new(CljxCons::new(h, t))));
+            regs.set(*dst, Value::Cons(GcPtr::new(CljxCons { head: h, tail: t })));
         }
 
         Inst::AllocClosure(dst, template, captures) => {
@@ -983,7 +983,7 @@ fn alloc_in_region(
             if operands.len() == 2 {
                 let h = regs.get_cloned(operands[0]);
                 let t = regs.get_cloned(operands[1]);
-                let cons = CljxCons::new(h, t);
+                let cons = CljxCons { head: h, tail: t };
                 Ok(Value::Cons(region_alloc_val(target, cons)))
             } else {
                 Ok(Value::Nil)
@@ -1310,7 +1310,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         ))),
         KnownFn::IsSeq => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
-            Some(Value::List(_) | Value::Cons(_) | Value::LazySeq(_))
+            Some(Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_))
         ))),
         KnownFn::IsVector => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
