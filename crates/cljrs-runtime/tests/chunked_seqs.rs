@@ -157,6 +157,7 @@ fn a_chunked_seq_behaves_like_any_seq() {
     check("(let [[a b & more] s] [a b (first more)])", "[1 2 3]");
     check("(count (vec (concat s s)))", "66");
     check("(first (reverse s))", "33");
+    check("(= (not-empty s) s)", "true");
 }
 
 #[test]
@@ -164,6 +165,14 @@ fn a_seq_with_a_nil_head_is_not_empty() {
     assert_eq!(
         shows("[(empty? (seq [nil])) (empty? (cons nil (lazy-seq nil)))]"),
         "[false false]"
+    );
+}
+
+#[test]
+fn not_empty_accepts_every_kind_of_seq() {
+    assert_eq!(
+        shows("[(not-empty (rest [1 2])) (not-empty (map inc [1])) (not-empty (map inc []))]"),
+        "[(2) (2) nil]"
     );
 }
 

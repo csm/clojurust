@@ -7588,6 +7588,8 @@ fn builtin_intern_sentinel(_args: &[Value]) -> ValueResult<Value> {
 fn builtin_not_empty(args: &[Value]) -> ValueResult<Value> {
     let is_empty = match &args[0] {
         Value::Nil => true,
+        Value::Cons(_) | Value::ChunkedCons(_) => false,
+        Value::LazySeq(_) => builtin_seq(args)? == Value::Nil,
         Value::List(l) => l.get().is_empty(),
         Value::Vector(v) => v.get().is_empty(),
         Value::Map(m) => m.count() == 0,
