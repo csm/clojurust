@@ -66,6 +66,7 @@ src/
     mod.rs              — module declarations; re-exports special::* and util::*
     builtins.rs         — the native fn registry (register_all) and BUILTIN_DOCS
     special.rs          — special-form stub vars and shared dispatch helpers
+    chunk.rs            — chunked seqs: vector and integer-range chunks, chunk builtins
     form.rs             — reader-conditional resolution; form → value conversion
     util.rs             — shared argument-coercion and error helpers
     transients.rs       — transient collection builtins
@@ -1055,6 +1056,23 @@ after the body returns.
 
 On wasm32, the hook retains LocalSet tasks and the async waiting rules.
 Without an installed async runtime, `future-call` returns an error.
+
+### Chunked seqs (`builtins::chunk`)
+
+`(seq v)` on a vector and integer `range` produce seqs chunked in runs of
+`CHUNK_SIZE` (32), built one chunk at a time. `map` (one collection), `filter`,
+`remove`, `keep`, `map-indexed`, `keep-indexed`, `concat`, `mapcat` (one
+collection) and `for` preserve chunks, so their functions run a chunk ahead of
+the consumer, as on the JVM. `(range)` and lists are not chunked.
+
+```rust
+pub const CHUNK_SIZE: usize;
+pub fn vector_seq(vector: &GcPtr<PersistentVector>) -> Value; // nil when empty
+```
+
+`clojure.core` has `chunked-seq?`, `chunk-first`, `chunk-rest`, `chunk-next`,
+`chunk-cons`, `chunk-buffer`, `chunk-append` and `chunk`. A chunk is a vector;
+a chunk buffer is a transient vector.
 
 ## Module `interp`
 

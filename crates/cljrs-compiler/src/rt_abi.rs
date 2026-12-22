@@ -10,6 +10,7 @@
 //! actual manipulation happens in these bridge functions.
 
 use cljrs_gc::GcPtr;
+use cljrs_runtime::builtins::chunk;
 use cljrs_value::keyword::Keyword;
 use cljrs_value::value::{MapValue, PrintValue, SetValue};
 use cljrs_value::{
@@ -1240,7 +1241,7 @@ pub unsafe extern "C" fn rt_region_alloc_cons(
 ) -> *const Value {
     let h = unsafe { val_ref(head) }.clone();
     let t = unsafe { val_ref(tail) }.clone();
-    let cons = CljxCons { head: h, tail: t };
+    let cons = CljxCons::new(h, t);
     let ptr = region_alloc_box(handle, cons);
     region_box_val(handle, Value::Cons(ptr))
 }
@@ -1403,7 +1404,7 @@ pub unsafe extern "C" fn rt_alloc_list(elems: *const *const Value, n: u64) -> *c
 pub unsafe extern "C" fn rt_alloc_cons(head: *const Value, tail: *const Value) -> *const Value {
     let h = unsafe { val_ref(head) }.clone();
     let t = unsafe { val_ref(tail) }.clone();
-    box_coll_val(Value::Cons(alloc_inner_coll(CljxCons { head: h, tail: t })))
+    box_coll_val(Value::Cons(alloc_inner_coll(CljxCons::new(h, t))))
 }
 
 // ── Collection operations ───────────────────────────────────────────────────
@@ -1918,15 +1919,12 @@ pub unsafe extern "C" fn rt_rest(coll: *const Value) -> *const Value {
             let rest = (*l.get().rest()).clone();
             box_coll_val(Value::List(alloc_inner_coll(rest)))
         }
+        Value::Vector(v) if v.get().count() <= 1 => {
+            box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty())))
+        }
         Value::Vector(v) => {
-            if v.get().count() <= 1 {
-                box_coll_val(Value::List(alloc_inner_coll(PersistentList::empty())))
-            } else {
-                let items: Vec<Value> = v.get().iter().skip(1).cloned().collect();
-                box_coll_val(Value::List(alloc_inner_coll(PersistentList::from_iter(
-                    items,
-                ))))
-            }
+            let seq = box_val(chunk::vector_seq(v));
+            unsafe { rt_rest(seq) }
         }
         Value::Cons(c) => box_coll_val(c.get().tail.clone()),
         // `(rest nil)` / `(rest <empty>)` is the empty seq, never nil.
@@ -3221,9 +3219,9 @@ pub unsafe extern "C" fn rt_seq(coll: *const Value) -> *const Value {
             if v.get().count() == 0 {
                 rt_const_nil()
             } else {
-                // Return same pointer — rt_first/rt_rest handle Value::Vector directly,
-                // so we avoid O(n) PersistentList allocation here.
-                coll
+                // A chunked seq, as the interpreter returns, so that compiled
+                // code sees the same chunking. Only one chunk is built here.
+                box_val(chunk::vector_seq(v))
             }
         }
         Value::Map(m) => {

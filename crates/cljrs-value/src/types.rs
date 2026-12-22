@@ -1694,10 +1694,40 @@ impl cljrs_gc::Trace for LazySeq {
 ///
 /// Used when `cons` is called with a `LazySeq` or `Cons` tail, enabling lazy
 /// sequences without eagerly realizing them.
+///
+/// Chunked seqs are ordinary runs of cons cells: `chunk_len` records how many
+/// cells, this one included, remain in the current chunk. It is zero for an
+/// unchunked cell.
 #[derive(Debug, Clone)]
 pub struct CljxCons {
     pub head: Value,
     pub tail: Value,
+    pub chunk_len: usize,
+}
+
+impl CljxCons {
+    /// An unchunked cons cell.
+    pub fn new(head: Value, tail: Value) -> Self {
+        Self {
+            head,
+            tail,
+            chunk_len: 0,
+        }
+    }
+
+    /// One chunk holding `items`, followed by `rest`. Returns `rest` itself
+    /// when `items` is empty.
+    pub fn chunk(items: Vec<Value>, rest: Value) -> Value {
+        let mut result = rest;
+        for (index, head) in items.into_iter().rev().enumerate() {
+            result = Value::Cons(cljrs_gc::GcPtr::new(Self {
+                head,
+                tail: result,
+                chunk_len: index + 1,
+            }));
+        }
+        result
+    }
 }
 
 impl cljrs_gc::Trace for CljxCons {

@@ -667,7 +667,8 @@ pub(crate) fn prepare_definition(
                 Value::Cons,
                 |p: &cljrs_gc::GcPtr<crate::CljxCons>, memo: &mut _| crate::CljxCons {
                     head: copy(p.get().head.clone(), memo),
-                    tail: copy(p.get().tail.clone(), memo)
+                    tail: copy(p.get().tail.clone(), memo),
+                    chunk_len: p.get().chunk_len,
                 }
             ),
             Value::List(p) => collection!(

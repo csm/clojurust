@@ -91,6 +91,23 @@
          result (rf result)]
      (or (seq (if (reduced? result) (unreduced result) result)) ()))))
 
+(defn chunk-next
+  "Returns the seq after the first chunk of the chunked seq s, or nil."
+  [s] (seq (chunk-rest s)))
+
+(defn chunk-buffer
+  "Returns an empty buffer to build a chunk of about n items with
+  chunk-append."
+  [n] (transient []))
+
+(defn chunk-append
+  "Adds x to the chunk buffer b."
+  [b x] (conj! b x))
+
+(defn chunk
+  "Returns the chunk built in the buffer b, for chunk-cons."
+  [b] (persistent! b))
+
 (defn map
   "Returns a lazy sequence consisting of the result of applying f to the
   set of first items of each coll, followed by applying f to the set of
@@ -106,7 +123,10 @@
   ([f coll]
    (lazy-seq
      (when-let [s (seq coll)]
-       (cons (f (first s)) (map f (rest s))))))
+       (if (chunked-seq? s)
+         (chunk-cons (chunk-map* f (chunk-first s))
+                     (map f (chunk-rest s)))
+         (cons (f (first s)) (map f (rest s)))))))
   ([f c1 c2]
    (lazy-seq
      (let [s1 (seq c1) s2 (seq c2)]
@@ -146,10 +166,13 @@
    ;; infinite coll, so `(take 3 (filter even? (range)))` hangs the process.
    (lazy-seq
      (when-let [s (seq coll)]
-       (let [f (first s) r (rest s)]
-         (if (pred f)
-           (cons f (filter pred r))
-           (filter pred r)))))))
+       (if (chunked-seq? s)
+         (chunk-cons (chunk-filter* pred (chunk-first s))
+                     (filter pred (chunk-rest s)))
+         (let [f (first s) r (rest s)]
+           (if (pred f)
+             (cons f (filter pred r))
+             (filter pred r))))))))
 
 (defn remove
   "Returns a lazy sequence of the items in coll for which (pred item)
@@ -170,13 +193,15 @@
         (let [v (f input)]
           (if (nil? v) result (rf result v)))))))
   ([f coll]
-   (loop [s (seq coll) acc []]
-     (if s
-       (let [v (f (first s))]
-         (if (nil? v)
-           (recur (next s) acc)
-           (recur (next s) (conj acc v))))
-       (or (seq acc) '())))))
+   (lazy-seq
+     (when-let [s (seq coll)]
+       (if (chunked-seq? s)
+         (chunk-cons (chunk-keep* f (chunk-first s))
+                     (keep f (chunk-rest s)))
+         (let [v (f (first s)) r (rest s)]
+           (if (nil? v)
+             (keep f r)
+             (cons v (keep f r)))))))))
 
 (defn cat
   "A transducer which concatenates the contents of each input, which must
@@ -198,7 +223,9 @@
      (letfn [(cat [xs colls]
                (lazy-seq
                  (if-let [s (seq xs)]
-                   (cons (first s) (cat (rest s) colls))
+                   (if (chunked-seq? s)
+                     (chunk-cons (chunk-first s) (cat (chunk-rest s) colls))
+                     (cons (first s) (cat (rest s) colls)))
                    (when-let [cs (seq colls)]
                      (cat (f (first cs)) (rest cs))))))]
        (cat nil s))))
@@ -797,13 +824,16 @@
   "Returns a lazy seq of nums from start (inclusive, default 0) to end
   (exclusive) by step (default 1). Without end, returns an effectively
   infinite sequence."
-  ([] (range 0 9223372036854775807 1))
+  ([] (iterate inc 0))
   ([end] (range 0 end 1))
   ([start end] (range start end 1))
   ([start end step]
-   (lazy-seq
-     (when (if (pos? step) (< start end) (> start end))
-       (cons start (range (+ start step) end step))))))
+   ;; Integer ranges are chunked natively; long-range* returns nil for other
+   ;; numbers.
+   (or (long-range* start end step)
+       (lazy-seq
+         (when (if (pos? step) (< start end) (> start end))
+           (cons start (range (+ start step) end step)))))))
 
 (defn cycle
   "Returns a lazy (infinite) sequence of repetitions of the items in
@@ -1075,13 +1105,23 @@
               result
               (rf result v))))))))
   ([f coll]
-   (loop [s (seq coll) i 0 acc []]
-     (if s
-       (let [v (f i (first s))]
-         (if (nil? v)
-           (recur (next s) (inc i) acc)
-           (recur (next s) (inc i) (conj acc v))))
-       (seq acc)))))
+   (letfn [(step [i coll]
+             (lazy-seq
+               (when-let [s (seq coll)]
+                 (if (chunked-seq? s)
+                   (let [c (chunk-first s)
+                         n (count c)]
+                     (chunk-cons
+                      (loop [j 0 b (chunk-buffer n)]
+                        (if (< j n)
+                          (let [v (f (+ i j) (nth c j))]
+                            (recur (inc j) (if (nil? v) b (chunk-append b v))))
+                          (chunk b)))
+                      (step (+ i n) (chunk-rest s))))
+                   (let [v (f i (first s))
+                         more (step (inc i) (rest s))]
+                     (if (nil? v) more (cons v more)))))))]
+     (step 0 coll))))
 
 (defn reduce-kv
   "Reduces an associative collection. f is called with the accumulator, a

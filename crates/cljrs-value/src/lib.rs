@@ -474,10 +474,7 @@ mod publication_review_tests {
                 );
                 let mut chain = Value::Nil;
                 for i in 0..30000 {
-                    chain = Value::Cons(GcPtr::new(CljxCons {
-                        head: Value::Long(i),
-                        tail: chain,
-                    }));
+                    chain = Value::Cons(GcPtr::new(CljxCons::new(Value::Long(i), chain)));
                 }
                 let atom = Atom::new(chain);
                 let mut current = atom.snapshot().value;

@@ -201,6 +201,7 @@ pub enum SerializedValue {
     Cons {
         head: Box<SerializedValue>,
         tail: Box<SerializedValue>,
+        chunk_len: usize,
     },
 
     // Records
@@ -313,7 +314,7 @@ impl SerializedValue {
                 .map(|(k, v)| k.byte_size() + v.byte_size())
                 .sum(),
 
-            SerializedValue::Cons { head, tail } => head.byte_size() + tail.byte_size(),
+            SerializedValue::Cons { head, tail, .. } => head.byte_size() + tail.byte_size(),
 
             SerializedValue::Error(e) => e.byte_size(),
 
@@ -406,7 +407,7 @@ impl SerializedValue {
 
             SerializedValue::TypeInstance { type_tag, fields } => type_tag.len() + pairs(fields),
 
-            SerializedValue::Cons { head, tail } => {
+            SerializedValue::Cons { head, tail, .. } => {
                 2 * NODE + head.owned_bytes() + tail.owned_bytes()
             }
 
@@ -867,6 +868,7 @@ fn ser(v: &Value, b: &mut Budget) -> Result<SerializedValue, CloneError> {
             Ok(SerializedValue::Cons {
                 head: ser_boxed(&c.head, b)?,
                 tail: ser_boxed(&c.tail, b)?,
+                chunk_len: c.chunk_len,
             })
         }
 
@@ -1200,11 +1202,16 @@ pub fn deserialize(sv: SerializedValue) -> Value {
             }
             Value::Queue(GcPtr::new(q))
         }
-        SerializedValue::Cons { head, tail } => {
+        SerializedValue::Cons {
+            head,
+            tail,
+            chunk_len,
+        } => {
             use crate::types::CljxCons;
             Value::Cons(GcPtr::new(CljxCons {
                 head: deserialize(*head),
                 tail: deserialize(*tail),
+                chunk_len,
             }))
         }
 

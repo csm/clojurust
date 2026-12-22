@@ -7,6 +7,7 @@ use crate::builtins::array_list::{
 use crate::builtins::bitops::{
     builtin_bit_and_not, builtin_bit_clear, builtin_bit_flip, builtin_bit_set, builtin_bit_test,
 };
+use crate::builtins::chunk;
 use crate::builtins::new::{builtin_exception_dot, builtin_new};
 use crate::builtins::regex::{
     builtin_re_find, builtin_re_groups, builtin_re_matcher, builtin_re_matches, builtin_re_pattern,
@@ -1360,6 +1361,22 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("rseq", Arity::Fixed(1), builtin_rseq),
         ("first", Arity::Fixed(1), builtin_first),
         ("rest", Arity::Fixed(1), builtin_rest),
+        (
+            "chunked-seq?",
+            Arity::Fixed(1),
+            chunk::builtin_chunked_seq_q,
+        ),
+        ("chunk-first", Arity::Fixed(1), chunk::builtin_chunk_first),
+        ("chunk-rest", Arity::Fixed(1), chunk::builtin_chunk_rest),
+        ("chunk-cons", Arity::Fixed(2), chunk::builtin_chunk_cons),
+        ("long-range*", Arity::Fixed(3), chunk::builtin_long_range),
+        ("chunk-map*", Arity::Fixed(2), chunk::builtin_chunk_map),
+        (
+            "chunk-filter*",
+            Arity::Fixed(2),
+            chunk::builtin_chunk_filter,
+        ),
+        ("chunk-keep*", Arity::Fixed(2), chunk::builtin_chunk_keep),
         ("next", Arity::Fixed(1), builtin_next),
         ("cons", Arity::Fixed(2), builtin_cons),
         ("nth", Arity::Variadic { min: 2 }, builtin_nth),
@@ -3756,10 +3773,9 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
                 }
             }
             // Conj onto lazy seq / cons: prepend like a list.
-            Value::LazySeq(_) | Value::Cons(_) => Value::Cons(GcPtr::new(CljxCons {
-                head: v.clone(),
-                tail: result,
-            })),
+            Value::LazySeq(_) | Value::Cons(_) => {
+                Value::Cons(GcPtr::new(CljxCons::new(v.clone(), result)))
+            }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(v.clone()))),
             _ => {
                 return Err(ValueError::WrongType {
@@ -4093,10 +4109,7 @@ fn cons_from_iter(items: impl IntoIterator<Item = Value>) -> Value {
     let items: Vec<Value> = items.into_iter().collect();
     let mut result = Value::Nil;
     for item in items.into_iter().rev() {
-        result = Value::Cons(GcPtr::new(CljxCons {
-            head: item,
-            tail: result,
-        }));
+        result = Value::Cons(GcPtr::new(CljxCons::new(item, result)));
     }
     result
 }
@@ -4151,13 +4164,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
                 Ok(val)
             }
         }
-        Value::Vector(v) => {
-            if v.get().is_empty() {
-                Ok(Value::Nil)
-            } else {
-                Ok(cons_from_iter(v.get().iter().cloned()))
-            }
-        }
+        Value::Vector(v) => Ok(chunk::vector_seq(v)),
         Value::Map(m) => {
             if m.count() == 0 {
                 return Ok(Value::Nil);
@@ -4283,11 +4290,12 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_first(args: &[Value]) -> ValueResult<Value> {
-    match args[0].unwrap_meta() {
-        Value::LazySeq(ls) => {
-            let v = ls.get().try_realize()?;
-            builtin_first(&[v])
-        }
+    // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
+    let mut val = args[0].unwrap_meta().clone();
+    while let Value::LazySeq(ls) = &val {
+        val = ls.get().try_realize()?.unwrap_meta().clone();
+    }
+    match &val {
         Value::Cons(c) => Ok(c.get().head.clone()),
         Value::Nil => Ok(Value::Nil),
         Value::List(l) => Ok(l.get().first().cloned().unwrap_or(Value::Nil)),
@@ -4323,11 +4331,12 @@ fn builtin_first(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
-    match args[0].unwrap_meta() {
-        Value::LazySeq(ls) => {
-            let v = ls.get().try_realize()?;
-            builtin_rest(&[v])
-        }
+    // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
+    let mut val = args[0].unwrap_meta().clone();
+    while let Value::LazySeq(ls) = &val {
+        val = ls.get().try_realize()?.unwrap_meta().clone();
+    }
+    match &val {
         Value::Cons(c) => {
             // Return the tail directly; it may be another LazySeq, Cons, List, or Nil.
             match &c.get().tail {
@@ -4340,10 +4349,10 @@ fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
             // rest() returns Arc<PersistentList>; clone the pointed-to list.
             Ok(Value::List(GcPtr::new((*l.get().rest()).clone())))
         }
-        Value::Vector(v) => {
-            let items: Vec<Value> = v.get().iter().skip(1).cloned().collect();
-            Ok(Value::List(GcPtr::new(PersistentList::from_iter(items))))
+        Value::Vector(v) if v.get().is_empty() => {
+            Ok(Value::List(GcPtr::new(PersistentList::empty())))
         }
+        Value::Vector(v) => builtin_rest(&[chunk::vector_seq(v)]),
         Value::Map(m) => {
             let items: Vec<Value> = m
                 .iter()
@@ -4377,10 +4386,10 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
     let head = args[0].clone();
     match &args[1] {
         // Lazy tails produce a CljxCons to preserve laziness.
-        Value::LazySeq(_) | Value::Cons(_) => Ok(Value::Cons(GcPtr::new(CljxCons {
+        Value::LazySeq(_) | Value::Cons(_) => Ok(Value::Cons(GcPtr::new(CljxCons::new(
             head,
-            tail: args[1].clone(),
-        }))),
+            args[1].clone(),
+        )))),
         Value::Nil => {
             let new_list = PersistentList::cons(head, Arc::new(PersistentList::empty()));
             Ok(Value::List(GcPtr::new(new_list)))
@@ -4614,6 +4623,14 @@ impl Thunk for ConcatThunk {
                 _ => {}
             }
 
+            // A chunked head contributes its whole chunk, so that `concat`
+            // preserves chunking.
+            if matches!(&head, Value::Cons(c) if c.get().chunk_len > 0) {
+                let (items, rest) = chunk::split_chunk(&head)?;
+                colls[0] = rest;
+                return Ok(CljxCons::chunk(items, concat_lazy(colls)));
+            }
+
             let (first, rest) = concat_first_rest(&head)?;
             match first {
                 Some(f) => {
@@ -4622,7 +4639,7 @@ impl Thunk for ConcatThunk {
                     // Rust stack — the next element is produced when the tail
                     // lazy-seq is realized later).
                     let tail = concat_lazy(colls);
-                    return Ok(Value::Cons(GcPtr::new(CljxCons { head: f, tail })));
+                    return Ok(Value::Cons(GcPtr::new(CljxCons::new(f, tail))));
                 }
                 None => {
                     colls.remove(0);
@@ -4882,10 +4899,9 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
                 }
                 Value::Map(m.try_assoc(pair[0].clone(), pair[1].clone())?)
             }
-            Value::LazySeq(_) | Value::Cons(_) => Value::Cons(GcPtr::new(CljxCons {
-                head: item,
-                tail: result,
-            })),
+            Value::LazySeq(_) | Value::Cons(_) => {
+                Value::Cons(GcPtr::new(CljxCons::new(item, result)))
+            }
             Value::Queue(q) => Value::Queue(GcPtr::new(q.get().conj(item))),
             other => {
                 return Err(ValueError::WrongType {

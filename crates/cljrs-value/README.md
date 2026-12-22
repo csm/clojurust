@@ -697,8 +697,16 @@ impl LazySeq {
     pub fn realize(&self) -> Value;
     pub fn error(&self) -> Option<String>;
 }
-pub struct CljxCons { pub head: Value, pub tail: Value }
+pub struct CljxCons { pub head: Value, pub tail: Value, pub chunk_len: usize }
+impl CljxCons {
+    pub fn new(head: Value, tail: Value) -> Self;          // unchunked cell
+    pub fn chunk(items: Vec<Value>, rest: Value) -> Value; // one chunk, then rest
+}
 ```
+
+A chunked seq is an ordinary run of cons cells: `chunk_len` counts the cells left in the
+current chunk, this one included, and is zero for an unchunked cell. Publishing and
+cross-isolate copies preserve it.
 
 `Thunk` implementations live in `cljrs-runtime`, so this crate needs no evaluator dependency.
 The realization state retains the traced thunk while user code runs without the cell lock.
