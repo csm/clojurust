@@ -42,6 +42,7 @@ fn key(value: &Value) -> ValueResult<usize> {
         Value::Namespace(p) => ptr!(p),
         Value::LazySeq(p) => ptr!(p),
         Value::Cons(p) => ptr!(p),
+        Value::ChunkedCons(p) => ptr!(p),
         Value::Protocol(p) => ptr!(p),
         Value::ProtocolFn(p) => ptr!(p),
         Value::MultiFn(p) => ptr!(p),

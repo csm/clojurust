@@ -285,7 +285,9 @@ pub fn type_tag_of(val: &Value) -> Arc<str> {
         Value::Str(_) => Arc::from("String"),
         Value::Keyword(_) => Arc::from("Keyword"),
         Value::Symbol(_) => Arc::from("Symbol"),
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_) => Arc::from("List"),
+        Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_) => {
+            Arc::from("List")
+        }
         Value::Vector(_) => Arc::from("Vector"),
         Value::Map(_) => Arc::from("Map"),
         Value::Set(_) => Arc::from("Set"),
@@ -361,7 +363,9 @@ pub fn type_tag_matches(val: &Value, tag: &str) -> bool {
                 Value::Str(_) => "String",
                 Value::Keyword(_) => "Keyword",
                 Value::Symbol(_) => "Symbol",
-                Value::List(_) | Value::Cons(_) | Value::LazySeq(_) => "List",
+                Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_) => {
+                    "List"
+                }
                 Value::Vector(_) => "Vector",
                 Value::Map(_) => "Map",
                 Value::Set(_) => "Set",

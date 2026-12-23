@@ -145,7 +145,11 @@ fn sequential_destructure_with_rest_and_as() {
     );
     // `more` is the tail sequence; assert it has two elements via the runtime.
     match got {
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_) | Value::Vector(_) => {}
+        Value::List(_)
+        | Value::Cons(_)
+        | Value::ChunkedCons(_)
+        | Value::LazySeq(_)
+        | Value::Vector(_) => {}
         other => panic!("expected a rest sequence, got {other:?}"),
     }
 }

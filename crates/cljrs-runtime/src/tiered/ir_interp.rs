@@ -1405,7 +1405,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
         ))),
         KnownFn::IsSeq => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
-            Some(Value::List(_) | Value::Cons(_) | Value::LazySeq(_))
+            Some(Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_))
         ))),
         KnownFn::IsVector => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
