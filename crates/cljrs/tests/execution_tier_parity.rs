@@ -465,6 +465,7 @@ const COLLECTIONS: &[&str] = &[
     r#""""#,
     r#""abc""#,
     "(range 3)",
+    "(seq [1 2 3])",
     "(map inc [])",
     "(sorted-map :a 1)",
     "(sorted-set 2 1)",

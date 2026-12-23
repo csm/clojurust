@@ -380,14 +380,20 @@ pub fn value_to_form(val: &Value, span: Span) -> EvalResult<Form> {
                 span,
             );
         }
-        Value::Cons(c) => {
+        Value::Cons(_) | Value::ChunkedCons(_) => {
             let mut items: Vec<Form> = Vec::new();
-            let mut cur = Value::Cons(c.clone());
+            let mut cur = val.clone();
             loop {
                 match cur {
                     Value::Cons(cell) => {
                         items.push(value_to_form(&cell.get().head, span.clone())?);
                         cur = cell.get().tail.clone();
+                    }
+                    Value::ChunkedCons(cell) => {
+                        for v in cell.get().chunk() {
+                            items.push(value_to_form(v, span.clone())?);
+                        }
+                        cur = cell.get().rest().clone();
                     }
                     Value::LazySeq(ls) => {
                         cur = ls

@@ -35,7 +35,7 @@ src/
   symbol.rs                      — Symbol { namespace, name }
   type_hint.rs                   — TypeHint enum (^long/^double/^longs/… primitive type tags) + from_tag/is_array/element
   native_object.rs               — NativeObject trait, NativeObjectBox wrapper, gc_native_object helper (Phase 9 interop)
-  types.rs                       — Var, Atom, Namespace, NativeFn, CljxFn, Thunk, LazySeq, CljxCons, Protocol, ProtocolFn, ProtocolMethod, MultiFn, Volatile, Delay, CljxPromise, CljxFuture, Agent. The runtime-lock fields of Protocol, MultiFn, Var, Atom, Namespace, LazySeq, Volatile, Delay and Agent watches are `cljrs_gc::mutator::TrackedMutex` (debug builds count held guards so a fiber park can assert none is held — virtual threads Phase 0)
+  types.rs                       — Var, Atom, Namespace, NativeFn, CljxFn, Thunk, LazySeq, CljxCons, ChunkedCons, Protocol, ProtocolFn, ProtocolMethod, MultiFn, Volatile, Delay, CljxPromise, CljxFuture, Agent. The runtime-lock fields of Protocol, MultiFn, Var, Atom, Namespace, LazySeq, Volatile, Delay and Agent watches are `cljrs_gc::mutator::TrackedMutex` (debug builds count held guards so a fiber park can assert none is held — virtual threads Phase 0)
   value.rs                       — Value enum (incl. SharedAtom, ByteBlob variants), MapValue, SetValue, TypeInstance, pr_str, PartialEq, ClojureHash, std::hash::Hash
   collections/
     mod.rs                       — re-exports all collection types
@@ -88,6 +88,7 @@ pub enum Value {
     // Lazy sequences (Phase 5)
     LazySeq(GcPtr<LazySeq>),   // deferred sequence; forced at most once
     Cons(GcPtr<CljxCons>),     // cons cell with lazy-capable tail
+    ChunkedCons(GcPtr<ChunkedCons>), // view into an array chunk, then the rest of the seq
     // Runtime objects
     Var(GcPtr<Var>),
     Atom(GcPtr<Atom>),
@@ -670,7 +671,7 @@ A renamed name is *not* also referred under its original name, matching
 against what core actually defines, and rejecting two names that collide on
 one local name, happens once in `GlobalEnv::set_refer_clojure_filter`.
 
-### `Thunk` / `LazySeq` / `CljxCons` (Phase 5)
+### `Thunk` / `LazySeq` / `CljxCons` / `ChunkedCons` (Phase 5)
 
 ```rust
 pub trait Thunk: std::fmt::Debug + cljrs_gc::Trace {
@@ -698,7 +699,20 @@ impl LazySeq {
     pub fn error(&self) -> Option<String>;
 }
 pub struct CljxCons { pub head: Value, pub tail: Value }
+
+pub struct ChunkedCons { /* shared array, offset, rest */ }
+impl ChunkedCons {
+    pub fn seq(items: Vec<Value>, rest: Value) -> Value; // `rest` when items is empty
+    pub fn head(&self) -> &Value;
+    pub fn chunk(&self) -> &[Value];                     // elements left, head included
+    pub fn rest(&self) -> &Value;                        // what follows the chunk
+    pub fn tail(&self) -> Value;                         // seq after head
+    pub fn with_rest(&self, rest: Value) -> Value;       // same array, new rest
+}
 ```
+
+A chunked seq is a `ChunkedCons`: views into one chunk share its array, so stepping copies
+no elements and native code reads a chunk as a slice. A view is never empty.
 
 `Thunk` implementations live in `cljrs-runtime`, so this crate needs no evaluator dependency.
 The realization state retains the traced thunk while user code runs without the cell lock.

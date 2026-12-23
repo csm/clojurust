@@ -382,7 +382,7 @@ pub fn dispatch_method(method: &str, target: &Value, args: &[Value]) -> EvalResu
     match target {
         Value::Str(s) => dispatch_string_method(method, s.get(), args),
         Value::Vector(v) => dispatch_vector_method(method, v, args),
-        Value::List(_) | Value::Cons(_) | Value::LazySeq(_) => {
+        Value::List(_) | Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_) => {
             dispatch_seq_method(method, target, args)
         }
         Value::TypeInstance(ti) => {

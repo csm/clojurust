@@ -236,6 +236,7 @@ pub fn supports_meta(value: &Value) -> bool {
             | Value::Queue(_)
             | Value::Symbol(_)
             | Value::Cons(_)
+            | Value::ChunkedCons(_)
             | Value::LazySeq(_)
             | Value::Fn(_)
             | Value::Macro(_)
