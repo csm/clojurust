@@ -286,8 +286,19 @@ fn the_innermost_simple_binding_is_one_to_one_and_lazy() {
     assert_eq!(shows("(count (for [x (range 5)] x))"), "5");
     assert_eq!(shows("(for [x (range 3)] (inc x))"), "(1 2 3)");
 
-    let src = r#"(let [n (atom 0)]
-                   [(vec (take 2 (for [x (range 100)] (do (swap! n inc) x))))
-                    @n])"#;
-    assert_eq!(shows(src), "[[0 1] 2]", "the body must stay lazy");
+    // An unchunked source runs the body once per element taken; a chunked one
+    // runs it a chunk at a time, as on the JVM.
+    let body_calls = |coll: &str| {
+        shows(&format!(
+            "(let [n (atom 0)]
+               [(vec (take 2 (for [x {coll}] (do (swap! n inc) x))))
+                @n])"
+        ))
+    };
+    assert_eq!(
+        body_calls("(range)"),
+        "[[0 1] 2]",
+        "the body must stay lazy"
+    );
+    assert_eq!(body_calls("(range 100)"), "[[0 1] 32]");
 }

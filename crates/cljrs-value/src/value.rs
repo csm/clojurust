@@ -17,8 +17,8 @@ use crate::resource::ResourceHandle;
 use crate::shared::{ByteBlob, SharedAtom};
 use crate::symbol::Symbol;
 use crate::types::{
-    Agent, Atom, BoundFn, CljxCons, CljxFn, CljxFuture, CljxPromise, Delay, LazySeq, MultiFn,
-    Namespace, NativeFn, Protocol, ProtocolFn, Var, Volatile,
+    Agent, Atom, BoundFn, ChunkedCons, CljxCons, CljxFn, CljxFuture, CljxPromise, Delay, LazySeq,
+    MultiFn, Namespace, NativeFn, Protocol, ProtocolFn, Var, Volatile,
 };
 use cljrs_gc::{GcPtr, MarkVisitor, Trace};
 use num_bigint::BigInt;
@@ -155,6 +155,8 @@ pub enum Value {
     LazySeq(GcPtr<LazySeq>),
     /// A realized cons cell whose tail may itself be lazy.
     Cons(GcPtr<CljxCons>),
+    /// A view into a realized array chunk, followed by the rest of the seq.
+    ChunkedCons(GcPtr<ChunkedCons>),
 
     // ── Protocols & Multimethods ──────────────────────────────────────────────
     Protocol(GcPtr<Protocol>),
@@ -498,7 +500,8 @@ impl PartialEq for Value {
                 seq_equal(self, other)
             }
             // Cons cells: compare element by element.
-            (Value::Cons(_), _) | (_, Value::Cons(_)) => seq_equal(self, other),
+            (Value::Cons(_) | Value::ChunkedCons(_), _)
+            | (_, Value::Cons(_) | Value::ChunkedCons(_)) => seq_equal(self, other),
             // Pointer equality for functions.
             (Value::Fn(a), Value::Fn(b)) => std::ptr::eq(a.get() as *const _, b.get() as *const _),
             (Value::Macro(a), Value::Macro(b)) => {
@@ -649,9 +652,9 @@ fn value_to_seq_vec(v: &Value) -> Vec<Value> {
             })
             .collect(),
         Value::LazySeq(_) => unreachable!("unwrapped above"),
-        Value::Cons(c) => {
-            let mut result = vec![c.get().head.clone()];
-            let mut tail = c.get().tail.clone();
+        Value::Cons(_) | Value::ChunkedCons(_) => {
+            let mut result = Vec::new();
+            let mut tail = v.clone();
             loop {
                 crate::realization::check_work();
                 match tail {
@@ -663,9 +666,13 @@ fn value_to_seq_vec(v: &Value) -> Vec<Value> {
                         }));
                         break;
                     }
-                    Value::Cons(next_c) => {
-                        result.push(next_c.get().head.clone());
-                        tail = next_c.get().tail.clone();
+                    Value::Cons(c) => {
+                        result.push(c.get().head.clone());
+                        tail = c.get().tail.clone();
+                    }
+                    Value::ChunkedCons(c) => {
+                        result.extend_from_slice(c.get().chunk());
+                        tail = c.get().rest().clone();
                     }
                     Value::LazySeq(ls) => {
                         tail = crate::realization::for_trait(ls.get());
@@ -748,7 +755,8 @@ impl HashContext {
             | Value::TransientSet(_)
             | Value::TransientVector(_)
             | Value::LazySeq(_)
-            | Value::Cons(_) => {
+            | Value::Cons(_)
+            | Value::ChunkedCons(_) => {
                 // Discard saved addresses before any user code can run.
                 // Snapshots and realized values hash in their own contexts.
                 self.unstable_reads += 1;
@@ -917,7 +925,7 @@ impl HashContext {
             Value::Protocol(p) => p.get() as *const _ as u32,
             Value::ProtocolFn(pf) => pf.get() as *const _ as u32,
             Value::MultiFn(mf) => mf.get() as *const _ as u32,
-            Value::Cons(_) => {
+            Value::Cons(_) | Value::ChunkedCons(_) => {
                 // Hash like an ordered sequence.
                 let mut h: u32 = 1;
                 for v in value_to_seq_vec(value) {
@@ -1165,24 +1173,34 @@ pub fn pr_str(v: &Value, f: &mut fmt::Formatter<'_>, readably: bool) -> fmt::Res
             write!(f, ")")
         }
         Value::LazySeq(ls) => pr_str(&crate::realization::for_trait(ls.get()), f, readably),
-        Value::Cons(c) => {
+        Value::Cons(_) | Value::ChunkedCons(_) => {
             write!(f, "(")?;
-            pr_str(&c.get().head, f, readably)?;
-            let mut tail = c.get().tail.clone();
+            let mut tail = v.clone();
+            let mut sep = "";
             loop {
                 match tail {
                     Value::Nil => break,
                     Value::List(l) => {
                         for item in l.get().iter() {
-                            write!(f, " ")?;
+                            write!(f, "{sep}")?;
                             pr_str(item, f, readably)?;
+                            sep = " ";
                         }
                         break;
                     }
-                    Value::Cons(next_c) => {
-                        write!(f, " ")?;
-                        pr_str(&next_c.get().head, f, readably)?;
-                        tail = next_c.get().tail.clone();
+                    Value::Cons(c) => {
+                        write!(f, "{sep}")?;
+                        pr_str(&c.get().head, f, readably)?;
+                        sep = " ";
+                        tail = c.get().tail.clone();
+                    }
+                    Value::ChunkedCons(c) => {
+                        for item in c.get().chunk() {
+                            write!(f, "{sep}")?;
+                            pr_str(item, f, readably)?;
+                            sep = " ";
+                        }
+                        tail = c.get().rest().clone();
                     }
                     Value::LazySeq(ls) => {
                         tail = crate::realization::for_trait(ls.get());
@@ -1309,6 +1327,7 @@ impl Value {
             (Value::Namespace(a), Value::Namespace(b)) => peq!(a, b),
             (Value::LazySeq(a), Value::LazySeq(b)) => peq!(a, b),
             (Value::Cons(a), Value::Cons(b)) => peq!(a, b),
+            (Value::ChunkedCons(a), Value::ChunkedCons(b)) => peq!(a, b),
             (Value::Protocol(a), Value::Protocol(b)) => peq!(a, b),
             (Value::ProtocolFn(a), Value::ProtocolFn(b)) => peq!(a, b),
             (Value::MultiFn(a), Value::MultiFn(b)) => peq!(a, b),
@@ -1463,7 +1482,7 @@ impl Value {
             Value::ByteBlob(_) => "byte-blob",
             Value::Namespace(_) => "namespace",
             Value::LazySeq(_) => "lazyseq",
-            Value::Cons(_) => "cons",
+            Value::Cons(_) | Value::ChunkedCons(_) => "cons",
             Value::Protocol(_) => "protocol",
             Value::Volatile(_) => "volatile",
             Value::Delay(_) => "delay",
@@ -1524,7 +1543,11 @@ impl Value {
     pub fn is_sequential(&self) -> bool {
         matches!(
             self,
-            Value::List(_) | Value::Vector(_) | Value::LazySeq(_) | Value::Cons(_)
+            Value::List(_)
+                | Value::Vector(_)
+                | Value::LazySeq(_)
+                | Value::Cons(_)
+                | Value::ChunkedCons(_)
         )
     }
 
@@ -1543,6 +1566,7 @@ impl Value {
                 | Value::Queue(_)
                 | Value::LazySeq(_)
                 | Value::Cons(_)
+                | Value::ChunkedCons(_)
         )
     }
 }
@@ -1583,6 +1607,7 @@ impl cljrs_gc::Trace for Value {
             Value::Namespace(p) => visitor.visit(p),
             Value::LazySeq(p) => visitor.visit(p),
             Value::Cons(p) => visitor.visit(p),
+            Value::ChunkedCons(p) => visitor.visit(p),
             Value::Protocol(p) => visitor.visit(p),
             Value::ProtocolFn(p) => visitor.visit(p),
             Value::MultiFn(p) => visitor.visit(p),
@@ -2385,7 +2410,7 @@ fn type_discriminant(v: &Value) -> u8 {
         Value::Set(_) => 10,
         Value::Queue(_) => 11,
         Value::LazySeq(_) => 12,
-        Value::Cons(_) => 13,
+        Value::Cons(_) | Value::ChunkedCons(_) => 13,
         Value::NativeFunction(_) => 14,
         Value::BoundFn(_) => 14,
         Value::Fn(_) => 15,

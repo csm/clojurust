@@ -115,6 +115,10 @@ pub fn value_to_seq_vec(val: &Value) -> ValueResult<Vec<Value>> {
                 result.push(c.get().head.clone());
                 current = c.get().tail.clone();
             }
+            Value::ChunkedCons(c) => {
+                result.extend_from_slice(c.get().chunk());
+                current = c.get().rest().clone();
+            }
             Value::List(l) => {
                 result.extend(l.get().iter().cloned());
                 break;
