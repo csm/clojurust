@@ -200,18 +200,20 @@ pub fn analyze(blocks: &[Block]) -> Result<Liveness, String> {
         let mut live_after = live_out.vars.clone();
         let mut after_inst = vec![Vec::new(); block.insts.len()];
         for (index, inst) in block.insts.iter().enumerate().rev() {
-            let mut before = live_after.clone();
-            if let Some(dst) = inst.dst() {
-                before.remove(&dst);
-                if !live_after.contains(&dst) {
-                    after_inst[index].push(dst);
-                }
+            let dst = inst.dst();
+            let uses = inst.uses();
+            if let Some(dst) = dst
+                && !live_after.contains(&dst)
+            {
+                after_inst[index].push(dst);
             }
-            before.extend(inst.uses());
-            after_inst[index].extend(before.difference(&live_after).copied());
+            after_inst[index].extend(uses.iter().copied().filter(|v| !live_after.contains(v)));
             after_inst[index].sort_unstable_by_key(|v| v.0);
             after_inst[index].dedup();
-            live_after = before;
+            if let Some(dst) = dst {
+                live_after.remove(&dst);
+            }
+            live_after.extend(uses);
         }
         let dead_phis = block
             .phis
@@ -283,6 +285,90 @@ fn terminator_uses(term: &Terminator) -> Vec<VarId> {
 mod tests {
     use super::*;
     use crate::{Block, Const, IrFunction};
+
+    // Compare instruction deltas against the original, straightforward set
+    // definition, including repeated operands and destinations used as inputs.
+    fn assert_matches_reference(blocks: &[Block]) {
+        let actual = analyze(blocks).unwrap();
+        for block in blocks {
+            let data = &actual.blocks[&block.id];
+            let mut after = data.live_out.vars.clone();
+            for (i, inst) in block.insts.iter().enumerate().rev() {
+                let mut before = after.clone();
+                let mut expected = Vec::new();
+                if let Some(dst) = inst.dst() {
+                    before.remove(&dst);
+                    if !after.contains(&dst) {
+                        expected.push(dst);
+                    }
+                }
+                before.extend(inst.uses());
+                expected.extend(before.difference(&after).copied());
+                expected.sort_unstable_by_key(|v| v.0);
+                expected.dedup();
+                assert_eq!(
+                    data.after_inst[i], expected,
+                    "block {:?}, instruction {i}",
+                    block.id
+                );
+                after = before;
+            }
+        }
+    }
+
+    #[test]
+    fn instruction_deltas_match_set_definition() {
+        for seed in 0..64u32 {
+            let mut f = IrFunction::new(None, None);
+            let entry = f.fresh_block();
+            let vars: Vec<_> = (0..24).map(|_| f.fresh_var()).collect();
+            let mut state = seed + 1;
+            let mut insts = Vec::new();
+            for i in 0..120 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let a = vars[(state as usize) % vars.len()];
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let b = vars[(state as usize) % vars.len()];
+                let dst = if i % 5 == 0 { a } else { vars[i % vars.len()] };
+                insts.push(Inst::CallKnown(dst, crate::KnownFn::Add, vec![a, b, a]));
+            }
+            f.blocks.push(Block {
+                id: entry,
+                phis: vec![],
+                insts,
+                terminator: Terminator::Return(vars[seed as usize % vars.len()]),
+            });
+            assert_matches_reference(&f.blocks);
+        }
+    }
+
+    #[test]
+    fn wide_block_retirement_is_correct() {
+        let mut f = IrFunction::new(None, None);
+        let entry = f.fresh_block();
+        let values: Vec<_> = (0..8000).map(|_| f.fresh_var()).collect();
+        let result = f.fresh_var();
+        let mut insts: Vec<_> = values
+            .iter()
+            .map(|&v| Inst::Const(v, Const::Long(1)))
+            .collect();
+        insts.push(Inst::CallKnown(result, crate::KnownFn::Add, values.clone()));
+        f.blocks.push(Block {
+            id: entry,
+            phis: vec![],
+            insts,
+            terminator: Terminator::Return(result),
+        });
+        let start = std::time::Instant::now();
+        let live = analyze(&f.blocks).unwrap();
+        eprintln!("wide block liveness: {:?}", start.elapsed());
+        assert!(
+            live.blocks[&entry].after_inst[..values.len()]
+                .iter()
+                .all(Vec::is_empty)
+        );
+        assert_eq!(live.blocks[&entry].after_inst[values.len()], values);
+    }
 
     #[test]
     fn parameter_eligibility_includes_nested_named_reads_and_duplicates() {
@@ -386,6 +472,7 @@ mod tests {
             insts: vec![],
             terminator: Terminator::Return(right),
         });
+        assert_matches_reference(&f.blocks);
         let live = analyze(&f.blocks).unwrap();
         assert!(live.blocks[&entry].after_inst[3].contains(&unused));
         assert!(live.edges[&(entry, yes)].contains(&right));
@@ -418,6 +505,7 @@ mod tests {
             },
         });
 
+        assert_matches_reference(&f.blocks);
         let liveness = analyze(&f.blocks).unwrap();
         let entry_edge = &liveness.edges[&(entry, header)];
         let back_edge = &liveness.edges[&(header, header)];

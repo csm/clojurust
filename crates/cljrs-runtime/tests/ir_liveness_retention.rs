@@ -67,7 +67,7 @@ fn forced_ir_consumption_releases_prefix_and_preserves_owned_head() {
                 "test must exercise IR"
             );
             assert_eq!(
-                eval("(ir-consume (map probe (range 8000)) 0)", &mut env),
+                eval("(ir-consume (map probe (take 8000 (range))) 0)", &mut env),
                 Value::Long(31_996_000)
             );
             let growth = {
@@ -94,10 +94,38 @@ fn forced_ir_consumption_releases_prefix_and_preserves_owned_head() {
                 eval("(ir-swap 1 2)", &mut env).to_string(),
                 "[2 1]"
             );
+            // Captures, rest arguments and destructuring still need their
+            // parameter registers after the redundant named roots are retired.
+            eval("(defn ir-capture [x] (fn [] x))", &mut env);
+            let capture_var = globals.lookup_var_in_ns("user", "ir-capture").unwrap();
+            let capture_value = capture_var.get().value.lock().unwrap().clone().unwrap();
+            let Value::Fn(capture_fn) = capture_value.unwrap_meta() else {
+                panic!("expected function")
+            };
+            assert!(globals.ir_cache().get(capture_fn.get().arities[0].ir_arity_id).is_some(), "capture test must exercise IR");
+            assert_eq!(eval("((ir-capture 42))", &mut env), Value::Long(42));
+            assert_eq!(eval("(defn ir-arguments [[a b] & more] [a b (first more)]) (ir-arguments [1 2] 3)", &mut env).to_string(), "[1 2 3]");
+
+            let arguments_var = globals.lookup_var_in_ns("user", "ir-arguments").unwrap();
+            let arguments_value = arguments_var.get().value.lock().unwrap().clone().unwrap();
+            let Value::Fn(arguments_fn) = arguments_value.unwrap_meta() else {
+                panic!("expected function")
+            };
+            assert!(globals.ir_cache().get(arguments_fn.get().arities[0].ir_arity_id).is_some(), "argument test must exercise IR");
+
+            eval("(defn ir-throw [x] (throw x))", &mut env);
+            let throw_var = globals.lookup_var_in_ns("user", "ir-throw").unwrap();
+            let throw_value = throw_var.get().value.lock().unwrap().clone().unwrap();
+            let Value::Fn(throw_fn) = throw_value.unwrap_meta() else {
+                panic!("expected function")
+            };
+            assert!(globals.ir_cache().get(throw_fn.get().arities[0].ir_arity_id).is_some(), "throw test must exercise IR");
+            assert_eq!(eval("(try (ir-throw :problem) (catch :default e e))", &mut env).to_string(), ":problem");
+
             samples.lock().unwrap().clear();
             assert_eq!(
                 eval(
-                    "(def held (map probe (range 8000))) (ir-consume held 0)",
+                    "(def held (map probe (take 8000 (range)))) (ir-consume held 0)",
                     &mut env
                 ),
                 Value::Long(31_996_000)

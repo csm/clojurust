@@ -444,6 +444,16 @@ fn interpret_ir_body(
         }
     }
 
+    // The rooted register file now owns each parameter value. Bindings whose
+    // names cannot be read by this function or its region subfunctions are
+    // redundant roots; clear them immediately, even in a single long block.
+    // Without whole-function liveness there is no proof, so retain them.
+    if let Some(live) = liveness {
+        for &i in &live.retirable_params {
+            env.retire_binding(&ir_func.params[i].0);
+        }
+    }
+
     // Mark where this call's heap allocations start in ALLOC_ROOTS.  Each loop
     // back-edge releases them (see `RecurJump` below).  The frame is never
     // dropped: on return the allocations made since the last back-edge,
@@ -464,16 +474,6 @@ fn interpret_ir_body(
         }
     };
 
-    // Eligibility is computed once for the exact cached function snapshot.
-    // Block-only analysis has no eligibility data and keeps all bindings.
-    let mut pending_params: Vec<_> = liveness
-        .map(|live| {
-            live.retirable_params
-                .iter()
-                .map(|&i| &ir_func.params[i])
-                .collect()
-        })
-        .unwrap_or_default();
     let mut first_entry = true;
 
     // Start at block 0.
@@ -556,14 +556,6 @@ fn interpret_ir_body(
                 regs.retire(dead);
             }
             regs.retire(&block_live.dead_phis);
-            pending_params.retain(|(name, var)| {
-                if block_live.live_in.contains(*var) {
-                    true
-                } else {
-                    env.retire_binding(name);
-                    false
-                }
-            });
         }
         first_entry = false;
 
@@ -2130,6 +2122,158 @@ mod retirement_tests {
         )
         .unwrap();
         (value, env)
+    }
+
+    #[test]
+    fn parameter_binding_retires_even_when_used_in_the_entry_block() {
+        let mut f = IrFunction::new(None, None);
+        let entry = f.fresh_block();
+        let param = f.fresh_var();
+        let result = f.fresh_var();
+        f.params.push((Arc::from("x"), param));
+        f.blocks.push(Block {
+            id: entry,
+            phis: vec![],
+            insts: vec![Inst::CallKnown(
+                result,
+                cljrs_ir::KnownFn::Add,
+                vec![param, param],
+            )],
+            terminator: Terminator::Return(result),
+        });
+        let (result, env) = run(&f, vec![Value::Long(21)]);
+        assert_eq!(
+            result,
+            Value::Long(42),
+            "register must retain the argument until its use"
+        );
+        assert_eq!(env.lookup("x"), Some(Value::Nil));
+    }
+
+    #[test]
+    fn absent_liveness_keeps_parameter_binding() {
+        let _mutator = cljrs_gc::register_mutator();
+        let globals = crate::Runtime::builder().build().unwrap().into_globals();
+        let mut env = Env::new(globals.clone(), "user");
+        env.push_frame();
+        env.bind(Arc::from("x"), Value::Long(42));
+        let mut f = IrFunction::new(None, None);
+        let entry = f.fresh_block();
+        let param = f.fresh_var();
+        f.params.push((Arc::from("x"), param));
+        f.blocks.push(Block {
+            id: entry,
+            phis: vec![],
+            insts: vec![],
+            terminator: Terminator::Return(param),
+        });
+        assert_eq!(
+            interpret_ir(
+                &f,
+                vec![Value::Long(42)],
+                &globals,
+                &Arc::from("user"),
+                &mut env
+            )
+            .unwrap(),
+            Value::Long(42)
+        );
+        assert_eq!(env.lookup("x"), Some(Value::Long(42)));
+    }
+
+    #[cfg(not(feature = "no-gc"))]
+    #[test]
+    fn straight_line_last_use_releases_parameter_at_gc_safepoint() {
+        use cljrs_gc::{GcPtr, HEAP};
+        use cljrs_value::{Arity, NativeFn, collections::PersistentVector};
+
+        let _mutator = cljrs_gc::register_mutator();
+        let globals = crate::Runtime::builder().build().unwrap().into_globals();
+        globals.intern(
+            "user",
+            "count-after-gc".into(),
+            Value::NativeFunction(GcPtr::new(NativeFn::with_closure(
+                "count-after-gc",
+                Arity::Fixed(0),
+                |_| {
+                    crate::env::callback::with_eval_context(|env| {
+                        crate::env::gc_roots::force_collect(env);
+                        crate::env::gc_roots::force_collect(env);
+                        Ok(())
+                    })
+                    .unwrap();
+                    Ok(Value::Long(HEAP.count() as i64))
+                },
+            ))),
+        );
+
+        let measure = |keep_live: bool, use_liveness: bool| {
+            let mut f = IrFunction::new(None, None);
+            let entry = f.fresh_block();
+            let param = f.fresh_var();
+            let first_use = f.fresh_var();
+            let probe = f.fresh_var();
+            let count = f.fresh_var();
+            let second_use = f.fresh_var();
+            f.params.push((Arc::from("x"), param));
+            let mut insts = vec![
+                Inst::CallKnown(first_use, cljrs_ir::KnownFn::IsNil, vec![param]),
+                Inst::LoadGlobal(probe, Arc::from("user"), Arc::from("count-after-gc")),
+                Inst::Call(count, probe, vec![]),
+            ];
+            if keep_live {
+                insts.push(Inst::CallKnown(
+                    second_use,
+                    cljrs_ir::KnownFn::IsNil,
+                    vec![param],
+                ));
+            }
+            f.blocks.push(Block {
+                id: entry,
+                phis: vec![],
+                insts,
+                terminator: Terminator::Return(count),
+            });
+            let mut env = Env::new(globals.clone(), "user");
+            env.push_frame();
+            let frame = cljrs_gc::push_alloc_frame();
+            let vector: PersistentVector = (0..4000)
+                .map(|i| Value::Str(GcPtr::new(format!("object-{i}"))))
+                .collect();
+            let argument = Value::Vector(GcPtr::new(vector));
+            env.bind(Arc::from("x"), argument.clone());
+            let _env_root = crate::env::gc_roots::push_env_root(&env);
+            frame.release();
+            let live =
+                use_liveness.then(|| Arc::new(cljrs_ir::liveness::analyze_function(&f).unwrap()));
+            crate::env::callback::push_eval_context(&env);
+            let result = interpret_ir_with_liveness(
+                &f,
+                vec![argument],
+                &globals,
+                &Arc::from("user"),
+                &mut env,
+                None,
+                live,
+            )
+            .unwrap();
+            crate::env::callback::pop_eval_context();
+            let Value::Long(count) = result else {
+                panic!("expected heap count")
+            };
+            count
+        };
+        let released = measure(false, true);
+        let retained = measure(true, true);
+        let without_liveness = measure(false, false);
+        assert!(
+            retained - released >= 3500,
+            "live register should retain the objects: released={released}, retained={retained}"
+        );
+        assert!(
+            without_liveness - released >= 3500,
+            "disabling retirement must retain the objects: released={released}, without_liveness={without_liveness}"
+        );
     }
 
     #[test]
