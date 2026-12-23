@@ -191,6 +191,16 @@ pub fn root_values(vals: &[cljrs_value::Value]) -> ValueRootGuard {
     ValueRootGuard { entry: Some(entry) }
 }
 
+/// Keep a pending evaluation outcome alive across cleanup that can collect.
+/// Keep the outcome in place until this guard drops.
+pub fn root_eval_result(result: &EvalResult) -> Option<ValueRootGuard> {
+    match result {
+        Ok(value) | Err(EvalError::Thrown(value)) => Some(root_value(value)),
+        Err(EvalError::Recur(args)) => Some(root_values(args)),
+        Err(_) => None,
+    }
+}
+
 /// RAII guard that pops one entry from the option-value shadow stack on drop.
 pub struct OptionValueRootGuard {
     pushed: bool,

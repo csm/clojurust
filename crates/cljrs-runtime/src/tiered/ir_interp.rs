@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use cljrs_gc::GcPtr;
+use cljrs_ir::liveness::{LiveSet, Liveness};
 use cljrs_ir::{
     BlockId, ClosureTemplate, Const, Inst, IrFunction, KnownFn, RegionAllocKind, Terminator, VarId,
 };
@@ -44,6 +45,14 @@ struct Registers {
 }
 
 impl Registers {
+    fn retain_live(&mut self, live: &LiveSet) {
+        for (index, value) in self.values.iter_mut().enumerate() {
+            if !live.contains(&VarId(index as u32)) {
+                *value = None;
+            }
+        }
+    }
+
     fn new(capacity: u32) -> Self {
         Self {
             values: vec![None; capacity as usize].into_boxed_slice(),
@@ -347,7 +356,29 @@ pub fn interpret_ir_with_osr(
     env: &mut Env,
     osr_arity_id: Option<u64>,
 ) -> EvalResult {
-    interpret_ir_inner(ir_func, args, globals, ns, env, osr_arity_id, None)
+    interpret_ir_inner(ir_func, args, globals, ns, env, osr_arity_id, None, None)
+}
+
+/// Execute an owned call with register retirement and without OSR.
+pub(crate) fn interpret_ir_owned(
+    ir_func: &IrFunction,
+    args: Vec<Value>,
+    globals: &Arc<GlobalEnv>,
+    ns: &Arc<str>,
+    env: &mut Env,
+    liveness: &Liveness,
+    frame: &cljrs_gc::AllocRootGuard,
+) -> EvalResult {
+    interpret_ir_inner(
+        ir_func,
+        args,
+        globals,
+        ns,
+        env,
+        None,
+        None,
+        Some((liveness, frame)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,6 +390,7 @@ fn interpret_ir_inner(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
+    owned: Option<(&Liveness, &cljrs_gc::AllocRootGuard)>,
 ) -> EvalResult {
     cljrs_value::realization::catch_value(|| {
         interpret_ir_body(
@@ -369,6 +401,7 @@ fn interpret_ir_inner(
             env,
             osr_arity_id,
             inherited_region,
+            owned,
         )
     })
     .unwrap_or_else(|message| Err(value_error_to_eval_error(message)))
@@ -383,6 +416,7 @@ fn interpret_ir_body(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
+    owned: Option<(&Liveness, &cljrs_gc::AllocRootGuard)>,
 ) -> EvalResult {
     // GC safepoint at function entry.  Root the arguments first: a caller
     // such as a native `reduce` may hold the only reference to them.
@@ -402,20 +436,22 @@ fn interpret_ir_body(
     };
 
     // Bind parameters to registers.
-    for (i, (_name, var_id)) in ir_func.params.iter().enumerate() {
-        if i < args.len() {
-            regs.set(*var_id, args[i].clone());
-        } else {
-            regs.set(*var_id, Value::Nil);
-        }
+    for (index, (_name, var_id)) in ir_func.params.iter().enumerate() {
+        regs.set(*var_id, args.get(index).cloned().unwrap_or(Value::Nil));
     }
 
-    // Mark where this call's heap allocations start in ALLOC_ROOTS.  Each loop
-    // back-edge releases them (see `RecurJump` below).  The frame is never
-    // dropped: on return the allocations made since the last back-edge,
-    // including the result, stay rooted in the caller's frame as they did
-    // before IR calls had a frame, since native callers rely on that.
-    let alloc_frame = std::mem::ManuallyDrop::new(cljrs_gc::push_alloc_frame());
+    let borrowed_frame;
+    let alloc_frame = if let Some((_, frame)) = owned {
+        // Setup values still in use now live in the environment or registers.
+        drop(args);
+        frame.release();
+        frame
+    } else {
+        // Borrowed callers can rely on allocations since the last back edge
+        // staying rooted in their frame after this call returns.
+        borrowed_frame = std::mem::ManuallyDrop::new(cljrs_gc::push_alloc_frame());
+        &borrowed_frame
+    };
 
     // Build a block index for O(1) lookup.
     // In the common case (dense sequential IDs), this is None and we use
@@ -440,6 +476,7 @@ fn interpret_ir_body(
 
     loop {
         let block = &ir_func.blocks[current_block_idx];
+        let live = owned.map(|(liveness, _)| &liveness.blocks[&block.id]);
 
         // Charge one weighted checkpoint per basic block.  Using the number
         // of IR operations keeps Tier 1 and generated native code on the same
@@ -466,6 +503,9 @@ fn interpret_ir_body(
             for (dst, value) in incoming {
                 regs.set(dst, value);
             }
+        }
+        if let Some(live) = live {
+            regs.retain_live(&live.after_phis);
         }
 
         // OSR transfer: once a hot loop header's compilation has been
@@ -495,7 +535,7 @@ fn interpret_ir_body(
         }
 
         // Execute instructions.
-        for inst in &block.insts {
+        for (index, inst) in block.insts.iter().enumerate() {
             execute_inst(
                 inst,
                 &mut regs,
@@ -504,6 +544,8 @@ fn interpret_ir_body(
                 globals,
                 ns,
                 env,
+                live.and_then(|live| live.after_inst.get(&index))
+                    .map(|live| (live, alloc_frame)),
             )?;
         }
 
@@ -532,6 +574,9 @@ fn interpret_ir_body(
                 // file, which is rooted for the whole call, so the previous
                 // iterations' allocations need no alloc-frame roots: release
                 // them so the dead intermediates are collectable.
+                if let Some(live) = live.and_then(|live| live.recur_edge.as_ref()) {
+                    regs.retain_live(live);
+                }
                 alloc_frame.release();
 
                 // GC safepoint at loop back-edge.
@@ -567,6 +612,7 @@ fn is_truthy(val: &Value) -> bool {
 
 // ── Instruction execution ───────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn execute_inst(
     inst: &Inst,
     regs: &mut Registers,
@@ -575,6 +621,7 @@ fn execute_inst(
     globals: &Arc<GlobalEnv>,
     ns: &Arc<str>,
     env: &mut Env,
+    handoff: Option<(&LiveSet, &cljrs_gc::AllocRootGuard)>,
 ) -> EvalResult<()> {
     match inst {
         Inst::Const(dst, c) => {
@@ -652,7 +699,14 @@ fn execute_inst(
             // GC safepoint before call.
             crate::env::gc_roots::gc_safepoint(env)?;
             let arg_vals: Vec<Value> = args.iter().map(|v| regs.get_cloned(*v)).collect();
-            let result = dispatch_known_fn(known_fn, arg_vals, env)?;
+            let result = if let Some(handoff) = handoff
+                && matches!(known_fn, KnownFn::Reduce2 | KnownFn::Reduce3)
+            {
+                let callee = load_builtin(env, "reduce")?;
+                apply_owned_operands(callee, arg_vals, regs, handoff, env)?
+            } else {
+                dispatch_known_fn(known_fn, arg_vals, env)?
+            };
             regs.set(*dst, result);
         }
 
@@ -660,7 +714,17 @@ fn execute_inst(
             crate::env::gc_roots::gc_safepoint(env)?;
             let callee_val = regs.get_cloned(*callee);
             let arg_vals: Vec<Value> = args.iter().map(|v| regs.get_cloned(*v)).collect();
-            let result = dispatch_or_sentinel(callee_val, arg_vals, globals, ns, env)?;
+            // Some core natives are stubs for the tree walker's special
+            // dispatch. Keep their operands rooted across that bridge.
+            let result = if let Value::NativeFunction(nf) = &callee_val
+                && is_sentinel(&nf.get().name)
+            {
+                dispatch_sentinel_by_name(&nf.get().name, arg_vals, globals, ns, env)?
+            } else if let Some(handoff) = handoff {
+                apply_owned_operands(callee_val, arg_vals, regs, handoff, env)?
+            } else {
+                apply_value(&callee_val, arg_vals, env)?
+            };
             regs.set(*dst, result);
         }
 
@@ -785,6 +849,7 @@ fn execute_inst(
                 env,
                 None,
                 regions.lookup(*region),
+                None,
             )?;
             regions.record_allocation(*region, *dst);
             regs.set(*dst, result);
@@ -1152,29 +1217,24 @@ fn clone_ir_function(f: &IrFunction) -> IrFunction {
     }
 }
 
-// ── Sentinel-aware call dispatch ────────────────────────────────────────────
-
-/// Dispatch a generic callee value, intercepting sentinel `NativeFunction`s.
-///
-/// Several clojure.core entries (volatile!, vswap!, make-delay, etc.) are
-/// sentinel stubs that unconditionally error when called normally — the real
-/// work happens in `eval_call`'s special-form dispatch, which the IR
-/// interpreter bypasses.  We intercept those by name here so that IR code
-/// calling them works correctly.
-fn dispatch_or_sentinel(
+/// Hand off dead operands to a callee that roots its own argument buffer.
+fn apply_owned_operands(
     callee: Value,
     args: Vec<Value>,
-    globals: &Arc<GlobalEnv>,
-    ns: &Arc<str>,
+    regs: &mut Registers,
+    (live, frame): (&LiveSet, &cljrs_gc::AllocRootGuard),
     env: &mut Env,
 ) -> EvalResult {
-    if let Value::NativeFunction(nf) = &callee
-        && is_sentinel(nf.get().name.as_ref())
+    let _callee_root = crate::env::gc_roots::root_value(&callee);
     {
-        return dispatch_sentinel_by_name(nf.get().name.as_ref(), args, globals, ns, env);
+        let _args_root = crate::env::gc_roots::root_values(&args);
+        regs.retain_live(live);
+        frame.release();
     }
     apply_value(&callee, args, env)
 }
+
+// ── Sentinel-aware call dispatch ────────────────────────────────────────────
 
 /// Dispatch a call to a sentinel operation by name, or fall through to a
 /// global lookup + `apply_value` for non-sentinel names.
@@ -1635,6 +1695,7 @@ fn eval_ir_try_catch_finally(args: Vec<Value>, env: &mut Env) -> EvalResult {
     };
 
     if !matches!(finally_fn, Value::Nil) {
+        let _result_root = crate::env::gc_roots::root_eval_result(&ret);
         let _ = apply_value(&finally_fn, vec![], env);
     }
 

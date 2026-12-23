@@ -45,7 +45,7 @@
 //! [`AsyncLowerError::Unsupported`] so the enclosing function keeps its
 //! tree-walking `eval_async` fallback.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::{Block, BlockId, Inst, IrFunction, SuspendKind, Terminator, VarId};
 
@@ -237,7 +237,9 @@ pub fn lower_async(f: &IrFunction) -> Result<AsyncLowering, AsyncLowerError> {
     }
 
     // ── 2. Live-variable analysis over the split CFG (SSA phi-edge form). ─────
-    let live_in = compute_live_in(&new_blocks);
+    let live_in = crate::liveness::block_entries(&new_blocks).map_err(|error| {
+        AsyncLowerError::Unsupported(format!("invalid liveness metadata: {error:?}"))
+    })?;
 
     // ── 3. Slot assignment: parameters first (slots 0..param_count), then
     //       every value that is live into a resume block. ────────────────────
@@ -251,7 +253,7 @@ pub fn lower_async(f: &IrFunction) -> Result<AsyncLowering, AsyncLowerError> {
     for (_suspend_id, resume_id) in &suspend_resume {
         let mut saved: Vec<VarId> = live_in
             .get(resume_id)
-            .map(|s| s.iter().copied().collect())
+            .map(|set| set.iter().copied().collect())
             .unwrap_or_default();
         // Deterministic order keeps slot assignment and tests stable.
         saved.sort_by_key(|v| v.0);
@@ -374,109 +376,6 @@ fn splice(v: &mut Vec<Inst>, at: usize, items: Vec<Inst>) {
     let tail = v.split_off(at);
     v.extend(items);
     v.extend(tail);
-}
-
-/// Successor blocks of a terminator.
-fn successors(term: &Terminator) -> Vec<BlockId> {
-    match term {
-        Terminator::Jump(t) => vec![*t],
-        Terminator::Branch {
-            then_block,
-            else_block,
-            ..
-        } => vec![*then_block, *else_block],
-        Terminator::RecurJump { target, .. } => vec![*target],
-        Terminator::Return(_) | Terminator::Unreachable => vec![],
-    }
-}
-
-/// `VarId`s used by a terminator (live at the very end of the block).
-fn terminator_uses(term: &Terminator) -> Vec<VarId> {
-    match term {
-        Terminator::Branch { cond, .. } => vec![*cond],
-        Terminator::Return(v) => vec![*v],
-        // `recur` args feed the loop header's phis; keep them live at the edge.
-        Terminator::RecurJump { args, .. } => args.clone(),
-        Terminator::Jump(_) | Terminator::Unreachable => vec![],
-    }
-}
-
-/// Backward live-variable analysis over SSA-with-phis, returning the set of
-/// `VarId`s live on entry to each block.  Phi operands are attributed to the
-/// matching predecessor *edge* (not the phi's own block), so a loop's initial
-/// value is not spuriously kept live around the back-edge.
-fn compute_live_in(blocks: &[Block]) -> HashMap<BlockId, HashSet<VarId>> {
-    let by_id: HashMap<BlockId, &Block> = blocks.iter().map(|b| (b.id, b)).collect();
-    let phi_defs: HashMap<BlockId, HashSet<VarId>> = blocks
-        .iter()
-        .map(|b| {
-            let defs = b
-                .phis
-                .iter()
-                .filter_map(|p| p.dst())
-                .collect::<HashSet<_>>();
-            (b.id, defs)
-        })
-        .collect();
-
-    let mut live_in: HashMap<BlockId, HashSet<VarId>> =
-        blocks.iter().map(|b| (b.id, HashSet::new())).collect();
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in blocks.iter().rev() {
-            // live_out: from each successor S, take live_in(S) minus S's phi
-            // defs, plus the phi operands that this block supplies to S.
-            let mut live: HashSet<VarId> = HashSet::new();
-            for succ in successors(&b.terminator) {
-                if let Some(s_live) = live_in.get(&succ) {
-                    let s_phi_defs = phi_defs.get(&succ);
-                    for v in s_live {
-                        if s_phi_defs.map(|d| !d.contains(v)).unwrap_or(true) {
-                            live.insert(*v);
-                        }
-                    }
-                }
-                if let Some(sblock) = by_id.get(&succ) {
-                    for phi in &sblock.phis {
-                        if let Inst::Phi(_, entries) = phi {
-                            for (pred, val) in entries {
-                                if *pred == b.id {
-                                    live.insert(*val);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // Terminator operands are live at the end of the block.
-            for u in terminator_uses(&b.terminator) {
-                live.insert(u);
-            }
-            // Walk the body backwards.
-            for inst in b.insts.iter().rev() {
-                if let Some(d) = inst.dst() {
-                    live.remove(&d);
-                }
-                for u in inst.uses() {
-                    live.insert(u);
-                }
-            }
-            // Phi results are defined at the top of this block.
-            if let Some(defs) = phi_defs.get(&b.id) {
-                for d in defs {
-                    live.remove(d);
-                }
-            }
-            let slot = live_in.get_mut(&b.id).unwrap();
-            if *slot != live {
-                *slot = live;
-                changed = true;
-            }
-        }
-    }
-    live_in
 }
 
 #[cfg(test)]

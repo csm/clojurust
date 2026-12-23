@@ -37,10 +37,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use web_time::Instant;
 
-use cljrs_ir::IrFunction;
+use cljrs_ir::{Inst, IrFunction, KnownFn, liveness};
 
 // ── Cache entries ────────────────────────────────────────────────────────────
 
@@ -53,6 +53,8 @@ pub enum IrCacheEntry {
     /// Successfully lowered IR function.
     Cached {
         ir: Arc<IrFunction>,
+        /// Analysis for owned interpretation of this IR snapshot.
+        liveness: Arc<OnceLock<Option<Arc<liveness::Liveness>>>>,
         /// Coarse seconds (see [`now_secs`]) of the last [`IrCache::get`] hit.
         last_access: AtomicU64,
     },
@@ -101,12 +103,49 @@ impl IrCache {
     pub fn get(&self, id: u64) -> Option<Arc<IrFunction>> {
         let guard = self.entries.read().unwrap();
         match guard.get(&id) {
-            Some(IrCacheEntry::Cached { ir, last_access }) => {
+            Some(IrCacheEntry::Cached {
+                ir, last_access, ..
+            }) => {
                 last_access.store(now_secs(), Ordering::Relaxed);
                 Some(ir.clone())
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn liveness(
+        &self,
+        id: u64,
+        ir: &Arc<IrFunction>,
+    ) -> Option<Arc<liveness::Liveness>> {
+        let analysis = {
+            let guard = self.entries.read().unwrap();
+            let IrCacheEntry::Cached {
+                ir: cached,
+                liveness,
+                ..
+            } = guard.get(&id)?
+            else {
+                return None;
+            };
+            // Rebinding can replace the entry between lookup and analysis.
+            if !Arc::ptr_eq(cached, ir) {
+                return None;
+            }
+            Arc::clone(liveness)
+        };
+        analysis
+            .get_or_init(|| {
+                liveness::analyze(ir, |inst| {
+                    matches!(
+                        inst,
+                        Inst::Call(..) | Inst::CallKnown(_, KnownFn::Reduce2 | KnownFn::Reduce3, _)
+                    )
+                })
+                .ok()
+                .map(Arc::new)
+            })
+            .clone()
     }
 
     /// Check if lowering should be attempted for this arity.
@@ -121,6 +160,7 @@ impl IrCache {
             id,
             IrCacheEntry::Cached {
                 ir,
+                liveness: Arc::new(OnceLock::new()),
                 last_access: AtomicU64::new(now_secs()),
             },
         );
