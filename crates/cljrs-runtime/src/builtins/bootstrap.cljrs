@@ -284,7 +284,7 @@
          (lazy-seq
            (when-let [s (seq coll)]
              (cons (first s) (take (dec n) (rest s)))))
-         :else [])))
+         :else '())))
 
 (defn drop
   "Returns a lazy sequence of all but the first n items in coll. With no
@@ -1036,22 +1036,20 @@
 
 (defn max
   "Returns the greatest of the nums."
-  [& args] (reduce (fn [a b]
-  (cond
-    (NaN? a) a
-    (NaN? b) b
-    (>= a b) a
-    :else b))
-  args))
+  ([x] x)
+  ;; The two-argument case allocates no rest seq.  `(<= x x)` is false only for
+  ;; NaN, which wins from either side.  Lowering inlines this same expression
+  ;; (`emit_extremum` in cljrs-ir), so the two must change together.
+  ([x y] (if (>= x y) x (if (<= x x) y x)))
+  ([x y & more] (reduce max (max x y) more)))
 (defn min
   "Returns the least of the nums."
-  [& args] (reduce (fn [a b]
-  (cond
-    (NaN? a) a
-    (NaN? b) b
-    (<= a b) a
-    :else b))
-  args))
+  ([x] x)
+  ;; The two-argument case allocates no rest seq.  `(<= x x)` is false only for
+  ;; NaN, which wins from either side.  Lowering inlines this same expression
+  ;; (`emit_extremum` in cljrs-ir), so the two must change together.
+  ([x y] (if (<= x y) x (if (<= x x) y x)))
+  ([x y & more] (reduce min (min x y) more)))
 
 (defmacro assert
   "Evaluates test. If it does not return logical true, throws an

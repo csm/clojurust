@@ -495,6 +495,21 @@ impl Drop for RegionGuard {
     }
 }
 
+/// Whether `address` lies inside a region on this thread's active stack.
+#[cfg(not(feature = "no-gc"))]
+pub fn address_in_active_region(address: usize) -> bool {
+    REGION_STACK.with(|stack| {
+        stack.borrow().iter().any(|region| {
+            // SAFETY: a region on the active stack is live.
+            // Newest first: a recent allocation is the likely hit.
+            unsafe { &**region }.chunks.iter().rev().any(|chunk| {
+                let base = chunk.data.as_ptr() as usize;
+                address >= base && address < base + chunk.layout.size()
+            })
+        })
+    })
+}
+
 // ── Poisoned / retired regions ───────────────────────────────────
 //
 // The heap-promotion fallback (Phase 10.5): when a value that is *opaque* to

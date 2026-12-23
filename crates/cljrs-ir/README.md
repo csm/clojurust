@@ -436,10 +436,13 @@ much larger set of call shapes.
    (`box_coll_val` in `cljrs-compiler`'s rt_abi), the scope is refused when
    any non-scalar value produced inside it is used after it closes, when it
    would interleave with another region, or when an exit path would skip
-   its `RegionEnd` (#501).
+   its `RegionEnd` (#501).  The whole-body region given to a scalar-returning
+   function is limited to bodies with bounded work (no loops, no calls, no
+   known functions that run user code): helpers and callees allocate into
+   any open region, so around a `-main` it would retain everything.
 4. **Cross-function region promotion** (`lower::regionalize`) — for `Call`
-   sites whose result is `NoEscape` and whose callee has `Returns`-tagged
-   allocations, clones a region-parameterised variant of the callee
+   sites whose result is `NoEscape` and whose callee captures nothing and has
+   `Returns`-tagged allocations, clones a region-parameterised variant of the callee
    (`<orig>__rgN`) where those allocations become `RegionAlloc` and the entry
    block carries a `RegionParam` binding.  The call site is rewritten to
    `CallWithRegion(dst, target_name, args, region)` — carrying the handle of

@@ -105,6 +105,21 @@ pub(crate) fn eval_unscoped(form: &Form, env: &mut Env) -> EvalResult {
         .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
 }
 
+/// Evaluate `forms` in order, keeping the values already produced rooted
+/// while later forms run.
+///
+/// A value returned by a call is not rooted by anything else, so collecting
+/// results straight into a `Vec` lets a collection during a later form free the
+/// earlier ones.
+pub(crate) fn eval_rooted(forms: &[Form], env: &mut Env) -> EvalResult<Vec<Value>> {
+    let mut vals = Vec::with_capacity(forms.len());
+    for form in forms {
+        let _root = crate::env::gc_roots::root_values(&vals);
+        vals.push(eval(form, env)?);
+    }
+    Ok(vals)
+}
+
 fn eval_inner(form: &Form, env: &mut Env) -> EvalResult {
     if !crate::env::gas::charge(1) {
         return Err(EvalError::GasExhausted);

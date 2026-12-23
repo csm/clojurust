@@ -1251,6 +1251,10 @@ and propagates lazy thunk errors, including rejected carrier waits on parked fib
 Non-seqable values return an empty vector. Destructuring and sequence consumers
 propagate these errors to their evaluator.
 
+`builtins::builtins::value_to_seq(&Value) -> ValueResult<Vec<Value>>` is the
+strict form `apply` uses in every tier: it walks strings, arrays and records
+too, and rejects non-seqable values.
+
 ### Value-level special form helpers (IR interpreter API)
 
 The IR interpreter receives already-evaluated `Vec<Value>` arguments rather than

@@ -214,6 +214,12 @@ All functions are `#[unsafe(no_mangle)] pub extern "C"` — called by symbol nam
 - **Scratch:** `rt_scratch_ptr(n_bytes: u32) -> *mut u8` — a thread-local, monotonically growing scratch buffer the wasm backend uses to marshal element-pointer arrays before the slice-taking `rt_alloc_*` bridges (the native backend uses an on-stack slot instead)
 - **Region alloc:** `rt_region_start() -> *mut Region` (returns the real region pointer; also pushes it onto the thread-local stack for opportunistic allocation and GC root tracing), `rt_region_end(*mut Region)`, `rt_region_alloc_vector/map/set/list/cons(*mut Region, ...)` — these bump directly into the passed region (the handle threaded through `RegionStart`/`RegionParam`/`CallWithRegion`; a null handle falls back to the thread-local lookup). Region closes route through `cljrs_gc::region::close_region`, honouring the Phase 10.5 poison/retire protocol; `rt_try` saves/unwinds the rt-side and gc-side region-stack depths independently
 - **Dispatch:** `rt_call(callee, args, nargs)`, `rt_deref(v)`, `rt_load_global(ns, ns_len, name, name_len)`
+- **Allocation frames:** `rt_frame_mark() -> u64`, `rt_frame_return(mark, result) -> *const Value`, `rt_frame_recur(mark, slots, n)`. Compiled code has no stack maps, so its values are rooted by `cljrs_gc`'s allocation-root stack, and these trim it: around every direct call (only the result survives) and at every loop back-edge (only the `recur` arguments and pre-loop values survive). A survivor that is not a box allocated since the mark, or a region value, is copied. Compiled closures get the same scoping from their `NativeFn` wrappers
+
+**Fallback rule:** a bridge with a native fast path handles only the types it
+names. Every other input goes to the `clojure.core` builtin (`delegate_core`),
+so compiled code returns the same value or error as the interpreter. A
+catch-all arm must not answer `nil`, `false` or its input.
 
 #### Eager region-aware fast paths
 
@@ -225,8 +231,10 @@ allocates every intermediate lazy-seq cons cell on the GC heap and is blind to
 the active region, so these fast paths both eliminate allocations and move the
 survivors into the region:
 
-- `rt_mapcat(f, coll)` — `f` a `Map`, `coll` a `Vector`: concatenate looked-up
-  collections into a fresh `Vector`.
+- `rt_mapcat(f, coll)` — `f` a `Map`, `coll` a `Vector`, and every looked-up
+  value a vector, set or missing: concatenate them into a `List`.
+- `rt_repeatedly(n, f)` — a non-negative `Long` count: call `f` eagerly into a
+  `List`.
 - `rt_into(to, from)` — `Vector` target (any eager `from`), hash-`Set` target
   (eager `from`), or `Map` target (eager `from` of key/value pairs, or a source
   map): build the target directly. The map path realizes via
@@ -385,6 +393,10 @@ the compile queue, the `cljrs-jit-worker` thread, the var-rebind hook, and
 the stop-the-world reclaim hook.  All per-arity state (counters, argument
 profiles, published pointers, OSR entries) belongs to the runtime, not to
 this module; this module owns the compiled machine code.
+
+Each module's code and data come from one 16 MiB `ArenaMemoryProvider`
+reservation, so PC-relative references stay in range however large the managed
+heap grows.
 
 Everything else here is crate-private: `jit_compiler::compile_jit` (and
 `compile_jit_poll`, test-only, for the `^:async` state-machine ABI) and

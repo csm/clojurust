@@ -45,15 +45,15 @@ pub use config::{GC_CANCELLATION as CONFIG_CANCELLATION, GcConfig, GcParked};
 
 #[cfg(not(feature = "no-gc"))]
 pub use gc_full::{
-    AllocRootGuard, GcHeap, HEAP, HeapProxy, push_alloc_frame, retain_in_alloc_frame,
-    trace_thread_alloc_roots,
+    AllocRootGuard, GcHeap, HEAP, HeapProxy, alloc_root_mark, push_alloc_frame,
+    release_alloc_roots_keeping, retain_in_alloc_frame, trace_thread_alloc_roots,
 };
 #[cfg(feature = "no-gc")]
 pub use nogc_stubs::{
     AllocRootGuard, CONFIG_CANCELLATION, GcConfig, GcHeap, GcParked, HEAP, MutatorGuard, StwGuard,
-    begin_stw, check_cancellation, gc_requested, park_thread, push_alloc_frame, register_mutator,
-    registered_threads, request_gc, retain_in_alloc_frame, safepoint, take_gc_request,
-    unpark_thread, wait_for_threads_to_park,
+    alloc_root_mark, begin_stw, check_cancellation, gc_requested, park_thread, push_alloc_frame,
+    register_mutator, registered_threads, release_alloc_roots_keeping, request_gc,
+    retain_in_alloc_frame, safepoint, take_gc_request, unpark_thread, wait_for_threads_to_park,
 };
 
 /// Return `true` if `addr` was allocated by the global `StaticArena`.
@@ -1365,6 +1365,61 @@ mod gc_full {
         }
     }
 
+    /// The current depth of the allocation-root stack.
+    ///
+    /// For compiled code, which cannot hold an [`AllocRootGuard`]: take a mark,
+    /// run, then pass it to [`release_alloc_roots_keeping`].
+    pub fn alloc_root_mark() -> usize {
+        ALLOC_ROOTS.with(|roots| roots.borrow().len())
+    }
+
+    /// Unroot every allocation made since `mark`, except the boxes whose value
+    /// is one of `keep` (at most 64 are considered).
+    ///
+    /// Bit `i` of the result is set when `keep[i]` named such a box, which then
+    /// stays rooted. A clear bit means `keep[i]` is not a box allocated since
+    /// `mark` (it may be older, static, region-allocated, or a pointer into
+    /// another object's storage): the caller must copy the value into rooted
+    /// storage before its next safepoint.
+    pub fn release_alloc_roots_keeping<T: Trace + 'static>(mark: usize, keep: &[*const T]) -> u64 {
+        let offset = std::mem::offset_of!(GcBox<T>, value);
+        let keep = &keep[..keep.len().min(64)];
+        let all = keep
+            .len()
+            .checked_sub(1)
+            .map_or(0, |n| u64::MAX >> (63 - n));
+        ALLOC_ROOTS.with(|roots| {
+            let mut roots = roots.borrow_mut();
+            if mark >= roots.len() {
+                return 0;
+            }
+            let mut found = 0u64;
+            let mut kept = [std::ptr::null_mut::<GcBoxHeader>(); 64];
+            let mut n_kept = 0;
+            // Newest first: a result is usually the last thing allocated.
+            for &header in roots[mark..].iter().rev() {
+                if found == all {
+                    break;
+                }
+                let value = header as usize + offset;
+                let mut matched = false;
+                for (i, ptr) in keep.iter().enumerate() {
+                    if *ptr as usize == value {
+                        found |= 1 << i;
+                        matched = true;
+                    }
+                }
+                if matched && n_kept < kept.len() {
+                    kept[n_kept] = header;
+                    n_kept += 1;
+                }
+            }
+            roots.truncate(mark);
+            roots.extend_from_slice(&kept[..n_kept]);
+            found
+        })
+    }
+
     pub fn push_alloc_frame() -> AllocRootGuard {
         let saved_len = ALLOC_ROOTS.with(|roots| roots.borrow().len());
         AllocRootGuard { saved_len }
@@ -1536,6 +1591,16 @@ mod nogc_stubs {
         AllocRootGuard
     }
     pub fn retain_in_alloc_frame<T: crate::Trace>(_value: &T) {}
+    pub fn alloc_root_mark() -> usize {
+        0
+    }
+    /// Nothing is rooted without a collector, so every pointer counts as kept.
+    pub fn release_alloc_roots_keeping<T: crate::Trace + 'static>(
+        _mark: usize,
+        _keep: &[*const T],
+    ) -> u64 {
+        u64::MAX
+    }
 }
 
 // =============================================================================

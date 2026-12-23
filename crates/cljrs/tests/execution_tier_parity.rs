@@ -6,6 +6,7 @@
 //! tier-specific diagnostics and process formatting out of the comparison.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -169,34 +170,50 @@ impl Tier {
     }
 }
 
+/// Read a child pipe to the end on its own thread, so a child that writes more
+/// than a pipe buffer holds cannot block while the parent waits for it.
+fn drain(pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).expect("read child output");
+        bytes
+    })
+}
+
 fn wait_with_timeout(mut command: Command, tier: Tier, timeout: Duration) -> Output {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command
         .spawn()
         .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", tier.name()));
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
     let deadline = Instant::now() + timeout;
-    loop {
+    let (status, timed_out) = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .unwrap_or_else(|e| panic!("failed to collect {}: {e}", tier.name()));
-            }
+            Ok(Some(status)) => break (status, false),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let _ = child.kill();
-                let output = child.wait_with_output().expect("collect timed-out child");
-                panic!(
-                    "{} exceeded {:?} (possible non-terminating compiled loop)\nstdout:\n{}\nstderr:\n{}",
-                    tier.name(),
-                    timeout,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
+                break (child.wait().expect("collect timed-out child"), true);
             }
             Err(e) => panic!("failed to poll {}: {e}", tier.name()),
         }
-    }
+    };
+    let output = Output {
+        status,
+        stdout: stdout.join().expect("stdout reader"),
+        stderr: stderr.join().expect("stderr reader"),
+    };
+    assert!(
+        !timed_out,
+        "{} exceeded {:?} (possible non-terminating compiled loop)\nstdout:\n{}\nstderr:\n{}",
+        tier.name(),
+        timeout,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    output
 }
 
 fn cli_command(script: &std::path::Path, tier: Tier) -> Command {
@@ -239,7 +256,7 @@ fn cli_command(script: &std::path::Path, tier: Tier) -> Command {
 }
 
 fn run_cli(script: &std::path::Path, tier: Tier) -> Output {
-    let output = wait_with_timeout(cli_command(script, tier), tier, Duration::from_secs(30));
+    let output = wait_with_timeout(cli_command(script, tier), tier, Duration::from_secs(120));
     assert!(
         output.status.success(),
         "{} failed with {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -278,7 +295,7 @@ fn run_aot(script: &std::path::Path, binary: &std::path::Path) -> Output {
         .expect("AOT compilation failed");
 
     let command = Command::new(binary);
-    let output = wait_with_timeout(command, Tier::Aot, Duration::from_secs(30));
+    let output = wait_with_timeout(command, Tier::Aot, Duration::from_secs(120));
     assert!(
         output.status.success(),
         "AOT binary failed with {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -309,7 +326,6 @@ fn parse_records(tier: Tier, output: &Output) -> BTreeMap<String, Outcome> {
             tier.name()
         );
     }
-    assert_eq!(records.len(), 26, "{} stdout:\n{stdout}", tier.name());
     records
 }
 
@@ -354,6 +370,7 @@ fn values_and_errors_match_across_all_execution_tiers() {
     std::fs::write(&script, PROGRAM).expect("write parity program");
 
     let tree = parse_records(Tier::TreeWalk, &run_cli(&script, Tier::TreeWalk));
+    assert_eq!(tree.len(), 26, "tree-walk records: {tree:?}");
     let eager_ir = parse_records(Tier::EagerIr, &run_cli(&script, Tier::EagerIr));
     let jit = parse_records(Tier::Jit, &run_cli(&script, Tier::Jit));
     // The general escaping-closure fixture is rejected by the no-GC AOT blacklist.
@@ -422,4 +439,350 @@ fn values_and_errors_match_across_all_execution_tiers() {
         tree["arithmetic-error"],
         Outcome::Error("mod by zero".to_string())
     );
+}
+
+// ── Builtins across argument types ───────────────────────────────────────────
+//
+// Compiled code and the IR interpreter have their own entry points for many
+// `clojure.core` builtins, with fast paths for common types.  A fast path that
+// answers for a type it does not handle diverges silently, so this calls each
+// operation with every kind of value, not only the ones it is meant for, and
+// requires every tier to return the same value or throw.
+//
+// `let` destructuring of maps, sets and strings is deliberately absent: the
+// tree walker accepts inputs there that compiled code rejects.
+
+/// Collections and look-alikes, as source expressions.  Each call site builds
+/// its own, so a transient or array mutated by one case cannot reach another.
+const COLLECTIONS: &[&str] = &[
+    "nil",
+    "[]",
+    "[1 2 3]",
+    "(list 1 2)",
+    "{}",
+    "{:a 1 :b 2}",
+    "#{1 2}",
+    r#""""#,
+    r#""abc""#,
+    "(range 3)",
+    "(seq [1 2 3])",
+    "(map inc [])",
+    "(sorted-map :a 1)",
+    "(sorted-set 2 1)",
+    "(->ParityRecord 1 2)",
+    "(transient [1 2])",
+    "(transient {:a 1})",
+    "(transient #{1})",
+    "(object-array [1 2])",
+    "(with-meta [1 2] {:m 1})",
+    "5",
+    ":k",
+    "(first {:a 1})",
+];
+
+const KEYS: &[&str] = &["0", "1", "-1", ":a", ":x", "nil", "2.0", r#""a""#];
+
+const NUMBERS: &[&str] = &[
+    "0",
+    "1",
+    "-7",
+    "3",
+    "-1",
+    "-9223372036854775808",
+    "2.5",
+    "-2.0",
+    "0.0",
+    "##NaN",
+    "9223372036854775807",
+    r#"(bigint "12345678901234567890")"#,
+    "(/ 1 3)",
+    "1.5M",
+    "nil",
+    r#""s""#,
+];
+
+const UNARY: &[&str] = &[
+    "count",
+    "empty?",
+    "first",
+    "rest",
+    "next",
+    "seq",
+    "peek",
+    "pop",
+    "vec",
+    "keys",
+    "vals",
+    "reverse",
+    "transient",
+    "persistent!",
+    "nil?",
+    "seq?",
+    "vector?",
+    "map?",
+    "number?",
+    "string?",
+    "keyword?",
+    "symbol?",
+    "boolean?",
+    "int?",
+    "str",
+    "deref",
+    "sort",
+    "frequencies",
+    "alength",
+];
+
+const NUMERIC: &[&str] = &[
+    "+",
+    "-",
+    "*",
+    "/",
+    "rem",
+    "mod",
+    "quot",
+    "unchecked-add",
+    "unchecked-subtract",
+    "unchecked-multiply",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "=",
+    "identical?",
+    "not=",
+    "max",
+    "min",
+];
+
+const UNARY_NUMERIC: &[&str] = &[
+    "+",
+    "*",
+    "inc",
+    "dec",
+    "-",
+    "abs",
+    "zero?",
+    "pos?",
+    "neg?",
+    "even?",
+    "odd?",
+    "unchecked-inc",
+    "unchecked-dec",
+    "unchecked-negate",
+    "not",
+    "true?",
+    "false?",
+];
+
+/// Operations taking a function (or other leading argument) and a collection.
+const WITH_LEADING: &[(&str, &str)] = &[
+    ("map", "vector"),
+    ("filter", "some?"),
+    ("mapv", "vector"),
+    ("filterv", "some?"),
+    ("some", "some?"),
+    ("every?", "some?"),
+    ("keep", "identity"),
+    ("remove", "nil?"),
+    ("map-indexed", "vector"),
+    ("sort-by", "str"),
+    ("group-by", "str"),
+    ("take", "2"),
+    ("drop", "1"),
+    ("mapcat", "vector"),
+    ("cons", "0"),
+    ("zipmap", "[:p :q]"),
+    ("apply", "vector"),
+    ("reduce", "conj"),
+];
+
+/// One operation and every argument list it is called with.
+struct Operation {
+    name: &'static str,
+    params: &'static str,
+    cases: Vec<Vec<String>>,
+}
+
+fn operations() -> Vec<Operation> {
+    let op = |name, params, cases| Operation {
+        name,
+        params,
+        cases,
+    };
+    let one = |values: &[&str]| -> Vec<Vec<String>> {
+        values.iter().map(|a| vec![a.to_string()]).collect()
+    };
+    let product = |first: &[&str], second: &[&str]| -> Vec<Vec<String>> {
+        first
+            .iter()
+            .flat_map(|a| second.iter().map(|b| vec![a.to_string(), b.to_string()]))
+            .collect()
+    };
+
+    let mut operations = Vec::new();
+    for &name in UNARY {
+        operations.push(op(name, "a", one(COLLECTIONS)));
+    }
+    for name in ["get", "contains?", "dissoc", "disj", "nth", "aget"] {
+        operations.push(op(name, "a b", product(COLLECTIONS, KEYS)));
+    }
+    for name in ["conj", "conj!"] {
+        let items = ["9", "[:z 1]", "{:q 2}", "nil"];
+        operations.push(op(name, "a b", product(COLLECTIONS, &items)));
+    }
+    for name in ["assoc", "assoc!", "update", "assoc-in"] {
+        let value = if name == "update" { "identity" } else { "9" };
+        let mut cases = product(COLLECTIONS, KEYS);
+        for case in &mut cases {
+            if name == "assoc-in" {
+                case[1] = format!("[{}]", case[1]);
+            }
+            case.push(value.to_string());
+        }
+        operations.push(op(name, "a b c", cases));
+    }
+    for &name in UNARY_NUMERIC {
+        operations.push(op(name, "a", one(NUMBERS)));
+    }
+    for &name in NUMERIC {
+        operations.push(op(name, "a b", product(NUMBERS, NUMBERS)));
+    }
+    for &(name, leading) in WITH_LEADING {
+        operations.push(op(name, "a b", product(&[leading], COLLECTIONS)));
+    }
+    operations.push(op(
+        "repeatedly",
+        "a b",
+        product(&["2", "0"], &["(constantly 1)"]),
+    ));
+    let variadic = [
+        "+", "-", "*", "/", "<", ">", "<=", ">=", "=", "not=", "max", "min",
+    ];
+    for name in variadic {
+        let triples = [["1", "2", "9"], ["9", "2", "1"], ["2", "9", "1"]];
+        let cases = triples
+            .iter()
+            .map(|t| t.iter().map(|n| n.to_string()).collect())
+            .collect();
+        operations.push(op(name, "a b c", cases));
+    }
+    let targets = ["nil", "[0]", "{}", "#{}", "(list)", "5"];
+    operations.push(op("into", "a b", product(&targets, COLLECTIONS)));
+    operations
+}
+
+/// Build the matrix program.  Returns the source and the number of records it
+/// must print.
+fn builtin_matrix_program(operations: &[Operation]) -> (String, usize) {
+    let mut source = String::from(
+        r#"
+(defrecord ParityRecord [a b])
+(defmacro record [label form]
+  `(println
+     (str ~label "|"
+          (try
+            (let [v# ~form]
+              (str "value|" (if (nil? v#) "nil" (str (type v#) " " (pr-str v#)))))
+            (catch Exception e# "error|threw")))))
+"#,
+    );
+    let mut warm_up = String::new();
+    let mut run = String::new();
+    let mut records = 0;
+    for (index, operation) in operations.iter().enumerate() {
+        let Operation {
+            name,
+            params,
+            cases,
+        } = operation;
+        source.push_str(&format!("(defn op{index} [{params}] ({name} {params}))\n"));
+        for case in cases.iter().take(2) {
+            let args = case.join(" ");
+            warm_up.push_str(&format!(
+                "  (try (op{index} {args}) (catch Exception e nil))\n"
+            ));
+        }
+        // Small functions keep each compilation unit a manageable size.
+        for (chunk, cases) in cases.chunks(100).enumerate() {
+            source.push_str(&format!("(defn run{index}-{chunk} []\n"));
+            for case in cases {
+                let args = case.join(" ");
+                let label = format!("({name} {args})").replace('"', "\\\"");
+                source.push_str(&format!("  (record \"{label}\" (op{index} {args}))\n"));
+                records += 1;
+            }
+            source.push_str("  nil)\n");
+            run.push_str(&format!("(run{index}-{chunk})\n"));
+        }
+    }
+    // Native code is published by a background thread, so warm every operation
+    // past the JIT threshold and give the worker time before recording results.
+    source.push_str(&format!(
+        "(dotimes [_ 20]\n{warm_up}  nil)\n(Thread/sleep 5000)\n{run}"
+    ));
+    (source, records)
+}
+
+/// Report the cases where `actual` differs from the tree walker.
+fn assert_matches_tree_walk(
+    tier: Tier,
+    tree: &BTreeMap<String, Outcome>,
+    actual: &BTreeMap<String, Outcome>,
+) {
+    let differences: Vec<String> = tree
+        .iter()
+        .filter(|(case, expected)| actual.get(*case) != Some(expected))
+        .map(|(case, expected)| {
+            format!(
+                "{case}\n    tree-walk: {expected:?}\n    {}: {:?}",
+                tier.name(),
+                actual.get(case)
+            )
+        })
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{} diverged from tree-walk in {} of {} cases; first 40:\n{}",
+        tier.name(),
+        differences.len(),
+        tree.len(),
+        differences[..differences.len().min(40)].join("\n")
+    );
+}
+
+#[test]
+fn builtins_match_across_all_execution_tiers_for_every_argument_type() {
+    let operations = operations();
+    let (program, expected) = builtin_matrix_program(&operations);
+    let temp = tempfile::tempdir().expect("temporary harness directory");
+    let script = temp.path().join("builtin_parity.cljrs");
+    #[cfg(not(feature = "no-gc"))]
+    let binary = temp.path().join("builtin_parity_aot");
+    std::fs::write(&script, program).expect("write builtin matrix");
+
+    let tree = parse_records(Tier::TreeWalk, &run_cli(&script, Tier::TreeWalk));
+    assert_eq!(tree.len(), expected, "tree-walk lost records");
+
+    let eager_ir = parse_records(Tier::EagerIr, &run_cli(&script, Tier::EagerIr));
+    assert_matches_tree_walk(Tier::EagerIr, &tree, &eager_ir);
+
+    let jit_output = run_cli(&script, Tier::Jit);
+    let compiled = String::from_utf8_lossy(&jit_output.stderr)
+        .matches("compiled  arity_id=")
+        .count();
+    assert!(
+        compiled >= operations.len(),
+        "JIT published {compiled} functions for {} operations; the matrix \
+         may have compared interpreted code",
+        operations.len()
+    );
+    assert_matches_tree_walk(Tier::Jit, &tree, &parse_records(Tier::Jit, &jit_output));
+
+    // The record fixture is rejected by the no-GC AOT blacklist.
+    #[cfg(not(feature = "no-gc"))]
+    {
+        let aot = parse_records(Tier::Aot, &run_aot(&script, &binary));
+        assert_matches_tree_walk(Tier::Aot, &tree, &aot);
+    }
 }
