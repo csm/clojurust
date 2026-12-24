@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use cljrs_gc::GcPtr;
-use cljrs_ir::liveness::{LiveSet, Liveness};
+use cljrs_ir::liveness::{EdgeRetirement, Liveness};
 use cljrs_ir::{
     BlockId, ClosureTemplate, Const, Inst, IrFunction, KnownFn, RegionAllocKind, Terminator, VarId,
 };
@@ -45,11 +45,9 @@ struct Registers {
 }
 
 impl Registers {
-    fn retain_live(&mut self, live: &LiveSet) {
-        for (index, value) in self.values.iter_mut().enumerate() {
-            if !live.contains(&VarId(index as u32)) {
-                *value = None;
-            }
+    fn retire(&mut self, dead: &[VarId]) {
+        for var in dead {
+            self.values[var.0 as usize] = None;
         }
     }
 
@@ -359,15 +357,21 @@ pub fn interpret_ir_with_osr(
     interpret_ir_inner(ir_func, args, globals, ns, env, osr_arity_id, None, None)
 }
 
-/// Execute an owned call with register retirement and without OSR.
-pub(crate) fn interpret_ir_owned(
+pub(crate) struct CallRetirement<'a> {
+    pub liveness: &'a Liveness,
+    pub setup_frame: cljrs_gc::AllocRootGuard,
+    pub handoff: bool,
+}
+
+/// Execute cached IR with optional register retirement.
+pub(crate) fn interpret_cached_ir(
     ir_func: &IrFunction,
     args: Vec<Value>,
     globals: &Arc<GlobalEnv>,
     ns: &Arc<str>,
     env: &mut Env,
-    liveness: &Liveness,
-    frame: &cljrs_gc::AllocRootGuard,
+    osr_arity_id: Option<u64>,
+    retirement: Option<CallRetirement<'_>>,
 ) -> EvalResult {
     interpret_ir_inner(
         ir_func,
@@ -375,9 +379,9 @@ pub(crate) fn interpret_ir_owned(
         globals,
         ns,
         env,
+        osr_arity_id,
         None,
-        None,
-        Some((liveness, frame)),
+        retirement,
     )
 }
 
@@ -390,7 +394,7 @@ fn interpret_ir_inner(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
-    owned: Option<(&Liveness, &cljrs_gc::AllocRootGuard)>,
+    retirement: Option<CallRetirement<'_>>,
 ) -> EvalResult {
     cljrs_value::realization::catch_value(|| {
         interpret_ir_body(
@@ -401,7 +405,7 @@ fn interpret_ir_inner(
             env,
             osr_arity_id,
             inherited_region,
-            owned,
+            retirement,
         )
     })
     .unwrap_or_else(|message| Err(value_error_to_eval_error(message)))
@@ -416,8 +420,10 @@ fn interpret_ir_body(
     env: &mut Env,
     osr_arity_id: Option<u64>,
     inherited_region: Option<*mut cljrs_gc::region::Region>,
-    owned: Option<(&Liveness, &cljrs_gc::AllocRootGuard)>,
+    retirement: Option<CallRetirement<'_>>,
 ) -> EvalResult {
+    // This guard must outlive the rooted registers and the region stack.
+    let owned_frame;
     // GC safepoint at function entry.  Root the arguments first: a caller
     // such as a native `reduce` may hold the only reference to them.
     {
@@ -440,11 +446,18 @@ fn interpret_ir_body(
         regs.set(*var_id, args.get(index).cloned().unwrap_or(Value::Nil));
     }
 
-    let borrowed_frame;
-    let alloc_frame = if let Some((_, frame)) = owned {
-        // Setup values still in use now live in the environment or registers.
+    let liveness = retirement.as_ref().map(|state| state.liveness);
+    owned_frame = retirement.and_then(|state| {
+        // Everything needed from setup now lives in the environment or registers.
+        state.setup_frame.release();
+        state.handoff.then_some(state.setup_frame)
+    });
+    if let Some(liveness) = liveness {
         drop(args);
-        frame.release();
+        regs.retire(&liveness.unused_params);
+    }
+    let borrowed_frame;
+    let alloc_frame = if let Some(frame) = &owned_frame {
         frame
     } else {
         // Borrowed callers can rely on allocations since the last back edge
@@ -469,6 +482,7 @@ fn interpret_ir_body(
     // Start at block 0.
     let mut current_block_idx: usize = 0;
     let mut prev_block_id = BlockId(u32::MAX); // sentinel
+    let mut incoming_edge: Option<&EdgeRetirement> = None;
 
     // Lazily allocated OSR back-edge state (only for OSR-eligible executions
     // that actually take a loop back-edge).
@@ -476,7 +490,7 @@ fn interpret_ir_body(
 
     loop {
         let block = &ir_func.blocks[current_block_idx];
-        let live = owned.map(|(liveness, _)| &liveness.blocks[&block.id]);
+        let live = liveness.map(|liveness| &liveness.blocks[&block.id]);
 
         // Charge one weighted checkpoint per basic block.  Using the number
         // of IR operations keeps Tier 1 and generated native code on the same
@@ -504,10 +518,6 @@ fn interpret_ir_body(
                 regs.set(dst, value);
             }
         }
-        if let Some(live) = live {
-            regs.retain_live(&live.after_phis);
-        }
-
         // OSR transfer: once a hot loop header's compilation has been
         // requested, check for published native code each time we re-enter the
         // header (i.e. after its phis — the loop variables — are resolved).
@@ -534,8 +544,18 @@ fn interpret_ir_body(
             }
         }
 
+        // The OSR entry takes every header phi, including unused destinations.
+        // Retire them and their obsolete operands after the transfer attempt.
+        if let Some(edge) = incoming_edge {
+            regs.retire(&edge.after_phis);
+        }
+        if let Some(live) = live {
+            regs.retire(&live.dead_phis);
+        }
+
         // Execute instructions.
         for (index, inst) in block.insts.iter().enumerate() {
+            let dead = live.map_or(&[][..], |live| &live.after_inst[index]);
             execute_inst(
                 inst,
                 &mut regs,
@@ -544,62 +564,51 @@ fn interpret_ir_body(
                 globals,
                 ns,
                 env,
-                live.and_then(|live| live.after_inst.get(&index))
-                    .map(|live| (live, alloc_frame)),
+                owned_frame.as_ref().map(|frame| (dead, frame)),
             )?;
+            regs.retire(dead);
         }
 
         // Execute terminator.
-        match &block.terminator {
+        let (target, recur) = match &block.terminator {
             Terminator::Return(var_id) => {
                 return Ok(regs.get_cloned(*var_id));
             }
-            Terminator::Jump(target) => {
-                prev_block_id = block.id;
-                current_block_idx = resolve(target);
-            }
+            Terminator::Jump(target) => (*target, false),
             Terminator::Branch {
                 cond,
                 then_block,
                 else_block,
             } => {
-                prev_block_id = block.id;
                 let cond_val = regs.get(*cond);
-                let truthy = is_truthy(cond_val);
-                let target = if truthy { then_block } else { else_block };
-                current_block_idx = resolve(target);
+                let target = if is_truthy(cond_val) {
+                    then_block
+                } else {
+                    else_block
+                };
+                (*target, false)
             }
-            Terminator::RecurJump { target, args: _ } => {
-                // Every value live across the back-edge is in the register
-                // file, which is rooted for the whole call, so the previous
-                // iterations' allocations need no alloc-frame roots: release
-                // them so the dead intermediates are collectable.
-                if let Some(live) = live.and_then(|live| live.recur_edge.as_ref()) {
-                    regs.retain_live(live);
-                }
-                alloc_frame.release();
-
-                // GC safepoint at loop back-edge.
-                crate::env::gc_roots::gc_safepoint(env)?;
-
-                // Loop back-edge counter: a hot header triggers background OSR
-                // compilation; the transfer happens at the header entry above.
-                if let Some(arity_id) = osr_arity_id {
-                    record_back_edge(&mut osr, arity_id, *target, ir_func, globals);
-                }
-
-                // Jump to the target (loop header) block.
-                // Phi nodes at the target block entry will resolve the new
-                // loop variable values based on this block as predecessor.
-                prev_block_id = block.id;
-                current_block_idx = resolve(target);
-            }
+            Terminator::RecurJump { target, .. } => (*target, true),
             Terminator::Unreachable => {
                 return Err(EvalError::Runtime(
                     "IR interpreter: reached unreachable".to_string(),
                 ));
             }
+        };
+        incoming_edge = live.map(|live| &live.outgoing[&target]);
+        if let Some(edge) = incoming_edge {
+            regs.retire(&edge.before_phis);
         }
+        if recur {
+            // Values needed by the next iteration remain in the rooted file.
+            alloc_frame.release();
+            crate::env::gc_roots::gc_safepoint(env)?;
+            if let Some(arity_id) = osr_arity_id {
+                record_back_edge(&mut osr, arity_id, target, ir_func, globals);
+            }
+        }
+        prev_block_id = block.id;
+        current_block_idx = resolve(&target);
     }
 }
 
@@ -621,7 +630,7 @@ fn execute_inst(
     globals: &Arc<GlobalEnv>,
     ns: &Arc<str>,
     env: &mut Env,
-    handoff: Option<(&LiveSet, &cljrs_gc::AllocRootGuard)>,
+    handoff: Option<(&[VarId], &cljrs_gc::AllocRootGuard)>,
 ) -> EvalResult<()> {
     match inst {
         Inst::Const(dst, c) => {
@@ -1222,13 +1231,13 @@ fn apply_owned_operands(
     callee: Value,
     args: Vec<Value>,
     regs: &mut Registers,
-    (live, frame): (&LiveSet, &cljrs_gc::AllocRootGuard),
+    (dead, frame): (&[VarId], &cljrs_gc::AllocRootGuard),
     env: &mut Env,
 ) -> EvalResult {
     let _callee_root = crate::env::gc_roots::root_value(&callee);
     {
         let _args_root = crate::env::gc_roots::root_values(&args);
-        regs.retain_live(live);
+        regs.retire(dead);
         frame.release();
     }
     apply_value(&callee, args, env)

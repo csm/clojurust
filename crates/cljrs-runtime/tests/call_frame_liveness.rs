@@ -403,6 +403,74 @@ fn check_owned_ir() {
     assert!(growth(call, SUM, &mut env, &samples) >= CHUNKED_RETAINED);
 }
 
+fn check_tiered_ir() {
+    // Tiered mode allows OSR and leaves the pre-call allocation handoff
+    // disabled. These cases exercise last-use retirement on its own.
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let mut env = setup(ExecutionMode::Tiered, &samples);
+    install_ir(
+        &mut env,
+        "[source]",
+        "(loop [s source acc 0] (if (seq s) (recur (next s) (+ acc (first s))) acc))",
+    );
+    let grew = growth(
+        "(consume (map probe (take 8000 (range))))",
+        SUM,
+        &mut env,
+        &samples,
+    );
+    assert!(
+        grew < BOUNDED,
+        "Tiered loop retained its consumed prefix: {grew}"
+    );
+
+    env.globals.intern(
+        "user",
+        "heap-count".into(),
+        Value::NativeFunction(GcPtr::new(NativeFn::new(
+            "heap-count",
+            Arity::Fixed(0),
+            |_| {
+                force_gc();
+                Ok(Value::Long(HEAP.count() as i64))
+            },
+        ))),
+    );
+    let mut measure = |body: &str| {
+        install_ir(&mut env, "[source]", body);
+        let Value::Fn(f) = env.lookup("consume").unwrap() else {
+            panic!("consume must be a function");
+        };
+        let alloc = cljrs_gc::push_alloc_frame();
+        let items = (0..4000).map(|n| Value::string(format!("item-{n}")));
+        let input = Value::Vector(GcPtr::new(cljrs_value::PersistentVector::from_iter(items)));
+        alloc.release();
+        let Value::Long(count) = env.call_cljrs_fn_owned(f.get(), vec![input]).unwrap() else {
+            panic!("expected a heap count");
+        };
+        count
+    };
+    let released = measure("(do (nil? source) (heap-count))");
+    let retained = measure("(let [count (heap-count)] (nil? source) count)");
+    assert!(
+        retained - released >= 3500,
+        "straight-line last use kept its input live: {released} vs {retained}"
+    );
+
+    // Borrowed native callers can still hold the result in plain Rust
+    // storage. A returned rest list comes from the retired setup frame.
+    install_ir(&mut env, "[& xs]", "xs");
+    let Value::Fn(f) = env.lookup("consume").unwrap() else {
+        panic!("consume must be a function");
+    };
+    let result = env
+        .call_cljrs_fn(f.get(), &[Value::Long(1), Value::Long(2)])
+        .unwrap();
+    gc_roots::force_collect(&env);
+    gc_roots::force_collect(&env);
+    assert_eq!(result.to_string(), "(1 2)");
+}
+
 #[test]
 fn obsolete_call_frame_references_do_not_pin_lazy_prefixes() {
     std::thread::Builder::new()
@@ -410,6 +478,7 @@ fn obsolete_call_frame_references_do_not_pin_lazy_prefixes() {
         .spawn(|| {
             let _mutator = cljrs_gc::register_mutator();
             check_owned_ir();
+            check_tiered_ir();
             for mode in [ExecutionMode::TreeWalk, ExecutionMode::TieredNoJit] {
                 let samples = Arc::new(Mutex::new(Vec::new()));
                 let mut env = setup(mode, &samples);

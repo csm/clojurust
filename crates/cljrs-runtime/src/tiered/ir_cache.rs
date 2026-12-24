@@ -40,7 +40,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use web_time::Instant;
 
-use cljrs_ir::{Inst, IrFunction, KnownFn, liveness};
+use cljrs_ir::{IrFunction, liveness};
+
+pub(crate) type AnalyzedIr = (Arc<IrFunction>, Option<Arc<liveness::Liveness>>);
 
 // ── Cache entries ────────────────────────────────────────────────────────────
 
@@ -53,7 +55,7 @@ pub enum IrCacheEntry {
     /// Successfully lowered IR function.
     Cached {
         ir: Arc<IrFunction>,
-        /// Analysis for owned interpretation of this IR snapshot.
+        /// Register retirement for this IR snapshot.
         liveness: Arc<OnceLock<Option<Arc<liveness::Liveness>>>>,
         /// Coarse seconds (see [`now_secs`]) of the last [`IrCache::get`] hit.
         last_access: AtomicU64,
@@ -113,39 +115,33 @@ impl IrCache {
         }
     }
 
-    pub(crate) fn liveness(
-        &self,
-        id: u64,
-        ir: &Arc<IrFunction>,
-    ) -> Option<Arc<liveness::Liveness>> {
-        let analysis = {
+    pub(crate) fn get_with_liveness(&self, id: u64) -> Option<AnalyzedIr> {
+        if cfg!(feature = "no-gc") {
+            return self.get(id).map(|ir| (ir, None));
+        }
+        let (ir, analysis) = {
             let guard = self.entries.read().unwrap();
             let IrCacheEntry::Cached {
-                ir: cached,
+                ir,
                 liveness,
-                ..
+                last_access,
             } = guard.get(&id)?
             else {
                 return None;
             };
-            // Rebinding can replace the entry between lookup and analysis.
-            if !Arc::ptr_eq(cached, ir) {
-                return None;
-            }
-            Arc::clone(liveness)
+            last_access.store(now_secs(), Ordering::Relaxed);
+            (Arc::clone(ir), Arc::clone(liveness))
         };
-        analysis
-            .get_or_init(|| {
-                liveness::analyze(ir, |inst| {
-                    matches!(
-                        inst,
-                        Inst::Call(..) | Inst::CallKnown(_, KnownFn::Reduce2 | KnownFn::Reduce3, _)
-                    )
-                })
-                .ok()
-                .map(Arc::new)
+        // Analyze the exact snapshot selected above without holding the cache
+        // lock. A concurrent replacement has a separate analysis cell.
+        let liveness = (!ir.is_async)
+            .then(|| {
+                analysis
+                    .get_or_init(|| liveness::analyze(&ir).ok().map(Arc::new))
+                    .clone()
             })
-            .clone()
+            .flatten();
+        Some((ir, liveness))
     }
 
     /// Check if lowering should be attempted for this arity.

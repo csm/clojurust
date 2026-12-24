@@ -95,3 +95,22 @@ fn single_call_hot_loop_promotes_mid_run() {
         run.stderr
     );
 }
+
+#[test]
+fn hot_loop_with_unused_header_value_still_promotes() {
+    let src = r#"
+        (defn sum-with-unused [n]
+          (loop [i 0 acc 0 unused 123]
+            (if (< i n)
+              (recur (+ i 1) (+ acc i) 42)
+              acc)))
+        (println "sum=" (sum-with-unused 2000000))
+    "#;
+    let run = run_jit(src);
+    assert!(run.stdout.contains("sum= 1999999000000"), "{}", run.stdout);
+    assert!(
+        run.stderr.contains("osr entering native code"),
+        "{}",
+        run.stderr
+    );
+}

@@ -1568,13 +1568,16 @@ pub mod defn_registry {
    uncaught native `(throw …)` and re-raises it as `EvalError::Thrown` (same in
    `try_osr_enter` for OSR entries)
 
-With GC enabled in `TieredNoJit`, an owned call can release unused IR registers.
-The IR cache computes liveness once per snapshot. Call setup roots arguments
-until the register file takes ownership, and named bindings are kept for implicit
-`LoadLocal` reads. Recur edges keep the incoming operands needed by the next
-iteration's phis. Generic calls through `apply_value` and specialized `reduce`
-hand off dead operands before entering the callee. Borrowed calls and calls
-eligible for native execution use conservative roots.
+With GC enabled, the IR cache computes register retirement lists once per
+snapshot. Call setup roots arguments until the register file takes ownership
+and preserves named bindings for implicit `LoadLocal` reads. The interpreter
+clears registers at last use and on the chosen control-flow edge. Loop header
+phis stay rooted through the OSR transfer attempt.
+
+Owned `TieredNoJit` calls also hand off dead operands before generic calls through
+`apply_value` and specialized `reduce`. This releases obsolete shadow roots and
+allocation roots while the callee is running. Borrowed and OSR-capable calls keep
+their allocation-root contracts.
 
 ### Background lowering & cold-IR eviction (Phase 10.7)
 
