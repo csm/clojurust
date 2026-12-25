@@ -463,6 +463,8 @@ pub fn set_refer_clojure_filter(
 /// the automatic core refer.  The IR lowerer must not inline these as core
 /// builtins — see `tiered::lower::core_shadows_for` and issue #337.
 pub fn core_shadowed_names(&self, ns_name: &str) -> HashSet<Arc<str>>;
+/// The `alias -> namespace` table of `ns_name` (empty if it does not exist).
+pub fn ns_aliases(&self, ns_name: &str) -> Vec<(Arc<str>, Arc<str>)>;
 ```
 
 `:exclude` stays permissive where `:only`/`:rename` are validated: it is
@@ -1502,7 +1504,8 @@ pub mod lower {
     /// call-position core check (issue #337).  Reads the namespace tables, so
     /// it must be sampled on the mutator thread — `lower_arity` does it for
     /// its callers, and `tiered::apply` does it before enqueueing a background
-    /// lowering request.
+    /// lowering request.  Also snapshots `ns`'s aliases, which lowering
+    /// resolves to real namespaces (issue #557).
     pub fn core_shadows_for(globals: &GlobalEnv, ns: &str) -> CoreShadows;
 }
 
@@ -1762,8 +1765,14 @@ pub fn deopt_limit() -> u32;                                 // CLJRS_JIT_DEOPT_
 pub fn push_jit_frame(epoch) -> JitFrameGuard;   // mark a native frame live for its call
 pub fn current_jit_epoch() -> Option<u64>;       // innermost native frame's epoch (closure-escape pinning)
 pub fn live_epochs() -> HashSet<u64>;            // epochs with a live frame (call at STW only)
-pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;
+pub use cljrs_ir::MAX_NATIVE_ARITY;              // 64
+pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;  // panics above MAX_NATIVE_ARITY
 ```
+
+`dispatch_jit_call` is the only entry into compiled code by argument count
+(direct calls, OSR entries, compiled closures).  `record_call` never enqueues
+a function whose `max_dispatch_arity()` exceeds `MAX_NATIVE_ARITY`, so it
+stays at Tier 1.
 
 Frame tracking is per *thread*, not per runtime: one thread can hold native
 frames from several runtimes, and reclamation asks whether any thread is

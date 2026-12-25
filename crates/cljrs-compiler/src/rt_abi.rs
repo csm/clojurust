@@ -2524,280 +2524,19 @@ pub unsafe extern "C" fn rt_make_fn_multi(
 
 /// Call a compiled function by passing arguments through a pointer array.
 ///
-/// This is a trampoline: the compiled function expects individual pointer-sized
-/// arguments, but we have them in an array. We dispatch based on the argument
-/// count (up to a reasonable maximum).
+/// `nargs` counts captures as well as parameters.  Codegen rejects closures
+/// wider than [`cljrs_ir::MAX_NATIVE_ARITY`], so every closure value fits.
 ///
 /// # Safety
-/// `fn_addr` must be a valid function pointer. `args` must point to `nargs`
-/// valid `*const Value` pointers.
+/// `fn_addr` must be a valid function pointer taking `nargs` arguments.
+/// `args` must point to `nargs` valid `*const Value` pointers.
 unsafe fn rt_call_compiled(
     fn_addr: usize,
     args: *const *const Value,
     nargs: usize,
 ) -> *const Value {
     let args = unsafe { std::slice::from_raw_parts(args, nargs) };
-
-    match nargs {
-        0 => {
-            let f: extern "C" fn() -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f()
-        }
-        1 => {
-            let f: extern "C" fn(*const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0])
-        }
-        2 => {
-            let f: extern "C" fn(*const Value, *const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1])
-        }
-        3 => {
-            let f: extern "C" fn(*const Value, *const Value, *const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2])
-        }
-        4 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3])
-        }
-        5 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3], args[4])
-        }
-        6 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3], args[4], args[5])
-        }
-        7 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-            )
-        }
-        8 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-            )
-        }
-        9 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-            )
-        }
-        10 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9],
-            )
-        }
-        11 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10],
-            )
-        }
-        12 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11],
-            )
-        }
-        13 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12],
-            )
-        }
-        14 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13],
-            )
-        }
-        15 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13], args[14],
-            )
-        }
-        16 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13], args[14], args[15],
-            )
-        }
-        _ => {
-            // The compiled-function trampoline supports up to a fixed maximum
-            // arity (captures + params).  Exceeding it is rare but must never
-            // silently corrupt results (the previous behaviour returned nil,
-            // which produced wrong answers, e.g. a reduce over a let-bound
-            // collection whose closure over-captures enclosing locals).  Log
-            // loudly and surface a thrown error.  `total_params = ncaptures +
-            // param_count`, so this only triggers for closures that capture an
-            // unusually large number of enclosing locals.
-            eprintln!(
-                "[rt] error: compiled function arity {nargs} exceeds trampoline maximum (16)"
-            );
-            signal_error(cljrs_value::ValueError::Thrown(Value::Str(GcPtr::new(
-                format!("compiled function arity {nargs} exceeds trampoline maximum (16)"),
-            ))));
-            rt_const_nil()
-        }
-    }
+    unsafe { cljrs_runtime::tiered::jit_state::dispatch_jit_call(fn_addr as *const (), args) }
 }
 
 // ── Global variable access ──────────────────────────────────────────────────
@@ -2874,6 +2613,19 @@ pub unsafe extern "C" fn rt_load_global(
         if let Some(val) = globals.lookup_in_ns(&current_ns, &format!("{ns}/{name}")) {
             return box_or_intern_val(val);
         }
+        // JVM class names resolve to themselves, as on the other tiers.
+        if cljrs_runtime::interp::eval::is_jvm_class_name(name) {
+            return box_val(Value::symbol(cljrs_value::Symbol::simple(name)));
+        }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        let problem = if globals.lookup_var_in_ns(&resolved, name).is_some() {
+            "unbound var"
+        } else {
+            "var not found"
+        };
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "{problem} {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }
@@ -2970,6 +2722,10 @@ pub unsafe extern "C" fn rt_load_var(
         {
             return box_val(Value::Var(var));
         }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "var not found {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }

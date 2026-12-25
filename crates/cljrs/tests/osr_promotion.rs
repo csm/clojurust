@@ -114,3 +114,28 @@ fn hot_loop_with_unused_header_value_still_promotes() {
         run.stderr
     );
 }
+
+/// Issue #557: a loop keeping more than eight values live (ten loop variables,
+/// twelve locals and the bound) still enters native code.
+#[test]
+fn hot_loop_with_many_live_locals_promotes() {
+    let src = r#"
+        (defn busy [n]
+          (let [k0 (+ n 0) k1 (+ n 1) k2 (+ n 2) k3 (+ n 3) k4 (+ n 4) k5 (+ n 5) k6 (+ n 6) k7 (+ n 7) k8 (+ n 8) k9 (+ n 9) k10 (+ n 10) k11 (+ n 11)]
+            (loop [i 0 v0 0 v1 1 v2 2 v3 3 v4 4 v5 5 v6 6 v7 7 v8 8 v9 9]
+              (if (< i n)
+                (recur (+ i 1) (+ v0 1) (+ v1 1) (+ v2 1) (+ v3 1) (+ v4 1) (+ v5 1) (+ v6 1) (+ v7 1) (+ v8 1) (+ v9 1))
+                (+ i v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11)))))
+        (println "sum=" (busy 2000000))
+    "#;
+    let run = run_jit(src);
+    // i = 2000000, v sum = 10i + 45, k sum = 12n + 66.
+    assert!(run.stdout.contains("sum= 46000111"), "{}", run.stdout);
+    let live_ins: usize = run
+        .stderr
+        .split("osr entering native code (")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("never entered native code:\n{}", run.stderr));
+    assert!(live_ins > 20, "only {live_ins} live-ins:\n{}", run.stderr);
+}

@@ -993,6 +993,19 @@ impl<'a, 'b, M: Module> FunctionTranslator<'a, 'b, M> {
                         (slot_addr, n)
                     };
 
+                    // A closure value is called by argument count, captures
+                    // included, so it must fit the dispatch trampoline.
+                    if let Some(arity) = template.max_native_arity(ncaptures)
+                        && arity > cljrs_ir::MAX_NATIVE_ARITY
+                    {
+                        return Err(CodegenError::Codegen(format!(
+                            "function {} needs {arity} native arguments ({ncaptures} captures \
+                             plus parameters); compiled code supports at most {}",
+                            template.name.as_deref().unwrap_or("<anon>"),
+                            cljrs_ir::MAX_NATIVE_ARITY
+                        )));
+                    }
+
                     let n_arities = template.arity_fn_names.len();
                     if n_arities == 1 && !template.is_variadic[0] {
                         // Single fixed arity — use rt_make_fn (simpler path).

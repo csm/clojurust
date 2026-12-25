@@ -3517,3 +3517,72 @@ fn aot_loop_and_call_temporaries_are_reclaimed() {
         "most temporaries should be freed:\n{report}"
     );
 }
+
+/// Issue #557: aliases resolve at compile time, in nested and mapped
+/// functions and in `#'` var refs.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_namespace_aliases_in_nested_fns() {
+    assert_output(
+        "nested_aliases",
+        r##"
+(ns nested.aliases (:require [clojure.string :as s]))
+(defn f [parts] (map (fn [x] (s/trimr x)) parts))
+(defn g [parts] (mapv (fn [x] ((fn [y] (s/trimr y)) x)) parts))
+(defn h [] (mapv (fn [_] #'s/trimr) [1]))
+(println (doall (f ["abc  "])) (g ["de  "]) ((first (h)) "fg  "))
+"##,
+        r#"(abc) [de] fg"#,
+    );
+}
+
+/// Issue #557: compiled functions and closures with many physical arguments
+/// (the rest list and captures count) work through every call route.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_many_argument_functions() {
+    assert_output(
+        "many_args",
+        r##"
+(defn f9 [p0 p1 p2 p3 p4 p5 p6 p7 p8] [p0 p1 p2 p3 p4 p5 p6 p7 p8])
+(defn f20 [p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19] (+ p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19))
+(defn r8 [p0 p1 p2 p3 p4 p5 p6 p7 & more] [p7 more])
+(defn make [n] (let [c0 (+ n 0) c1 (+ n 1) c2 (+ n 2) c3 (+ n 3) c4 (+ n 4) c5 (+ n 5) c6 (+ n 6) c7 (+ n 7) c8 (+ n 8) c9 (+ n 9) c10 (+ n 10) c11 (+ n 11) c12 (+ n 12) c13 (+ n 13) c14 (+ n 14) c15 (+ n 15) c16 (+ n 16) c17 (+ n 17) c18 (+ n 18) c19 (+ n 19)] (fn [p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 & more] [(+ c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19) p11 more])))
+(println (f9 1 2 3 4 5 6 7 8 9) (apply f9 [1 2 3 4 5 6 7 8 9]))
+(println (f20 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20) (apply f20 [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20]))
+(println (r8 1 2 3 4 5 6 7 8 9 10) (apply r8 [1 2 3 4 5 6 7 8]))
+(println ((make 100) 1 2 3 4 5 6 7 8 9 10 11 12 13))
+"##,
+        r#"[1 2 3 4 5 6 7 8 9] [1 2 3 4 5 6 7 8 9]
+210 210
+[8 (9 10)] [8 nil]
+[2190 12 (13)]"#,
+    );
+}
+
+/// A function too wide for compiled code is rejected when compiling rather
+/// than failing when the binary calls it.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_rejects_functions_wider_than_the_native_maximum() {
+    let _guard = AOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("too_wide.cljrs");
+    let bin = dir.path().join("too_wide_bin");
+    let params: String = (0..=cljrs_ir::MAX_NATIVE_ARITY)
+        .map(|i| format!("p{i} "))
+        .collect();
+    std::fs::write(&src, format!("(defn wide [{params}] p0)\n(println :ok)\n")).unwrap();
+    let error = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            cljrs_compiler::aot::compile_file(&src, &bin, &common::session(vec![]))
+                .err()
+                .map(|e| format!("{e:?}"))
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("compilation should fail");
+    assert!(error.contains("native arguments"), "{error}");
+}
