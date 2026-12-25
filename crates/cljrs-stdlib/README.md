@@ -123,6 +123,26 @@ replaces all occurrences and `replace-first` replaces only the first.
 `union`, `intersection`, `difference`, `subset?`, `superset?`,
 `select`, `map-invert`
 
+### clojure.test exception assertions
+
+`(is (thrown? C body...))` and `(is (thrown-with-msg? C re body...))` pass when
+the body throws something that `(catch C e ...)` would handle, and `is` returns
+the exception.  No throw is a failure.  An exception that `C` does not match is
+an error.  For `thrown-with-msg?`, a message that `re-find` rejects is a
+failure.  The classless `(thrown? (f))` accepts any exception.
+
+The runtime has no exception class hierarchy.  `Object`, `Exception`,
+`Throwable`, `Error`, `:default` and `ExceptionInfo` (with any package prefix)
+match every thrown value.  Every other name, including `RuntimeException`,
+`IllegalArgumentException` and `ArithmeticException`, matches nothing, so an
+assertion that names one reports an error.
+
+### clojure.data and clojure.spec.alpha notes
+
+`clojure.data/diff` keeps keys and indices whose value is nil, and compares
+arrays as sequential collections.  `(s/def k nil)` removes `k` from the spec
+registry.
+
 ### clojure.spec.alpha functions and macros
 
 A from-scratch, spec-compatible-in-spirit implementation of the core spec

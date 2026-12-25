@@ -1950,6 +1950,37 @@ pub fn register_experimental(globals: &Arc<GlobalEnv>, ns: &str) {
 // Bootstrap Clojure source defining higher-order functions.
 pub const BOOTSTRAP_SOURCE: &str = include_str!("bootstrap.cljrs");
 pub const CLOJURE_TEST_SOURCE: &str = include_str!("clojure_test.cljrs");
+
+/// Intern the native helpers that the embedded `clojure.test` sources call.
+/// Must run before either source is evaluated.
+pub fn register_clojure_test_natives(globals: &Arc<GlobalEnv>) {
+    const NAME: &str = "-catch-matches?";
+    let helper = NativeFn::new(NAME, Arity::Fixed(2), builtin_catch_matches_q);
+    globals.intern(
+        "clojure.test",
+        Arc::from(NAME),
+        Value::NativeFunction(GcPtr::new(helper)),
+    );
+}
+
+/// `(clojure.test/-catch-matches? class value)` — would `(catch class e …)`
+/// handle `value`? `thrown?` asks this rather than relying on a typed `catch`,
+/// so that every execution tier applies the one rule.
+fn builtin_catch_matches_q(args: &[Value]) -> ValueResult<Value> {
+    let class = match args[0].unwrap_meta() {
+        Value::Symbol(s) => s.get().full_name(),
+        Value::Keyword(k) => k.get().name.to_string(),
+        other => {
+            return Err(ValueError::WrongType {
+                expected: "class name",
+                got: other.type_name().to_string(),
+            });
+        }
+    };
+    Ok(Value::Bool(crate::interp::special::catch_type_matches(
+        &class, &args[1],
+    )))
+}
 // Clojure source for the experimental namespace (see `EXPERIMENTAL_NS`).
 pub const EXPERIMENTAL_SOURCE: &str = include_str!("experimental.cljrs");
 

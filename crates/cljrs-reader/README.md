@@ -38,8 +38,8 @@ Every distinct lexical form the reader can produce:
 | `Float(f64)` | `3.14`, `1e10`, `1.5e-3` | |
 | `BigDecimal(String)` | `3.14M` | raw text without trailing `M` |
 | `Ratio(String)` | `3/4`, `-1/2` | full text including `/` |
-| `Char(char)` | `\a`, `\newline`, `\u0041` | named chars and `\uXXXX` resolved |
-| `Str(String)` | `"hello\n"` | escape sequences fully processed |
+| `Char(char)` | `\a`, `\Ɣ`, `\newline`, `\u0041`, `\o33` | any single code point; named chars, `\uXXXX` and `\oNNN` (max `\o377`) resolved |
+| `Str(String)` | `"hello\n"`, `"\033"`, `"\uD83D\uDE00"` | escape sequences fully processed: 1–3 digit octal escapes (max `\377`, bounds as in Clojure's `LispReader`); a UTF-16 surrogate pair becomes one scalar value and a lone surrogate is an error |
 | `Symbol(String)` | `foo`, `ns/name`, `/`, `..`, `x#` | trailing `#` (auto-gensym) is part of the symbol |
 | `Keyword(String)` | `:foo`, `:ns/name` | leading `:` stripped |
 | `AutoKeyword(String)` | `::foo`, `::ns/alias` | leading `::` stripped |
@@ -51,7 +51,7 @@ Every distinct lexical form the reader can produce:
 | `Unquote` | `~` | |
 | `UnquoteSplice` | `~@` | |
 | `Deref` | `@` | |
-| `Meta` | `^` | |
+| `Meta` | `^`, `#^` | `#^` is the legacy spelling |
 | `HashFn` | `#(` | |
 | `HashSet` | `#{` | |
 | `HashVar` | `#'` | |
