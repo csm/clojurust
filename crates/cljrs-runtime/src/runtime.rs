@@ -229,6 +229,7 @@ impl RuntimeBuilder {
         }
 
         if self.eager_clojure_test {
+            builtins::register_clojure_test_natives(&globals);
             eval_embedded(&globals, builtins::CLOJURE_TEST_SOURCE, "<clojure.test>")?;
             globals.mark_loaded("clojure.test");
         }

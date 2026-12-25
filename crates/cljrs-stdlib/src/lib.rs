@@ -100,6 +100,7 @@ pub fn register(globals: &Arc<GlobalEnv>) {
     globals.register_builtin_source("clojure.template", CLOJURE_TEMPLATE_SRC);
 
     // clojure.test ─ pure Clojure, no native helpers.
+    cljrs_runtime::builtins::builtins::register_clojure_test_natives(globals);
     globals.register_builtin_source("clojure.test", CLOJURE_TEST_SRC);
 
     // clojure.rust.io and clojure.edn use std::fs, unavailable on wasm32.
@@ -436,6 +437,75 @@ mod tests {
     }
 
     // ── clojure.spec.alpha (M1: skeleton + predicate specs + and/or) ─────────
+
+    /// Evaluates `assertion` under fresh report counters and returns
+    /// `"[pass fail error]"` followed by the value of `value_expr`, where
+    /// `r` is bound to the result of the assertion.
+    fn assertion_outcome(env: &mut Env, assertion: &str, value_expr: &str) -> String {
+        let src = format!(
+            "(binding [t/*report-counters* {{:pass 0 :fail 0 :error 0}}]
+               (let [r {assertion}]
+                 (pr-str (mapv t/*report-counters* [:pass :fail :error]) {value_expr})))"
+        );
+        match run(&src, env).unwrap() {
+            Value::Str(s) => s.get().clone(),
+            other => panic!("expected a string, got {other}"),
+        }
+    }
+
+    #[test]
+    fn test_clojure_test_thrown_checks_class() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            run(
+                "(require '[clojure.test :as t :refer [is]])
+                 (defn boom [] (throw (ex-info \"kaboom 42\" {})))",
+                &mut env,
+            )
+            .unwrap();
+            let mut check = |assertion: &str, expected: &str| {
+                let got = assertion_outcome(&mut env, assertion, "(if r (or (ex-message r) r) r)");
+                assert_eq!(got, expected, "{assertion}");
+            };
+            let pass = "[1 0 0] \"kaboom 42\"";
+            let fail = "[0 1 0] false";
+            let error = "[0 0 1] false";
+
+            check("(is (thrown? Exception (boom)))", pass);
+            check("(is (thrown? Throwable (boom)))", pass);
+            check("(is (thrown? java.lang.Exception (boom)))", pass);
+            check("(is (thrown? clojure.lang.ExceptionInfo (boom)))", pass);
+            check("(is (thrown? :default (boom)))", pass);
+            check("(is (thrown? Exception 1 (boom)))", pass);
+            check("(is (thrown? Exception (boom)) \"msg\")", pass);
+            check("(is (thrown? Exception (+ 1 1)))", fail);
+            check("(is (thrown? Exception (+ 1 1)) \"msg\")", fail);
+            check("(is (thrown? Exception))", fail);
+            // A class `catch` does not match is an unexpected exception.
+            check("(is (thrown? IllegalArgumentException (boom)))", error);
+            check("(is (thrown? NoSuchClass (boom)))", error);
+            check("(is (thrown? NoSuchClass (+ 1 1)))", fail);
+            // The classless form of portability helpers such as `p/thrown?`.
+            check("(is (thrown? (boom)))", pass);
+            check("(is (thrown? (+ 1 1)))", fail);
+
+            check("(is (thrown-with-msg? Exception #\"m 4\" (boom)))", pass);
+            check(
+                "(is (thrown-with-msg? Exception #\"m 4\" 1 (boom)) \"msg\")",
+                pass,
+            );
+            check("(is (thrown-with-msg? Exception #\"nope\" (boom)))", fail);
+            check(
+                "(is (thrown-with-msg? Exception #\"nope\" (boom)) \"msg\")",
+                fail,
+            );
+            check("(is (thrown-with-msg? Exception #\"m 4\" (+ 1 1)))", fail);
+            check(
+                "(is (thrown-with-msg? IllegalArgumentException #\"m 4\" (boom)))",
+                error,
+            );
+        });
+    }
 
     /// Runs `body` on a thread with a 16MB stack (macro-heavy `spec` loading
     /// triggers eager IR lowering, which recurses deeply — see

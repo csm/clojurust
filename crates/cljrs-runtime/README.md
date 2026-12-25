@@ -794,6 +794,11 @@ name → fn dispatch table by `builtins::register_all(&globals, ns)`.
 `BOOTSTRAP_SOURCE` (`bootstrap.cljrs`) and `CLOJURE_TEST_SOURCE`
 (`clojure_test.cljrs`) are the embedded Clojure sources evaluated on top of it.
 
+`builtins::register_clojure_test_natives(globals: &Arc<GlobalEnv>)` interns
+`clojure.test/-catch-matches?`, which applies `interp::special::catch_type_matches`
+for `thrown?` and `thrown-with-msg?`.  Call it before evaluating either embedded
+`clojure.test` source (the builder and `cljrs-stdlib` both do).
+
 ```rust
 pub const EXPERIMENTAL_NS: &str;                                  // "cljrs.core.experimental"
 pub const EXPERIMENTAL_SOURCE: &str;                              // experimental.cljrs
