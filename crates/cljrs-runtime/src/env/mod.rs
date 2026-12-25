@@ -2,6 +2,7 @@
 #![allow(clippy::arc_with_non_send_sync)]
 
 pub mod apply;
+pub mod apply_seq;
 pub mod async_hook;
 pub mod callback;
 pub mod depth;

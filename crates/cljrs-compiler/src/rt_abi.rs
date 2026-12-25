@@ -2257,6 +2257,7 @@ pub unsafe extern "C" fn rt_make_fn(
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: None,
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
@@ -2334,52 +2335,37 @@ pub unsafe extern "C" fn rt_make_fn_variadic(
         Arc::from([])
     };
 
+    // The compiled function receives: captures + fixed_params + 1 (rest seq).
     let fn_addr = fn_ptr as usize;
-    // Compiled function receives: captures + fixed_params + 1 (rest list)
-    let total_compiled_params = ncaptures + fixed_count + 1;
+
+    // Entry point for arguments already shaped `(fixed…, rest)`.
+    let packed: cljrs_value::NativeFnFunc = {
+        let captured_values = captured_values.clone();
+        Arc::new(move |args: &[Value]| {
+            in_alloc_frame(|| call_with_captures(fn_addr, &captured_values, args))
+        })
+    };
 
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: Some(Arc::new(cljrs_value::CompiledShape {
+            max_fixed: None,
+            variadic: Some((fixed_count, packed.clone())),
+        })),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
         arity: cljrs_value::Arity::Variadic { min: fixed_count },
         func: Arc::new(move |args: &[Value]| {
-            in_alloc_frame(|| {
-                if args.len() < fixed_count {
-                    return Err(cljrs_value::ValueError::ArityError {
-                        name: "compiled-fn".to_string(),
-                        expected: format!("{fixed_count}+"),
-                        got: args.len(),
-                    });
-                }
-
-                let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_compiled_params);
-
-                // Add captured values
-                for cap in captured_values.iter() {
-                    all_ptrs.push(box_val(cap.clone()));
-                }
-
-                // Add fixed args
-                for arg in &args[..fixed_count] {
-                    all_ptrs.push(box_val(arg.clone()));
-                }
-
-                // Pack remaining args into a list for the rest parameter
-                let rest_args: Vec<Value> = args[fixed_count..].to_vec();
-                let rest_list = if rest_args.is_empty() {
-                    Value::Nil
-                } else {
-                    Value::List(GcPtr::new(PersistentList::from_iter(rest_args)))
-                };
-                all_ptrs.push(box_val(rest_list));
-
-                let result_ptr =
-                    unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_compiled_params) };
-                compiled_result(result_ptr)
-            })
+            if args.len() < fixed_count {
+                return Err(cljrs_value::ValueError::ArityError {
+                    name: "compiled-fn".to_string(),
+                    expected: format!("{fixed_count}+"),
+                    got: args.len(),
+                });
+            }
+            in_alloc_frame(|| packed(&pack_args(fixed_count, args)))
         }),
     };
 
@@ -2449,10 +2435,32 @@ pub unsafe extern "C" fn rt_make_fn_multi(
         cljrs_value::Arity::Variadic { min: min_params }
     };
 
+    let max_fixed = arity_table
+        .iter()
+        .filter(|(_, _, v)| !v)
+        .map(|(_, pc, _)| *pc)
+        .max();
+    // The variadic arity's entry point, taking `(fixed…, rest)`.
+    let variadic = arity_table
+        .iter()
+        .find(|(_, _, v)| *v)
+        .map(|&(fn_addr, fixed_count, _)| {
+            let captured_values = captured_values.clone();
+            let packed: cljrs_value::NativeFnFunc = Arc::new(move |args: &[Value]| {
+                in_alloc_frame(|| call_with_captures(fn_addr, &captured_values, args))
+            });
+            (fixed_count, packed)
+        });
+    let shape = cljrs_value::CompiledShape {
+        max_fixed,
+        variadic: variadic.clone(),
+    };
+
     let fn_name = name.clone();
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: Some(Arc::new(shape)),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name,
@@ -2463,42 +2471,14 @@ pub unsafe extern "C" fn rt_make_fn_multi(
                 // Try exact match on fixed arities first.
                 let matched = arity_table.iter().find(|(_, pc, v)| !v && *pc == argc);
                 if let Some(&(fn_addr, _pc, _v)) = matched {
-                    let total_params = ncaptures + argc;
-                    let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_params);
-                    for cap in captured_values.iter() {
-                        all_ptrs.push(box_val(cap.clone()));
-                    }
-                    for arg in args {
-                        all_ptrs.push(box_val(arg.clone()));
-                    }
-                    let result_ptr =
-                        unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_params) };
-                    return compiled_result(result_ptr);
+                    return call_with_captures(fn_addr, &captured_values, args);
                 }
 
                 // Try variadic arity (argc >= fixed_count).
-                let variadic_match = arity_table.iter().find(|(_, pc, v)| *v && argc >= *pc);
-                if let Some(&(fn_addr, fixed_count, _)) = variadic_match {
-                    // Compiled function receives: captures + fixed_params + 1 (rest list)
-                    let total_compiled = ncaptures + fixed_count + 1;
-                    let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_compiled);
-                    for cap in captured_values.iter() {
-                        all_ptrs.push(box_val(cap.clone()));
-                    }
-                    for arg in &args[..fixed_count] {
-                        all_ptrs.push(box_val(arg.clone()));
-                    }
-                    // Pack remaining args into a list
-                    let rest_args: Vec<Value> = args[fixed_count..].to_vec();
-                    let rest_list = if rest_args.is_empty() {
-                        Value::Nil
-                    } else {
-                        Value::List(GcPtr::new(PersistentList::from_iter(rest_args)))
-                    };
-                    all_ptrs.push(box_val(rest_list));
-                    let result_ptr =
-                        unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_compiled) };
-                    return compiled_result(result_ptr);
+                if let Some((fixed_count, packed)) = &variadic
+                    && argc >= *fixed_count
+                {
+                    return packed(&pack_args(*fixed_count, args));
                 }
 
                 // No matching arity found.
@@ -2520,6 +2500,34 @@ pub unsafe extern "C" fn rt_make_fn_multi(
     };
 
     box_val(Value::NativeFunction(GcPtr::new(native_fn)))
+}
+
+/// `args` as `(fixed…, rest)`: the arguments past `fixed_count` as a list, or
+/// nil.
+fn pack_args(fixed_count: usize, args: &[Value]) -> Vec<Value> {
+    let mut packed = args[..fixed_count].to_vec();
+    let rest = &args[fixed_count..];
+    packed.push(if rest.is_empty() {
+        Value::Nil
+    } else {
+        Value::List(GcPtr::new(PersistentList::from_iter(rest.to_vec())))
+    });
+    packed
+}
+
+/// Call the compiled function at `fn_addr` with its captures followed by `args`.
+fn call_with_captures(
+    fn_addr: usize,
+    captures: &[Value],
+    args: &[Value],
+) -> cljrs_value::ValueResult<Value> {
+    let ptrs: Vec<*const Value> = captures
+        .iter()
+        .chain(args)
+        .map(|value| box_val(value.clone()))
+        .collect();
+    let result_ptr = unsafe { rt_call_compiled(fn_addr, ptrs.as_ptr(), ptrs.len()) };
+    compiled_result(result_ptr)
 }
 
 /// Call a compiled function by passing arguments through a pointer array.
@@ -3324,15 +3332,11 @@ pub unsafe extern "C" fn rt_atom_swap(
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_apply(f: *const Value, arglist: *const Value) -> *const Value {
     let f = unsafe { val_ref(f) }.clone();
-    let arglist = unsafe { val_ref(arglist) };
+    let args = vec![unsafe { val_ref(arglist) }.clone()];
 
     let _root = cljrs_runtime::env::gc_roots::root_value(&f);
-    let args = match cljrs_runtime::builtins::builtins::value_to_seq(arglist) {
-        Ok(args) => args,
-        Err(error) => return signal_error(error),
-    };
 
-    match cljrs_runtime::env::callback::invoke(&f, args) {
+    match cljrs_runtime::env::callback::invoke_apply(&f, args) {
         Ok(result) => box_val(result),
         Err(error) => signal_error(error),
     }

@@ -1118,6 +1118,18 @@ pub struct NativeFn {
     /// [`NativeConsumingFn`]). Callers that own a rooted argument buffer use
     /// it in preference to `func`; `func` stays a borrowing equivalent.
     pub consuming_func: Option<NativeConsumingFn>,
+    /// Set when this callable is a compiled Clojure function, so that `apply`
+    /// can choose an arity without realizing the whole argument seq.
+    pub shape: Option<Arc<CompiledShape>>,
+}
+
+/// The arities of a compiled Clojure function.
+pub struct CompiledShape {
+    /// The widest fixed arity, if the function has one.
+    pub max_fixed: Option<usize>,
+    /// The variadic arity's required argument count, and an entry point taking
+    /// those arguments followed by the rest seq (or nil) as one value.
+    pub variadic: Option<(usize, NativeFnFunc)>,
 }
 
 impl NativeFn {
@@ -1128,6 +1140,7 @@ impl NativeFn {
             arity,
             blocking_func: None,
             consuming_func: None,
+            shape: None,
             captures: Default::default(),
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {
@@ -1150,6 +1163,7 @@ impl NativeFn {
             arity,
             blocking_func: None,
             consuming_func: None,
+            shape: None,
             captures: Default::default(),
             diagnostic_id: Default::default(),
             func: Arc::new(move |args| {

@@ -1,5 +1,6 @@
 //! Sequential and associative destructuring for `let*`, `fn*`, and `loop*`.
 
+use crate::builtins::builtins::{builtin_first, builtin_rest, builtin_seq};
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -40,7 +41,26 @@ pub fn bind_pattern(pattern: &Form, val: Value, env: &mut Env) -> EvalResult<()>
 /// [sym* (& rest)? (:as alias)?]
 /// ```
 pub fn bind_sequential(pattern: &[Form], val: &Value, env: &mut Env) -> EvalResult<()> {
-    let items = value_to_seq_vec(val).map_err(crate::env::error::value_error_to_eval_error)?;
+    // A seq may be infinite, so take only the positions the pattern names; the
+    // `&` binding then receives what is left of the seq itself.
+    let lazy = matches!(
+        val.unwrap_meta(),
+        Value::Cons(_) | Value::ChunkedCons(_) | Value::LazySeq(_)
+    );
+    // A compiled thunk calls back through the eval context.
+    let _context = lazy.then(|| crate::env::callback::scoped_eval_context(env));
+    let (items, remaining) = if lazy {
+        let has_rest = pattern
+            .iter()
+            .any(|p| matches!(&p.kind, FormKind::Symbol(s) if s == "&"));
+        split_seq(val, positional_count(pattern), has_rest)
+    } else {
+        value_to_seq_vec(val).map(|items| (items, None))
+    }
+    .map_err(crate::env::error::value_error_to_eval_error)?;
+    // Binding one position can run code (an `:or` default) and collect.
+    let _items_root = crate::env::gc_roots::root_values(&items);
+    let _remaining_root = remaining.as_ref().map(crate::env::gc_roots::root_value);
     let mut idx = 0usize;
     let mut i = 0usize;
 
@@ -53,7 +73,9 @@ pub fn bind_sequential(pattern: &[Form], val: &Value, env: &mut Env) -> EvalResu
             let rest_pat = pattern
                 .get(i)
                 .ok_or_else(|| EvalError::Runtime("& in destructuring requires a name".into()))?;
-            let rest_list = if idx < items.len() {
+            let rest_list = if let Some(remaining) = &remaining {
+                remaining.clone()
+            } else if idx < items.len() {
                 let rest_vals: Vec<Value> = items[idx..].to_vec();
                 Value::List(GcPtr::new(PersistentList::from_iter(rest_vals)))
             } else {
@@ -95,6 +117,41 @@ pub fn bind_sequential(pattern: &[Form], val: &Value, env: &mut Env) -> EvalResu
     }
 
     Ok(())
+}
+
+/// How many positions precede `&` or `:as` in a sequential pattern.
+fn positional_count(pattern: &[Form]) -> usize {
+    pattern
+        .iter()
+        .take_while(|p| {
+            !matches!(&p.kind, FormKind::Symbol(s) if s == "&")
+                && !matches!(&p.kind, FormKind::Keyword(k) if k == "as")
+        })
+        .count()
+}
+
+/// The first `n` elements of the seq `val` (fewer if it ends), and, when
+/// `with_rest`, the seq of what follows them, or nil. Without it no element
+/// past the `n`th is realized.
+fn split_seq(val: &Value, n: usize, with_rest: bool) -> ValueResult<(Vec<Value>, Option<Value>)> {
+    let _root = crate::env::gc_roots::root_value(val);
+    let mut items: Vec<Value> = Vec::new();
+    let mut current = val.clone();
+    loop {
+        if items.len() == n && !with_rest {
+            return Ok((items, None));
+        }
+        let seq = {
+            let _items_root = crate::env::gc_roots::root_values(&items);
+            let _current_root = crate::env::gc_roots::root_value(&current);
+            builtin_seq(std::slice::from_ref(&current))?
+        };
+        if items.len() == n || matches!(seq, Value::Nil) {
+            return Ok((items, Some(seq)));
+        }
+        items.push(builtin_first(std::slice::from_ref(&seq))?);
+        current = builtin_rest(std::slice::from_ref(&seq))?;
+    }
 }
 
 /// Convert a seqable Value to its elements, propagating lazy realization errors.

@@ -332,6 +332,11 @@ escaping too; otherwise it could be region-promoted and freed while the
 interior pointer is still live (use-after-free).  `Get` is exempt: its
 bridge clones the value out, so its result does not alias the source.
 
+### `apply` retains its argument seq
+
+Every argument of `KnownFn::Apply` escapes: the callee receives the argument seq
+itself as its rest parameter, and can keep any part of it.
+
 ### Region allocation
 
 `RegionAllocKind`: `Vector`, `Map`, `Set`, `List`, `Cons`

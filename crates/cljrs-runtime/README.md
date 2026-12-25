@@ -53,6 +53,8 @@ src/
     error.rs            — EvalError / EvalResult and conversion helpers
     apply.rs            — apply_value: callee dispatch (fns, keywords, maps, sets,
                           vars, protocols, multimethods) and async dispatch
+    apply_seq.rs        — `(apply f … tail)` for every tier, realizing only as
+                          much of `tail` as choosing an arity needs
     callback.rs         — thread-local eval context for Rust→Clojure callbacks
     dynamics.rs         — dynamic var binding frames (binding, with-bindings*)
     gas.rs              — cooperative execution-credit metering
@@ -417,6 +419,8 @@ pub fn call_cljrs_fn(&self, f: &CljxFn, args: &[Value], env: &mut Env) -> EvalRe
 /// `recur`) is collectable. Only the tree walker takes ownership; compiled
 /// tiers borrow it while it is rooted. `Env::call_cljrs_fn_owned` forwards here.
 pub fn call_cljrs_fn_owned(&self, f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult;
+/// Enter the variadic arity with `(fixed…, rest)`; `rest` is bound unrealized.
+pub fn call_cljrs_fn_packed(&self, f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult;
 pub fn on_fn_defined(&self, f: &CljxFn, env: &mut Env);
 
 /// The namespace a qualified symbol's `ns` part names: a `:require … :as`
@@ -731,6 +735,30 @@ namespaces) **and** the values in `GlobalEnv::version_cache`, so versioned
 values that exist only in the cache (native HEAD fallbacks) survive
 collection.
 
+### `apply_seq` submodule
+
+`apply_to_seq(callee, args, env) -> EvalResult` is `(apply callee a b tail)`,
+with `args` = `[a, b, tail]`. The tree walker, the IR interpreter, first-class
+`apply` and compiled code (`callback::invoke_apply`) all use it. `tail` may be
+infinite:
+
+| Callee | Elements realized (prefix included) |
+|---|---|
+| Clojure fn or closure, any tier | at most `n + 1`, where `n` is the larger of the variadic arity's required count and the widest fixed arity; the variadic arity receives the seq itself as its rest parameter |
+| Keyword, map, set, vector | at most 3 (more than 2 is an arity error) |
+| Native fn with `Arity::Fixed(n)` | at most `n + 1` |
+| `clojure.core/concat` with a lazy `tail` | 3, then as the result is consumed |
+| `clojure.core` `=`, `==`, `<`, `>`, `<=`, `>=` with a lazy `tail` | up to the first adjacent pair that fails |
+| Protocol fn | 1 for dispatch, then as for the implementation |
+| Multimethod | as for the dispatch fn and then the method |
+| Other variadic natives, and variadic `^:async` fns | all (they take a flat argument slice) |
+
+A variadic arity is entered with **packed** arguments `(fixed…, rest)`, through
+`GlobalEnv::call_cljrs_fn_packed` (and `tiered::apply::call_cljrs_fn_packed`,
+`interp::apply::call_cljrs_fn_packed`, `env::depth::call_cljrs_fn_packed`), or
+`NativeFn::shape` for a compiled closure. `recur` into a variadic arity supplies
+the same shape, so it does not realize the rest seq either.
+
 ### `apply` submodule
 
 `apply_value` applies an evaluated callee to evaluated args (functions,
@@ -782,6 +810,7 @@ Thread-local eval context for Rust→Clojure callbacks (`invoke`, `with_eval_con
 - `install_eval_context_guard(globals, ns) -> EvalContextGuard` — like `install_eval_context`, but pops on drop (including unwind); used by the JIT-native dispatch seam
 - `current_is_async() -> bool` — whether the innermost context is inside an `^:async` body
 - `invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — call a Clojure-callable value through the innermost context. Honors `^:async` dispatch (via `apply::dispatch_if_async`) so a native/compiled caller of an `^:async` fn gets a `Value::Future`, not a synchronously-run body. The result (or thrown value) is re-rooted in the caller's allocation frame (`cljrs_gc::retain_in_alloc_frame`), so native code may buffer results in Rust storage across later callbacks and collections (e.g. `sort-by` keys)
+- `invoke_apply(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — `invoke` for `apply`: the last of `args` is the seq of remaining arguments (see `apply_seq`)
 - `invoke_owned(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — like `invoke`, but the call runs in its own allocation frame and nothing it allocated stays rooted afterwards; the caller must store the result in rooted storage before its next GC-capable operation. Used by `reduce`'s fold so per-step accumulators are not pinned until the fold returns
 - `with_eval_context(f)` — run a closure with a temporary `Env` built from the innermost context
 - `eval_error_to_value_error(error: EvalError) -> ValueError` — preserve thrown values and resource errors; confirm memory faults for compiled entry points
@@ -1253,7 +1282,13 @@ Each handler evaluates its key expressions under the correct allocation context:
 ```rust
 pub fn bind_fn_params(arity: &CljxFnArity, args: &[Value], env: &mut Env) -> EvalResult<()>;
 pub fn bind_fn_params_positional(arity: &CljxFnArity, args: &[Value], env: &mut Env) -> EvalResult<()>;
+/// `bind_fn_params` for `args` already shaped `(fixed…, rest)` when `packed`.
+pub fn bind_fn_params_packed(arity: &CljxFnArity, args: &[Value], packed: bool, env: &mut Env) -> EvalResult<()>;
 ```
+
+Sequential destructuring of a seq (`Cons`, chunked or lazy) takes only the
+positions the pattern names, and `&` binds the seq that remains, so it works on
+infinite input.
 
 Both bind an arity's positional params and its rest list into the current frame.
 `bind_fn_params` additionally expands the arity's destructuring patterns, and is

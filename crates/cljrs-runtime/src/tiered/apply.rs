@@ -6,7 +6,7 @@ use crate::env::env::Env;
 use crate::env::error::EvalResult;
 use crate::interp::apply::select_arity;
 use cljrs_gc::GcPtr;
-use cljrs_value::{CljxFn, PersistentList, Value};
+use cljrs_value::{CljxFn, Value};
 
 static EAGER_LOWER_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -39,7 +39,7 @@ pub(crate) fn eager_lower_enabled() -> bool {
 }
 
 pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalResult {
-    match try_compiled(f, Cow::Borrowed(args), caller_env) {
+    match try_compiled(f, Cow::Borrowed(args), false, caller_env) {
         Ok(result) => result,
         Err(args) => crate::interp::apply::call_cljrs_fn(f, &args, caller_env),
     }
@@ -49,9 +49,18 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
 /// The tree walker and cached IR interpreter can release argument roots
 /// after importing them into their own frames.
 pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
-    match try_compiled(f, Cow::Owned(args), caller_env) {
+    match try_compiled(f, Cow::Owned(args), false, caller_env) {
         Ok(result) => result,
         Err(args) => crate::interp::apply::call_cljrs_fn_owned(f, args.into_owned(), caller_env),
+    }
+}
+
+/// Call `f`'s variadic arity with `args` as `(fixed…, rest)`: every tier binds
+/// the last value as the rest parameter without realizing it.
+pub fn call_cljrs_fn_packed(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
+    match try_compiled(f, Cow::Owned(args), true, caller_env) {
+        Ok(result) => result,
+        Err(args) => crate::interp::apply::call_cljrs_fn_packed(f, args.into_owned(), caller_env),
     }
 }
 
@@ -59,10 +68,16 @@ pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -
 fn try_compiled<'a>(
     f: &CljxFn,
     args: Cow<'a, [Value]>,
+    packed: bool,
     caller_env: &mut Env,
 ) -> Result<EvalResult, Cow<'a, [Value]>> {
     let args_root = crate::env::gc_roots::root_values(&args);
-    let arity = match select_arity(f, args.len()) {
+    let selected = if packed {
+        crate::interp::apply::variadic_arity(f)
+    } else {
+        select_arity(f, args.len())
+    };
+    let arity = match selected {
         Ok(arity) => arity,
         Err(e) => return Ok(Err(e)),
     };
@@ -76,7 +91,9 @@ fn try_compiled<'a>(
         if caller_env.globals.tier_state().jit_enabled()
             && let Some((fn_ptr, epoch)) = caller_env.globals.jit().get_native_fn(arity_id)
         {
-            return Ok(call_jit_native(f, fn_ptr, epoch, arity, &args, caller_env));
+            return Ok(call_jit_native(
+                f, fn_ptr, epoch, arity, &args, packed, caller_env,
+            ));
         }
 
         // 2. IR interpreter (also bumps invocation counter).
@@ -88,6 +105,7 @@ fn try_compiled<'a>(
                     arity,
                     &ir,
                     args,
+                    packed,
                     caller_env,
                     liveness.as_deref(),
                 ));
@@ -97,6 +115,7 @@ fn try_compiled<'a>(
                 arity,
                 &ir,
                 Cow::Borrowed(&args),
+                packed,
                 caller_env,
                 None,
             ));
@@ -348,6 +367,7 @@ fn execute_ir(
     arity: &cljrs_value::CljxFnArity,
     ir_func: &cljrs_ir::IrFunction,
     args: Cow<'_, [Value]>,
+    packed: bool,
     caller_env: &mut Env,
     liveness: Option<&cljrs_ir::liveness::Liveness>,
 ) -> EvalResult {
@@ -382,21 +402,15 @@ fn execute_ir(
     // env would evaluate every `:or` default a second time (destructuring
     // defaults are eager, so a side-effecting one would fire twice per call).
     if liveness.is_none() {
-        crate::interp::apply::bind_fn_params_positional(arity, &args, &mut env)?;
+        crate::interp::apply::bind_fn_params_positional_packed(arity, &args, packed, &mut env)?;
     }
 
     // Build IR args: positional params map 1:1, but the rest param (if any)
     // must receive a list of the remaining args, not individual values.
-    let ir_args = if arity.rest_param.is_some() {
-        let n = arity.params.len();
-        let mut ir_args = args[..n.min(args.len())].to_vec();
-        let rest_items: Vec<Value> = args[n.min(args.len())..].to_vec();
-        let rest_val = if rest_items.is_empty() {
-            Value::Nil
-        } else {
-            Value::List(GcPtr::new(PersistentList::from_iter(rest_items)))
-        };
-        ir_args.push(rest_val);
+    let ir_args = if arity.rest_param.is_some() && !packed {
+        let n = arity.params.len().min(args.len());
+        let mut ir_args = args[..n].to_vec();
+        ir_args.push(crate::interp::apply::pack_rest(&args[n..]));
         drop(args_root);
         drop(args);
         ir_args
@@ -459,6 +473,7 @@ fn call_jit_native(
     epoch: u64,
     arity: &cljrs_value::CljxFnArity,
     args: &[Value],
+    packed: bool,
     caller_env: &mut Env,
 ) -> EvalResult {
     // Register this native frame's code epoch so code unloading cannot free the
@@ -482,17 +497,10 @@ fn call_jit_native(
     // Build the argument list the native code expects.  Fixed arities pass args
     // through unchanged; variadic arities pack the trailing args into the rest
     // list so the native arg count matches the compiled signature.
-    let call_args: Vec<Value> = if arity.rest_param.is_some() {
-        let n = arity.params.len();
-        let split = n.min(args.len());
+    let call_args: Vec<Value> = if arity.rest_param.is_some() && !packed {
+        let split = arity.params.len().min(args.len());
         let mut v = args[..split].to_vec();
-        let rest_items = &args[split..];
-        let rest_val = if rest_items.is_empty() {
-            Value::Nil
-        } else {
-            Value::List(GcPtr::new(PersistentList::from_iter(rest_items.to_vec())))
-        };
-        v.push(rest_val);
+        v.push(crate::interp::apply::pack_rest(&args[split..]));
         v
     } else {
         args.to_vec()
@@ -531,9 +539,13 @@ fn call_jit_native(
                 arity,
                 &ir,
                 Cow::Borrowed(args),
+                packed,
                 caller_env,
                 liveness.as_deref(),
             );
+        }
+        if packed {
+            return crate::interp::apply::call_cljrs_fn_packed(f, args.to_vec(), caller_env);
         }
         return crate::interp::apply::call_cljrs_fn(f, args, caller_env);
     }

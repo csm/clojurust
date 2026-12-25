@@ -162,6 +162,24 @@ pub fn invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value> {
     result
 }
 
+/// [`invoke`] for `(apply f … tail)`: the last of `args` is the seq of the
+/// remaining arguments, realized only as far as `f` needs
+/// (see [`crate::env::apply_seq`]).
+pub fn invoke_apply(f: &Value, args: Vec<Value>) -> ValueResult<Value> {
+    let (globals, ns) = capture_eval_context()
+        .ok_or_else(|| ValueError::Other("invoke called outside eval context".into()))?;
+    let mut env = Env::new(globals, &ns);
+    let result = crate::interp::eval::with_read_scope(|| {
+        crate::env::apply_seq::apply_to_seq(f, args, &mut env)
+    })
+    .map_err(eval_error_to_value_error);
+    match &result {
+        Ok(value) | Err(ValueError::Thrown(value)) => cljrs_gc::retain_in_alloc_frame(value),
+        Err(_) => {}
+    }
+    result
+}
+
 /// Call `f` with `args`, transferring the arguments and releasing every
 /// allocation root the call leaves behind.
 ///

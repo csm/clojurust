@@ -937,6 +937,26 @@ impl GlobalEnv {
         }
     }
 
+    /// Call `func`'s variadic arity with `args` already in its compiled
+    /// shape, `(fixed…, rest)`: `rest` is bound as the rest parameter as it
+    /// is, so a lazy seq stays unrealized.
+    pub fn call_cljrs_fn_packed(
+        &self,
+        func: &CljxFn,
+        args: Vec<Value>,
+        env: &mut Env,
+    ) -> EvalResult {
+        match self.execution_mode {
+            ExecutionMode::TreeWalk => crate::interp::apply::call_cljrs_fn_packed(func, args, env),
+            ExecutionMode::Tiered | ExecutionMode::TieredNoJit => {
+                crate::tiered::apply::call_cljrs_fn_packed(func, args, env)
+            }
+            ExecutionMode::NoGcTransaction => {
+                crate::env::depth::call_cljrs_fn_packed(func, args, env)
+            }
+        }
+    }
+
     /// Notify the active tier that a new `fn*` was defined.
     ///
     /// In a tiered runtime with IR enabled this eagerly lowers the function
