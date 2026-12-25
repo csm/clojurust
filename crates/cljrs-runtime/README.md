@@ -1756,8 +1756,14 @@ pub fn deopt_limit() -> u32;                                 // CLJRS_JIT_DEOPT_
 pub fn push_jit_frame(epoch) -> JitFrameGuard;   // mark a native frame live for its call
 pub fn current_jit_epoch() -> Option<u64>;       // innermost native frame's epoch (closure-escape pinning)
 pub fn live_epochs() -> HashSet<u64>;            // epochs with a live frame (call at STW only)
-pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;
+pub use cljrs_ir::MAX_NATIVE_ARITY;              // 64
+pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;  // panics above MAX_NATIVE_ARITY
 ```
+
+`dispatch_jit_call` is the only entry into compiled code by argument count
+(direct calls, OSR entries, compiled closures).  `record_call` never enqueues
+a function whose `max_dispatch_arity()` exceeds `MAX_NATIVE_ARITY`, so it
+stays at Tier 1.
 
 Frame tracking is per *thread*, not per runtime: one thread can hold native
 frames from several runtimes, and reclamation asks whether any thread is

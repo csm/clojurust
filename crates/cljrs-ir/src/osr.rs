@@ -55,10 +55,9 @@ use std::sync::Arc;
 
 use crate::{Block, BlockId, Inst, IrFunction, RegionAllocKind, Terminator, VarId};
 
-/// Hard cap on OSR-function parameters: the dispatch shim
-/// (`cljrs_runtime::tiered::jit_state::dispatch_jit_call`) supports at most 8 native
-/// arguments.
-pub const MAX_OSR_PARAMS: usize = 8;
+/// Hard cap on OSR-function parameters (one per live-in value): the dispatch
+/// shim's limit.
+pub const MAX_OSR_PARAMS: usize = crate::MAX_NATIVE_ARITY;
 
 /// An OSR-entry variant of a function, ready for JIT compilation.
 pub struct OsrFunction {
@@ -521,26 +520,32 @@ mod tests {
         assert!(body.insts.iter().any(|i| matches!(i, Inst::RegionEnd(_))));
     }
 
-    #[test]
-    fn too_many_live_ins_decline() {
-        // A self-looping header with 9 φs blows the 8-arg dispatch limit.
+    /// A self-looping header with `n` φs, so `n` live-in values.
+    fn wide_loop_fn(n: u32) -> IrFunction {
         let mut f = IrFunction::new(Some(Arc::from("wide")), None);
-        let phis = (0..9u32)
-            .map(|i| Inst::Phi(VarId(i), vec![(BlockId(0), VarId(i + 16))]))
-            .collect();
-        f.next_var = 32;
+        f.next_var = 2 * n;
         f.next_block = 1;
         f.blocks = vec![Block {
             id: BlockId(0),
-            phis,
-            insts: (0..9u32)
-                .map(|i| Inst::Const(VarId(i + 16), Const::Long(0)))
+            phis: (0..n)
+                .map(|i| Inst::Phi(VarId(i), vec![(BlockId(0), VarId(i + n))]))
+                .collect(),
+            insts: (0..n)
+                .map(|i| Inst::Const(VarId(i + n), Const::Long(0)))
                 .collect(),
             terminator: Terminator::RecurJump {
                 target: BlockId(0),
-                args: (16..25).map(VarId).collect(),
+                args: (n..2 * n).map(VarId).collect(),
             },
         }];
-        assert!(build_osr_function(&f, BlockId(0)).is_err());
+        f
+    }
+
+    #[test]
+    fn too_many_live_ins_decline() {
+        let max = MAX_OSR_PARAMS as u32;
+        let osr = build_osr_function(&wide_loop_fn(max), BlockId(0)).unwrap();
+        assert_eq!(osr.live_ins.len(), MAX_OSR_PARAMS);
+        assert!(build_osr_function(&wide_loop_fn(max + 1), BlockId(0)).is_err());
     }
 }

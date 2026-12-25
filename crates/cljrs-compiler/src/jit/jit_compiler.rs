@@ -65,6 +65,14 @@ pub(crate) fn compile_jit(
     ir_func: &IrFunction,
     specs: &[Repr],
 ) -> Result<CompiledFn, String> {
+    let arity = ir_func.max_dispatch_arity();
+    if arity > cljrs_ir::MAX_NATIVE_ARITY {
+        return Err(format!(
+            "native arity {arity} exceeds {}",
+            cljrs_ir::MAX_NATIVE_ARITY
+        ));
+    }
+
     let builder = new_jit_builder()?;
 
     let jit_module = JITModule::new(builder);

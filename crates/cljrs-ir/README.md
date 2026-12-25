@@ -138,7 +138,22 @@ impl IrFunction {
     pub fn takes_region_param(&self) -> bool;
     /// Compiled-signature param count: params.len() + the hidden region param.
     pub fn abi_param_count(&self) -> usize;
+    /// Widest signature the runtime would call by argument count if this
+    /// function were compiled: max(params.len(), max_closure_arity()).
+    pub fn max_dispatch_arity(&self) -> usize;
+    /// Widest captures + params + rest of any closure created here or in a
+    /// subfunction.
+    pub fn max_closure_arity(&self) -> usize;
 }
+
+impl ClosureTemplate {
+    /// Widest captures + params + rest over the closure's arities.
+    pub fn max_native_arity(&self, ncaptures: usize) -> Option<usize>;
+}
+
+/// The most physical arguments native code can be called with by argument
+/// count.  Wider functions stay on the IR tier; AOT rejects them.
+pub const MAX_NATIVE_ARITY: usize = 64;
 
 pub struct Block {
     pub id: BlockId,
@@ -503,8 +518,8 @@ escape-analysis results without re-implementing the use-chain walk.
 ### OSR-entry construction (`osr` module, Phase 10.4)
 
 ```rust
-/// Cap on OSR parameters (the JIT dispatch shim supports 8 native args).
-pub const MAX_OSR_PARAMS: usize = 8;
+/// Cap on OSR parameters (one per live-in value): `MAX_NATIVE_ARITY`.
+pub const MAX_OSR_PARAMS: usize = MAX_NATIVE_ARITY;
 
 pub struct OsrFunction {
     /// Entry block jumps to the loop header; loop state arrives as params.
