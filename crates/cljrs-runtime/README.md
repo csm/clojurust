@@ -1141,6 +1141,9 @@ and user-defined `CljxFn` application with the recur trampoline.  `site` is the
 whole call `Form` when it is a stable AST node; a macro call's expansion is
 memoized on it (`cljrs_reader::ExpansionCache`), keyed by macro identity and
 current namespace, so re-evaluating the site does not re-run the macro.
+While a macro function runs, `*ns*` is the namespace of the code being
+expanded, not that of whoever called the enclosing function, so `resolve` in a
+macro sees the aliases and refers of the call site.
 
 ### `eval_body(forms, env) -> EvalResult`
 
