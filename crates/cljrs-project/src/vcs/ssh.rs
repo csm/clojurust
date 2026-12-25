@@ -7,7 +7,8 @@
 //! normal fetch logic drives the transfer.
 //!
 //! * **Host keys** are verified against the user's `~/.ssh/known_hosts`.
-//! * **Authentication** is via a running ssh-agent (`$SSH_AUTH_SOCK`).
+//! * **Authentication** is via a running ssh-agent (`$SSH_AUTH_SOCK`; on Windows
+//!   a named pipe, defaulting to the OpenSSH agent's).
 //!
 //! russh is async; gitoxide runs in blocking mode here. The SSH connection runs
 //! on a dedicated multi-threaded Tokio runtime, and the exec channel is exposed
@@ -134,17 +135,39 @@ async fn open_upload_pack(
     Ok((handle, channel.into_stream()))
 }
 
+/// Connect to the ssh-agent socket named by `$SSH_AUTH_SOCK`.
+#[cfg(unix)]
+async fn connect_agent() -> VcsResult<AgentClient<tokio::net::UnixStream>> {
+    AgentClient::connect_env().await.map_err(|e| {
+        VcsError::Git(format!(
+            "could not connect to ssh-agent ({e}); is SSH_AUTH_SOCK set?"
+        ))
+    })
+}
+
+/// Connect to the ssh-agent named pipe: `$SSH_AUTH_SOCK` if set, else the
+/// fixed pipe of the OpenSSH agent service, as Windows' own `ssh` does.
+#[cfg(windows)]
+async fn connect_agent() -> VcsResult<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>>
+{
+    let pipe = std::env::var_os("SSH_AUTH_SOCK")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
+    AgentClient::connect_named_pipe(&pipe).await.map_err(|e| {
+        VcsError::Git(format!(
+            "could not connect to ssh-agent at {} ({e}); is the ssh-agent service running?",
+            pipe.to_string_lossy()
+        ))
+    })
+}
+
 /// Authenticate `handle` as `user` by trying each ssh-agent identity in turn.
 async fn authenticate_with_agent(
     handle: &mut client::Handle<KnownHostsHandler>,
     user: &str,
     host: &str,
 ) -> VcsResult<()> {
-    let mut agent = AgentClient::connect_env().await.map_err(|e| {
-        VcsError::Git(format!(
-            "could not connect to ssh-agent ({e}); is SSH_AUTH_SOCK set?"
-        ))
-    })?;
+    let mut agent = connect_agent().await?;
     let identities = agent
         .request_identities()
         .await
