@@ -459,6 +459,8 @@ pub fn set_refer_clojure_filter(
 /// the automatic core refer.  The IR lowerer must not inline these as core
 /// builtins — see `tiered::lower::core_shadows_for` and issue #337.
 pub fn core_shadowed_names(&self, ns_name: &str) -> HashSet<Arc<str>>;
+/// The `alias -> namespace` table of `ns_name` (empty if it does not exist).
+pub fn ns_aliases(&self, ns_name: &str) -> Vec<(Arc<str>, Arc<str>)>;
 ```
 
 `:exclude` stays permissive where `:only`/`:rename` are validated: it is
@@ -1493,7 +1495,8 @@ pub mod lower {
     /// call-position core check (issue #337).  Reads the namespace tables, so
     /// it must be sampled on the mutator thread — `lower_arity` does it for
     /// its callers, and `tiered::apply` does it before enqueueing a background
-    /// lowering request.
+    /// lowering request.  Also snapshots `ns`'s aliases, which lowering
+    /// resolves to real namespaces (issue #557).
     pub fn core_shadows_for(globals: &GlobalEnv, ns: &str) -> CoreShadows;
 }
 

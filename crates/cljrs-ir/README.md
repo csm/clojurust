@@ -75,7 +75,7 @@ src/
                   evaluator and async evaluator, and by the AOT driver
     known.rs    — symbol → KnownFn resolution, the `clojure.core` qualifier
                   check (core_name) and CoreShadows (what the lowering
-                  namespace binds instead of core)
+                  namespace binds instead of core, and its aliases)
     optimize.rs — region-allocation promotion; dominator/post-dominator CFG analysis
     regionalize.rs — stage-4 cross-function region promotion: clones callees
                      whose `Returns` allocs are NoEscape at a call site, wraps
@@ -347,6 +347,11 @@ impl CoreShadows {
     pub fn new(names: impl IntoIterator<Item = Arc<str>>) -> Self;
     pub fn contains(&self, name: &str) -> bool;
     pub fn union(&self, extra: impl IntoIterator<Item = Arc<str>>) -> Self;
+    /// Attach the lowering namespace's alias table.  `alias/name` symbols are
+    /// lowered to the namespace the alias stands for, because compiled code
+    /// runs under its caller's namespace and cannot resolve them later.
+    pub fn with_aliases(self, aliases: impl IntoIterator<Item = (Arc<str>, Arc<str>)>) -> Self;
+    pub fn resolve_alias(&self, alias: &str) -> Option<&Arc<str>>;
 }
 
 /// Lower with a namespace's shadows supplied.  The other entry points lower

@@ -2874,6 +2874,19 @@ pub unsafe extern "C" fn rt_load_global(
         if let Some(val) = globals.lookup_in_ns(&current_ns, &format!("{ns}/{name}")) {
             return box_or_intern_val(val);
         }
+        // JVM class names resolve to themselves, as on the other tiers.
+        if cljrs_runtime::interp::eval::is_jvm_class_name(name) {
+            return box_val(Value::symbol(cljrs_value::Symbol::simple(name)));
+        }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        let problem = if globals.lookup_var_in_ns(&resolved, name).is_some() {
+            "unbound var"
+        } else {
+            "var not found"
+        };
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "{problem} {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }
@@ -2970,6 +2983,10 @@ pub unsafe extern "C" fn rt_load_var(
         {
             return box_val(Value::Var(var));
         }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "var not found {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }

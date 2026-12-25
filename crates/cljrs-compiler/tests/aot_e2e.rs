@@ -3517,3 +3517,21 @@ fn aot_loop_and_call_temporaries_are_reclaimed() {
         "most temporaries should be freed:\n{report}"
     );
 }
+
+/// Issue #557: aliases resolve at compile time, in nested and mapped
+/// functions and in `#'` var refs.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_namespace_aliases_in_nested_fns() {
+    assert_output(
+        "nested_aliases",
+        r##"
+(ns nested.aliases (:require [clojure.string :as s]))
+(defn f [parts] (map (fn [x] (s/trimr x)) parts))
+(defn g [parts] (mapv (fn [x] ((fn [y] (s/trimr y)) x)) parts))
+(defn h [] (mapv (fn [_] #'s/trimr) [1]))
+(println (doall (f ["abc  "])) (g ["de  "]) ((first (h)) "fg  "))
+"##,
+        r#"(abc) [de] fg"#,
+    );
+}

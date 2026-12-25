@@ -54,12 +54,13 @@ pub fn seed_reprs_from_hints(param_hints: &[Option<TypeHint>]) -> Vec<Repr> {
 }
 
 /// What `ns` binds that `clojure.core` also publishes, for the lowerer's
-/// call-position core check (see [`cljrs_ir::lower::CoreShadows`]).
+/// call-position core check, plus `ns`'s alias table, so qualified names are
+/// lowered against real namespaces (see [`cljrs_ir::lower::CoreShadows`]).
 ///
 /// Must be sampled on the mutator thread: it reads the namespace tables, which
 /// the background lowering worker may not touch.
 pub fn core_shadows_for(globals: &GlobalEnv, ns: &str) -> CoreShadows {
-    CoreShadows::new(globals.core_shadowed_names(ns))
+    CoreShadows::new(globals.core_shadowed_names(ns)).with_aliases(globals.ns_aliases(ns))
 }
 
 // ── Error type ──────────────────────────────────────────────────────────────

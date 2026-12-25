@@ -326,6 +326,19 @@ impl GlobalEnv {
         self.gc_config.read().unwrap().clone()
     }
 
+    /// The `alias -> namespace` table of `ns_name` (empty if it does not exist).
+    pub fn ns_aliases(&self, ns_name: &str) -> Vec<(Arc<str>, Arc<str>)> {
+        let map = self.namespaces.read().unwrap();
+        let Some(ns) = map.get(ns_name) else {
+            return Vec::new();
+        };
+        let aliases = ns.get().aliases.lock().unwrap();
+        aliases
+            .iter()
+            .map(|(a, n)| (a.clone(), n.clone()))
+            .collect()
+    }
+
     /// Resolve a short alias to a full namespace name in `current_ns`.
     pub fn resolve_alias(&self, current_ns: &str, alias: &str) -> Option<Arc<str>> {
         let map = self.namespaces.read().unwrap();
