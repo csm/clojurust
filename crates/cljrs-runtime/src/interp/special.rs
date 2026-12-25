@@ -2458,6 +2458,8 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
     // Register protocol/interface method impls, with the fields in scope in
     // each body — same machinery as defrecord/reify. Mutable fields read
     // through the live cell and are writable with `set!`.
+    env.globals
+        .register_type_fields(type_tag.clone(), specs.into());
     register_impls_for_tag(&type_tag, &args[2..], &field_names, &mutable_names, env)?;
     // Return the minted tag so a caller (e.g. the `reify` macro) can feed it
     // straight to `make-type-instance` — a single dataflow source for the tag,

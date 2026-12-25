@@ -2874,6 +2874,11 @@ pub unsafe extern "C" fn rt_load_global(
         if let Some(val) = globals.lookup_in_ns(&current_ns, &format!("{ns}/{name}")) {
             return box_or_intern_val(val);
         }
+        // JVM class names resolve to themselves as symbols, as in
+        // eval_symbol and the IR interpreter.
+        if cljrs_runtime::interp::eval::is_jvm_class_name(name) {
+            return box_or_intern_val(Value::symbol(cljrs_value::Symbol::simple(name)));
+        }
     }
     rt_const_nil()
 }

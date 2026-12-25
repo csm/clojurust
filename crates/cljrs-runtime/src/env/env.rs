@@ -31,6 +31,9 @@ pub struct RequireSpec {
     pub refer: RequireRefer,
 }
 
+/// A type's constructor fields in declaration order, as `(name, mutable?)`.
+pub type TypeFields = Arc<[(Arc<str>, bool)]>;
+
 // ── Frame ─────────────────────────────────────────────────────────────────────
 
 /// One stack frame of local bindings (a single `let*`, `fn`, or `loop*` scope).
@@ -95,6 +98,10 @@ pub struct GlobalEnv {
     pub loading_done: cljrs_value::parking::Event,
     /// Built-in namespace sources embedded in the binary.
     /// Checked by `load_ns` before falling back to source-path search.
+    /// Constructor fields of each `deftype`/`defrecord`, keyed by type tag, as
+    /// `(name, mutable?)`. `new` reads it, so constructing a type does not
+    /// depend on the user-visible `->Name` var.
+    type_fields: RwLock<HashMap<Arc<str>, TypeFields>>,
     pub builtin_sources: RwLock<HashMap<Arc<str>, &'static str>>,
     /// GC configuration for automatic collection based on memory pressure.
     pub gc_config: RwLock<Option<Arc<GcConfig>>>,
@@ -252,6 +259,7 @@ impl GlobalEnv {
             loading: Mutex::new(HashMap::new()),
             loading_done: cljrs_value::parking::Event::default(),
             builtin_sources: RwLock::new(HashMap::new()),
+            type_fields: RwLock::new(HashMap::new()),
             gc_config: RwLock::new(None),
             execution_mode,
             tier_state: AtomicU8::new(TierState::TreeWalk as u8),
@@ -277,6 +285,17 @@ impl GlobalEnv {
     /// Replace the source path list.
     pub fn set_source_paths(&self, paths: Vec<std::path::PathBuf>) {
         *self.source_paths.write().unwrap() = paths;
+    }
+
+    /// Record the constructor fields of the type tagged `tag`, replacing those
+    /// of an earlier definition.
+    pub fn register_type_fields(&self, tag: Arc<str>, fields: TypeFields) {
+        self.type_fields.write().unwrap().insert(tag, fields);
+    }
+
+    /// The constructor fields of the type tagged `tag`, if it was defined.
+    pub fn type_fields(&self, tag: &str) -> Option<TypeFields> {
+        self.type_fields.read().unwrap().get(tag).cloned()
     }
 
     /// Register an embedded namespace source (called by cljrs-stdlib at startup).

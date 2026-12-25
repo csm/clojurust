@@ -186,7 +186,8 @@ fn lower_arity_inner(
     // Temporarily set current_ns to the function's defining namespace so that
     // ::kw resolution in macroexpand_body uses the correct namespace.
     let prev_ns = std::mem::replace(&mut env.current_ns, ns.clone());
-    let expanded_body = macroexpand_body(body, env);
+    let bound: Vec<Arc<str>> = params.iter().chain(rest_param).cloned().collect();
+    let expanded_body = macroexpand_body(body, env, &bound);
     // Auto-resolved identifiers are qualified here, the last boundary holding
     // an Env; the lowerer refuses any that survive. An unresolvable one is left
     // in place for the lowerer to refuse, so the tree-walker reports it.
@@ -219,7 +220,10 @@ fn lower_arity_inner(
 /// the interpreter with a live `Env` — this is the only part of lowering that
 /// cannot move to the background worker.  Forms that fail to expand are kept
 /// unexpanded (lowering will reject them if they matter).
-pub fn macroexpand_body(body: &[Form], env: &mut Env) -> Vec<Form> {
+///
+/// `bound` names the arity's parameters and captured locals, which are not in
+/// `env`'s frames.
+pub fn macroexpand_body(body: &[Form], env: &mut Env, bound: &[Arc<str>]) -> Vec<Form> {
     // Guard against re-entrant lowering during macro expansion.
     use crate::tiered::apply::IR_LOWERING_ACTIVE;
     let was_active = IR_LOWERING_ACTIVE.get();
@@ -227,7 +231,10 @@ pub fn macroexpand_body(body: &[Form], env: &mut Env) -> Vec<Form> {
 
     let expanded_body: Vec<Form> = body
         .iter()
-        .map(|f| crate::interp::macros::macroexpand_all(f, env).unwrap_or_else(|_| f.clone()))
+        .map(|f| {
+            crate::interp::macros::macroexpand_all_with_bound(f, env, bound)
+                .unwrap_or_else(|_| f.clone())
+        })
         .collect();
 
     IR_LOWERING_ACTIVE.with(|c| c.set(was_active));

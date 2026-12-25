@@ -1421,6 +1421,23 @@ impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
 
+### Constructor syntax (`new`, `Name.`)
+
+`deftype*` records each type's constructor fields in `GlobalEnv`
+(`register_type_fields(tag, TypeFields)` / `type_fields(tag)`, where
+`TypeFields = Arc<[(Arc<str>, bool)]>` of name and mutability). `new`
+(`builtins/new.rs`) builds the instance from them, so it does not go through the
+user-visible `->Name` var; a wrong field count is an `ArityError`.
+
+`interp::macros::rewrite_constructor(head, args, env, shadowed,
+known_type_only)` is the single rewrite every tier uses: `(Name. args…)` →
+`(clojure.core/new Name args…)` unless `Name.` is a local or var, and a
+class-style `my.ns.Name` → `my.ns/Name`. `eval_call` and the async evaluator
+call it directly; IR and AOT reach it through macroexpansion (so the nREPL
+macroexpand ops show the `new` form too).
+`macroexpand_all_with_bound(form, env, bound)` is `macroexpand_all` for a
+function body whose params are not in `env`'s frames.
+
 ---
 
 ## Module `tiered`
@@ -1480,7 +1497,8 @@ pub mod lower {
 
     // Phase 10.7 — the two halves of lowering, split for background use:
     /// Macro-expand a body on the calling thread (macros need the interpreter).
-    pub fn macroexpand_body(body: &[Form], env: &mut Env) -> Vec<Form>;
+    /// `bound` names the arity's params and rest param.
+    pub fn macroexpand_body(body: &[Form], env: &mut Env, bound: &[Arc<str>]) -> Vec<Form>;
     /// Env-free lowering of an already-expanded body; callable off-thread.
     /// `arity_id: Some(id)` uses defn_registry::snapshot_externals (atomic
     /// dependent recording, required off the mutator thread); `None` uses the
