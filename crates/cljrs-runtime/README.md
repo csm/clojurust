@@ -31,6 +31,9 @@ environment's address.
 
 ---
 
+The core bootstrap includes `lazy-cat`, `reductions`, `while`, `reset-vals!`,
+and `swap-vals!`; the atom operations return the committed old and new values.
+
 ## File layout
 
 ```
@@ -201,6 +204,7 @@ tests/
   symbolic_nan.rs, threading_macros.rs, auto_gensym.rs, auto_keyword_macro.rs,
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
+  core_557.rs                     — core semantics regression tests
   auto_resolution_properties.rs   — tree-walker behavior
   gas_meter_ir.rs, versioned_ir.rs, partition_ir.rs, destructure_lowering.rs,
   osr_transfer.rs, region_phi_uaf.rs — tiered behavior

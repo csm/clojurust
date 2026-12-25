@@ -487,20 +487,26 @@
             (throw (ex-info "cond requires even number of clauses" {})))
           (cons 'cond (next (next clauses))))))
 
-(defmacro condp
-  "Takes a binary predicate, an expression, and a set of test-expr/result-expr
-  clauses. For each clause, (pred test-expr expr) is evaluated; the first
-  clause for which this is logical true has its result-expr evaluated and
-  returned. An odd trailing clause is a default expression evaluated if no
-  clause matches; otherwise throws."
-  [pred expr & clauses]
+(defn- condp-clauses [pred expr clauses]
   (if (seq clauses)
     (if (next clauses)
-      (list 'if (list pred (first clauses) expr)
-            (second clauses)
-            (cons 'condp (cons pred (cons expr (next (next clauses))))))
+      (if (= :>> (second clauses))
+        (let [result (gensym)]
+          (list 'let (vector result (list pred (first clauses) expr))
+                (list 'if result (list (nth clauses 2) result)
+                      (condp-clauses pred expr (next (next (next clauses)))))))
+        (list 'if (list pred (first clauses) expr)
+              (second clauses) (condp-clauses pred expr (next (next clauses)))))
       (first clauses))
-    (throw (ex-info "condp: no matching clause" {}))))
+    (list 'throw (list 'ex-info "condp: no matching clause" {}))))
+
+(defmacro condp
+  "Tests clauses using pred and expr, both evaluated once. A :>> clause
+  passes the predicate result to its result function. Throws if unmatched
+  and no default is supplied."
+  [pred expr & clauses]
+  (let [p (gensym) e (gensym)]
+    (list 'let (vector p pred e expr) (condp-clauses p e clauses))))
 
 (defmacro case
   "Takes an expression and a set of test-constant/result-expr clauses (test
@@ -571,14 +577,9 @@
        threaded))))
 
 (defmacro as->
-  "Binds name to expr, evaluates the first form in the lexical context of
-  that binding, then binds name to that result, repeating for each
-  successive form, returning the result of the last form."
+  "Binds name to expr, then to each successive form's result."
   [expr name & forms]
-  (list 'let (vector name expr)
-        (if (seq forms)
-          (list* 'as-> name forms)
-          name)))
+  (reduce (fn [acc form] (list 'let (vector name acc) form)) expr forms))
 
 (defmacro doto
   "Evaluates x, then calls each of the forms with x as the first argument,
@@ -1169,12 +1170,12 @@
   "Returns a map with the keys mapped by f, values unchanged. f must
   return a distinct key for each key of m, or entries are lost."
   [m f]
-  (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m) (meta m)))
 
 (defn update-vals
   "Returns a map with the values mapped by f, keys unchanged."
   [m f]
-  (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m) (meta m)))
 
 (defn juxt
   "Takes a set of functions and returns a fn that is the juxtaposition of
@@ -1991,3 +1992,45 @@
   Cancellation discards the result without interrupting the body."
   [& body]
   (list 'clojure.core/future-call (list 'fn [] (cons 'do body))))
+
+(defmacro lazy-cat
+  "Concatenates collections, evaluating each collection lazily."
+  [& colls]
+  (cons 'concat (map (fn [coll] (list 'lazy-seq coll)) colls)))
+
+(defn reductions
+  "Returns the lazy intermediate results of reducing coll with f."
+  ([f coll]
+   (lazy-seq
+     (if-let [s (seq coll)]
+       (reductions f (first s) (rest s))
+       (list (f)))))
+  ([f init coll]
+   (if (reduced? init)
+     (list @init)
+     (cons init
+           (lazy-seq
+             (when-let [s (seq coll)]
+               (reductions f (f init (first s)) (rest s))))))))
+
+(defmacro while
+  "Evaluates body repeatedly while test is truthy, then returns nil."
+  [test & body]
+  (list 'loop [] (list 'when test (cons 'do (concat body (list (list 'recur)))))))
+
+(defn reset-vals!
+  "Atomically sets a to new-value and returns [old new]."
+  [a new-value]
+  (loop [old @a]
+    (if (compare-and-set! a old new-value)
+      [old new-value]
+      (recur @a))))
+
+(defn swap-vals!
+  "Atomically applies f to a and returns [old new]; f may be retried."
+  [a f & args]
+  (loop [old @a]
+    (let [new-value (apply f old args)]
+      (if (compare-and-set! a old new-value)
+        [old new-value]
+        (recur @a)))))
