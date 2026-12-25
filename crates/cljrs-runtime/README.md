@@ -436,6 +436,10 @@ pub fn resolve_ns_part_in(&self, current_ns: &str, ns_part: &str) -> Arc<str>;
 pub fn refer_all(&self, dst_ns: &str, src_ns: &str);
 pub fn refer_named(&self, dst_ns: &str, src_ns: &str, names: &[Arc<str>]);
 
+/// `use`: refer `src_ns`'s publics, narrowed by `filter`. A name `dst_ns`
+/// interns is left alone; a missing or private name in `:only` is an error.
+pub fn refer_use(&self, dst_ns: &str, src_ns: &str, filter: &UseFilter) -> Result<(), String>;
+
 /// The automatic `clojure.core` refer every namespace starts with, narrowed
 /// by `dst_ns`'s `ReferClojureFilter`.  This — not `refer_all` — is what
 /// runtime init, the loader, `in-ns`, `ns` and versioned-namespace setup use
@@ -1420,6 +1424,16 @@ mutable, which is how `eval_set_bang` finds the instance whose cell a bare
 impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
+
+### `use`
+
+`(ns … (:use …))` and the `clojure.core/use` native both parse each spec with
+`interp::special::parse_use_spec_form(form) -> Result<Vec<RequireSpec>, String>`
+(lib symbols, `[lib :only … :exclude … :rename {…} :as …]`, prefix lists; the
+`:reload`/`:reload-all`/`:verbose` flags are ignored) and load it with the
+ordinary `load_ns`, as `RequireRefer::Use(UseFilter { only, exclude, rename })`.
+`use` is a function, not a special form, so a user `use` shadows it; the
+transaction policy denies it, as it does `require`.
 
 ### Constructor syntax (`new`, `Name.`)
 

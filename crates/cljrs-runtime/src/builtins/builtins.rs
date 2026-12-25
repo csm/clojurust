@@ -1206,6 +1206,13 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
         "tap>",
         "Sends val to any registered tap functions asynchronously; returns true.",
     ),
+    // Namespaces
+    (
+        "use",
+        "Loads each namespace and refers its public vars into the current one. \
+         Takes the specs of (ns ... (:use ...)): :only, :exclude, :rename, :as \
+         and prefix lists.",
+    ),
     // Interop
     (
         "new",
@@ -1833,6 +1840,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ),
         // interop
         ("new", Arity::Variadic { min: 1 }, builtin_new),
+        ("use", Arity::Variadic { min: 1 }, builtin_use),
         (
             "Exception.",
             Arity::Variadic { min: 1 },
@@ -8722,6 +8730,26 @@ fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
         }
     }
     cljrs_value::bump_protocol_generation();
+    Ok(Value::Nil)
+}
+
+/// `(use '[some.ns :only [x]] …)` — `require` plus refer, into the current
+/// namespace.
+fn builtin_use(args: &[Value]) -> ValueResult<Value> {
+    let (globals, current_ns) = crate::env::callback::capture_eval_context()
+        .ok_or_else(|| ValueError::Other("use called outside eval context".into()))?;
+    let mut specs = Vec::new();
+    for arg in args {
+        let span = cljrs_types::span::Span::new(Arc::new("<use>".to_string()), 0, 0, 1, 1);
+        let form = crate::interp::macros::value_to_form(arg, span)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+        specs
+            .extend(crate::interp::special::parse_use_spec_form(&form).map_err(ValueError::Other)?);
+    }
+    for spec in &specs {
+        crate::env::loader::load_ns(globals.clone(), spec, &current_ns)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+    }
     Ok(Value::Nil)
 }
 

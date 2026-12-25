@@ -7,7 +7,7 @@ use crate::builtins::form::{
     expand_pairs, expand_reader_conds, expand_reader_conds_cow, form_to_value, resolve_auto_forms,
     select_reader_cond,
 };
-use crate::env::env::{Env, RequireRefer, RequireSpec};
+use crate::env::env::{Env, RequireRefer, RequireSpec, UseFilter};
 use crate::env::error::{EvalError, EvalResult};
 use crate::env::loader::load_ns;
 use crate::interp::destructure::bind_pattern;
@@ -1724,6 +1724,129 @@ pub fn parse_require_spec_form(form: &Form) -> Result<RequireSpec, String> {
     }
 }
 
+// ── use ───────────────────────────────────────────────────────────────────────
+
+/// Parse one argument of `(:use …)` / `use` into the specs it names: a symbol,
+/// a lib vector `[my.ns :only [a] :exclude [b] :rename {c d} :as m]`, or a
+/// prefix list `(my ns [other :only [e]])`. The `:reload`, `:reload-all` and
+/// `:verbose` flags name nothing.
+///
+/// Public so the AOT compiler and the `use` builtin parse specs as `ns` does.
+pub fn parse_use_spec_form(form: &Form) -> Result<Vec<RequireSpec>, String> {
+    let form = form.unmeta();
+    match &form.kind {
+        FormKind::Keyword(k) if matches!(k.as_str(), "reload" | "reload-all" | "verbose") => {
+            Ok(Vec::new())
+        }
+        FormKind::Symbol(s) => Ok(vec![parse_use_lib(None, s, &[])?]),
+        FormKind::List(items) => parse_use_prefix_list(&expand_reader_conds(items)),
+        FormKind::Vector(items) => {
+            let items = expand_reader_conds(items);
+            match items.get(1).map(|f| &f.kind) {
+                // A vector whose second element is not an option is a prefix list.
+                Some(FormKind::Symbol(_) | FormKind::Vector(_) | FormKind::List(_)) => {
+                    parse_use_prefix_list(&items)
+                }
+                _ => Ok(vec![parse_use_libspec(None, &items)?]),
+            }
+        }
+        _ => Err("use spec must be a symbol, vector or prefix list".into()),
+    }
+}
+
+fn parse_use_prefix_list(items: &[Form]) -> Result<Vec<RequireSpec>, String> {
+    let Some(FormKind::Symbol(prefix)) = items.first().map(|f| &f.kind) else {
+        return Err("use prefix list must start with a symbol".into());
+    };
+    let mut specs = Vec::new();
+    for item in &items[1..] {
+        match &item.unmeta().kind {
+            FormKind::Symbol(s) => specs.push(parse_use_lib(Some(prefix), s, &[])?),
+            FormKind::Vector(lib) => {
+                specs.push(parse_use_libspec(Some(prefix), &expand_reader_conds(lib))?)
+            }
+            _ => {
+                return Err(format!(
+                    "use prefix list {prefix}: expected a symbol or vector"
+                ));
+            }
+        }
+    }
+    Ok(specs)
+}
+
+fn parse_use_libspec(prefix: Option<&str>, items: &[Form]) -> Result<RequireSpec, String> {
+    match items.first().map(|f| &f.kind) {
+        Some(FormKind::Symbol(s)) => parse_use_lib(prefix, s, &items[1..]),
+        _ => Err("use spec: first element must be a symbol".into()),
+    }
+}
+
+fn parse_use_lib(prefix: Option<&str>, lib: &str, options: &[Form]) -> Result<RequireSpec, String> {
+    let sym = cljrs_value::Symbol::parse(lib);
+    let ns: Arc<str> = match prefix {
+        Some(prefix) => Arc::from(format!("{prefix}.{}", sym.name)),
+        None => sym.name.clone(),
+    };
+    let mut alias = None;
+    let mut filter = UseFilter::default();
+    for pair in options.chunks(2) {
+        let [option, value] = pair else {
+            return Err(format!("use {ns}: an option is missing its value"));
+        };
+        let FormKind::Keyword(option) = &option.kind else {
+            return Err(format!("use {ns}: expected an option keyword"));
+        };
+        match option.as_str() {
+            "as" => match &value.kind {
+                FormKind::Symbol(s) => alias = Some(Arc::from(s.as_str())),
+                _ => return Err("use :as expects a symbol".into()),
+            },
+            "only" => filter.only = Some(use_names(value, "only")?),
+            "exclude" => filter.exclude = use_names(value, "exclude")?,
+            "rename" => {
+                let FormKind::Map(entries) = &value.kind else {
+                    return Err("use :rename expects a map".into());
+                };
+                if entries.len() % 2 != 0 {
+                    return Err("use :rename expects an even-sized map".into());
+                }
+                for entry in entries.chunks(2) {
+                    let (FormKind::Symbol(from), FormKind::Symbol(to)) =
+                        (&entry[0].kind, &entry[1].kind)
+                    else {
+                        return Err("use :rename expects symbol keys and values".into());
+                    };
+                    filter
+                        .rename
+                        .push((Arc::from(from.as_str()), Arc::from(to.as_str())));
+                }
+            }
+            other => return Err(format!("use does not support :{other}")),
+        }
+    }
+    Ok(RequireSpec {
+        ns,
+        version: sym.version.clone(),
+        alias,
+        refer: RequireRefer::Use(filter),
+    })
+}
+
+/// A vector or list of symbols (`:only` / `:exclude`).
+fn use_names(form: &Form, option: &str) -> Result<Vec<Arc<str>>, String> {
+    let (FormKind::Vector(items) | FormKind::List(items)) = &form.kind else {
+        return Err(format!("use :{option} expects a sequence of symbols"));
+    };
+    expand_reader_conds(items)
+        .iter()
+        .map(|f| match &f.kind {
+            FormKind::Symbol(s) => Ok(Arc::from(s.as_str())),
+            _ => Err(format!("use :{option} expects symbols")),
+        })
+        .collect()
+}
+
 // ── ns ────────────────────────────────────────────────────────────────────────
 
 /// Extract the ns name and optional metadata from the `ns` macro's name form.
@@ -1888,13 +2011,20 @@ fn eval_ns(args: &[Form], env: &mut Env) -> EvalResult {
                         load_ns(env.globals.clone(), &spec, &name)?;
                     }
                 }
+                Some(FormKind::Keyword(k)) if k == "use" => {
+                    for spec_form in &expand_reader_conds(&items[1..]) {
+                        for spec in parse_use_spec_form(spec_form).map_err(EvalError::Runtime)? {
+                            load_ns(env.globals.clone(), &spec, &name)?;
+                        }
+                    }
+                }
                 Some(FormKind::Keyword(k)) if k == "import" => {
                     for spec in &expand_reader_conds(&items[1..]) {
                         import_types(env, &name, spec);
                     }
                 }
                 // `:refer-clojure` was handled in the pass above; other clauses
-                // (`:use`) — skip for now.
+                // (`:gen-class`) have nothing to do here.
                 _ => {}
             }
         }

@@ -742,8 +742,8 @@ Detects four classes of no-gc memory-safety violations in IR functions:
 3. **LazySeqEscape** — lazy-producing call result is bound as an intermediate and returned unrealized.
 4. **EscapingClosure** — `AllocClosure` stored in a static container.
 
-Multi-file support: when the source file uses `(ns ... (:require [...]))`, the
-required namespaces are loaded during compilation (discovered from `src_dirs`)
+Multi-file support: when the source file uses `(ns ... (:require [...]))`,
+`(:use ...)` or a top-level `(use '...)`, the required namespaces are loaded during compilation (discovered from `src_dirs`)
 and **each is AOT-compiled into the same object module** — not bundled as
 source and interpreted at startup. `lower_namespace` parses and macro-expands
 each required namespace, partitions its top-level forms into an interpreted
@@ -764,15 +764,15 @@ versioned loader rather than the plain `require` path.
 **Structural entry namespace:** the *entry* file's own `ns` form is normally an
 interpreted form too, so it ships as readable text and `--require-fully-compiled`
 rejects the program. When that `ns` is the **only** interpreted form and carries
-no clause richer than `:require` — no `:import`, `:gen-class`, docstring or
+no clause richer than `:require` and `:use` — no `:import`, `:gen-class`, docstring or
 `:refer-clojure` — `structural_ns_form` recognises it and the harness establishes
 the namespace directly instead: `get_or_create_ns`, `refer_core`, `sync_star_ns`
 (so `(resolve '-main)` looks in the entry namespace rather than `user`), then one
 `load_ns` call per require. No source text is emitted, so a single-file program
 can pass the opacity gate.
 
-Require specs are parsed by `cljrs_runtime::interp::special::parse_require_spec_form`
-— the same function `eval_ns` uses — and emitted whole, alias and `:refer` and
+Specs are parsed by `cljrs_runtime::interp::special::parse_require_spec_form`
+and `parse_use_spec_form` — the same functions `eval_ns` uses — and emitted whole, alias and `:refer` and
 `@version` included. This path must not re-derive spec parsing: aliases are
 resolved at compile time by `qualify_aliases`, but `:refer` is not. A bare `f`
 lowers to `LoadGlobal(<entry-ns>, "f")` and is resolved through the namespace's

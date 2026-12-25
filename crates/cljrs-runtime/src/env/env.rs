@@ -19,6 +19,17 @@ pub enum RequireRefer {
     None,
     All,
     Named(Vec<Arc<str>>),
+    /// `use`: every public var, narrowed by the filter.
+    Use(UseFilter),
+}
+
+/// The `:only`, `:exclude` and `:rename` options of a `use` spec.
+#[derive(Debug, Clone, Default)]
+pub struct UseFilter {
+    pub only: Option<Vec<Arc<str>>>,
+    pub exclude: Vec<Arc<str>>,
+    /// `(name in the used namespace, name referred as)`.
+    pub rename: Vec<(Arc<str>, Arc<str>)>,
 }
 
 /// A parsed `require` specification.
@@ -742,6 +753,56 @@ impl GlobalEnv {
                 dst_refers.insert(name.clone(), var.clone());
             }
         }
+    }
+
+    /// Refer `src_ns`'s public vars into `dst_ns` for `use`, narrowed by
+    /// `filter`. A name `dst_ns` interns itself is left alone. Naming a var in
+    /// `:only` that `src_ns` does not publish is an error.
+    pub fn refer_use(&self, dst_ns: &str, src_ns: &str, filter: &UseFilter) -> Result<(), String> {
+        let map = self.namespaces.read().unwrap();
+        let (Some(src), Some(dst)) = (map.get(src_ns).cloned(), map.get(dst_ns).cloned()) else {
+            return Ok(());
+        };
+        drop(map);
+        if src_ns == dst_ns {
+            return Ok(());
+        }
+        let selected: Vec<(Arc<str>, GcPtr<Var>)> = {
+            let src_interns = src.get().interns.lock().unwrap();
+            match &filter.only {
+                Some(names) => names
+                    .iter()
+                    .map(|name| match src_interns.get(name) {
+                        None => Err(format!("use :only: {name} does not exist in {src_ns}")),
+                        Some(var) if Self::var_is_private(var.get()) => {
+                            Err(format!("use :only: {name} is not public in {src_ns}"))
+                        }
+                        Some(var) => Ok((name.clone(), var.clone())),
+                    })
+                    .collect::<Result<_, _>>()?,
+                None => src_interns
+                    .iter()
+                    .filter(|(_, var)| !Self::var_is_private(var.get()))
+                    .map(|(name, var)| (name.clone(), var.clone()))
+                    .collect(),
+            }
+        };
+        let dst_interns = dst.get().interns.lock().unwrap();
+        let mut dst_refers = dst.get().refers.lock().unwrap();
+        for (name, var) in selected {
+            if filter.exclude.contains(&name) {
+                continue;
+            }
+            let local = filter
+                .rename
+                .iter()
+                .find(|(from, _)| *from == name)
+                .map_or(name, |(_, to)| to.clone());
+            if !dst_interns.contains_key(&local) {
+                dst_refers.insert(local, var);
+            }
+        }
+        Ok(())
     }
 
     /// Register `alias` → `full_ns` in `current_ns`'s alias table.

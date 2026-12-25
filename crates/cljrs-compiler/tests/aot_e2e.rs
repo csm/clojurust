@@ -3551,3 +3551,35 @@ fn test_record_constructor_syntax() {
         "[199 199 199 199]\n(7 7)\ntrue :shadowed\nboom bang"
     );
 }
+
+// ── `:use` (issue #557) ──────────────────────────────────────────────────
+
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn test_ns_use() {
+    let out = compile_and_run_multi(
+        "ns_use",
+        r#"
+(ns ns-use
+  (:use clojure.set
+        [uselib.core :only [alpha] :rename {alpha a}]
+        (uselib [other :exclude [hidden-one]])))
+(use '[uselib.top :only (top)])
+(println (loop [i 0 acc nil]
+           (if (< i 200) (recur (inc i) [(a) (delta) (top) (count (union #{1} #{2}))]) acc)))
+"#,
+        &[
+            (
+                "uselib/core.cljrs",
+                "(ns uselib.core (:use uselib.deep)) (defn alpha [] (deep))",
+            ),
+            ("uselib/deep.cljrs", "(ns uselib.deep) (defn deep [] :deep)"),
+            (
+                "uselib/other.cljrs",
+                "(ns uselib.other) (defn delta [] :delta) (defn hidden-one [] 1)",
+            ),
+            ("uselib/top.cljrs", "(ns uselib.top) (defn top [] :top)"),
+        ],
+    );
+    assert_eq!(out.trim(), "[:deep :delta :top 2]");
+}
