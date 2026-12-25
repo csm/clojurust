@@ -8174,8 +8174,7 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let tag = type_tag_of(&args[1]);
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(tag.as_ref())))
+    Ok(Value::Bool(proto.get().implements_type(&tag)))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8189,6 +8188,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let type_tag: Arc<str> = match &args[1] {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         Value::Keyword(k) => Arc::from(k.get().name.as_ref()),
@@ -8199,8 +8199,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
+    Ok(Value::Bool(proto.get().implements_type(&type_tag)))
 }
 
 /// `(extenders protocol)` — the types that extend `protocol`, as symbols.
@@ -8663,6 +8662,7 @@ fn builtin_protocol_fn(args: &[Value]) -> ValueResult<Value> {
 /// Returns nil.
 fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
     let type_tag: Arc<str> = match args[0].unwrap_meta() {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         v => {

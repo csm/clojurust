@@ -31,6 +31,8 @@ environment's address.
 
 ---
 
+Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` and `extends?` use the same type fallback; `extenders` lists registered types.
+
 ## File layout
 
 ```

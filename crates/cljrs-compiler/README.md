@@ -271,7 +271,7 @@ walk directly, preserving full semantics.
   inline-cache fill: interns the keyword into a permanently rooted global table and stores the
   stable pointer into the call site's data slot (`rt_const_keyword` itself now interns too);
   `rt_call_ic(callee, args, nargs, slot)` — `rt_call` with a per-call-site protocol-dispatch
-  inline cache keyed `(ProtocolFn identity, dispatch type-tag, protocol generation)`, falling
+  inline cache keyed `(ProtocolFn identity, dispatch type-tag, protocol generation)`, resolving non-nil `Object` fallback through the shared protocol lookup and falling
   through to `rt_call` for non-protocol callees.  Cached values (interned keywords, impl fns)
   are kept alive by an IC root tracer registered per allocating thread; IC slots in compiled
   modules hold only indices/interned pointers, never GC roots.

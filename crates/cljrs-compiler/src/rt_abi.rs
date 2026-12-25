@@ -5327,6 +5327,11 @@ pub unsafe extern "C" fn rt_call_ic(
                         .protocol
                         .get()
                         .protect_implementation(&entry.tag, &pf_ref.method_name);
+                    #[cfg(feature = "no-gc")]
+                    pf_ref
+                        .protocol
+                        .get()
+                        .protect_implementation("Object", &pf_ref.method_name);
                     drop(guard);
                     jit_stats::PROTO_IC_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return invoke_boxed(&impl_fn, unsafe { collect_args(args, nargs as i64) });
@@ -5339,19 +5344,11 @@ pub unsafe extern "C" fn rt_call_ic(
         // `rt_call` for the canonical error path.
         jit_stats::PROTO_IC_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tag = cljrs_runtime::env::apply::type_tag_of(dispatch_val);
-        let impl_fn = {
-            let impls = pf_ref.protocol.get().impls.lock().unwrap();
-            impls
-                .get(tag.as_ref())
-                .and_then(|m| m.get(pf_ref.method_name.as_ref()))
-                .cloned()
-        };
+        let impl_fn = pf_ref
+            .protocol
+            .get()
+            .lookup_implementation(&tag, &pf_ref.method_name);
         if let Some(impl_fn) = impl_fn {
-            #[cfg(feature = "no-gc")]
-            pf_ref
-                .protocol
-                .get()
-                .protect_implementation(&tag, &pf_ref.method_name);
             ensure_ic_tracer_registered();
             let entry = ProtoIcEntry {
                 callee: callee_id,
