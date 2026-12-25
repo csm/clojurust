@@ -79,6 +79,15 @@ fn additional_core_functions() {
 #[test]
 fn edge_cases() {
     for (src, expected) in [
+        (
+            "(vec (concat (sorted-set 2 1) (long-array [3 4])))",
+            "[1 2 3 4]",
+        ),
+        ("(vec (concat (sorted-map :a 1)))", "[[:a 1]]"),
+        (
+            "(do (defrecord Box [v]) (= #{[:v 1]} (set (concat (->Box 1)))))",
+            "true",
+        ),
         ("(-' -9223372036854775808)", "9223372036854775808N"),
         (
             "(mapv str [(+' 9223372036854775807 1) (*' 9223372036854775807 2) (inc' 9223372036854775807) (dec' -9223372036854775808)])",
