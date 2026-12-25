@@ -1881,6 +1881,31 @@ mod tests {
         });
     }
 
+    /// A macro in a function body resolves where the body is written, not where
+    /// the function is called from.
+    #[test]
+    fn test_spec_form_in_fn_body_called_from_another_namespace() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            run(
+                "(ns lib.ns (:require [clojure.spec.alpha :as sp]))
+                 (defn local-pred [_] true)
+                 (defn make [] (sp/coll-of (sp/tuple local-pred)))
+                 (in-ns 'user)",
+                &mut env,
+            )
+            .unwrap();
+            assert_spec_prints(
+                "",
+                &[(
+                    "(s/form (lib.ns/make))",
+                    "(clojure.spec.alpha/coll-of (clojure.spec.alpha/tuple lib.ns/local-pred))",
+                )],
+                &mut env,
+            );
+        });
+    }
+
     #[test]
     fn test_spec_explain_uses_qualified_preds() {
         run_with_big_stack(|| {

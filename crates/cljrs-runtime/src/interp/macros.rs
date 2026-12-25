@@ -5,8 +5,10 @@ use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_types::span::Span;
 use cljrs_value::{Symbol, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::env::dynamics;
 use crate::env::env::Env;
 use crate::env::error::{EvalError, EvalResult};
 
@@ -109,7 +111,10 @@ fn macroexpand_1_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
         args.push(form_val);
         args.push(env_val);
         args.extend(arg_vals);
-        let expanded = crate::interp::apply::call_cljrs_fn(&macro_fn, &args, env)?;
+        let expanded = {
+            let _ns = bind_use_site_ns(env);
+            crate::interp::apply::call_cljrs_fn(&macro_fn, &args, env)?
+        };
         let dummy = Span::new(Arc::new("<macro>".to_string()), 0, 0, 1, 1);
         return value_to_form(&expanded, dummy);
     }
@@ -268,6 +273,29 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
         _ => return Ok(expanded),
     };
     Ok(Form::new(kind, span))
+}
+
+/// Binds `*ns*` to the namespace of the code being expanded, for as long as the
+/// returned guard lives.
+///
+/// The two differ when a function body is expanded while its caller's
+/// namespace is current. A macro that resolves symbols must see the namespace
+/// the call is written in, as at compile time on the JVM. An explicit
+/// `(binding [*ns* ...])` is left in charge.
+pub(crate) fn bind_use_site_ns(env: &Env) -> Option<dynamics::BindingGuard> {
+    let var = env.globals.lookup_var("clojure.core", "*ns*")?;
+    if dynamics::is_thread_bound(&var) {
+        return None;
+    }
+    match dynamics::deref_var(&var) {
+        Some(Value::Namespace(ns)) if ns.get().name != env.current_ns => {}
+        _ => return None,
+    }
+    let ns = env.globals.get_or_create_ns(&env.current_ns);
+    Some(dynamics::push_frame(HashMap::from([(
+        dynamics::var_key_of(&var),
+        Value::Namespace(ns),
+    )])))
 }
 
 /// If `sym` resolves to a macro in the current env, return its CljxFn.

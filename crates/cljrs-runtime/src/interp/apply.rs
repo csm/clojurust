@@ -922,7 +922,10 @@ fn macro_apply(
         args.push(form_to_value(f)?);
     }
 
-    let expanded_val = call_cljrs_fn(mfn, args.as_ref(), env)?;
+    let expanded_val = {
+        let _ns = crate::interp::macros::bind_use_site_ns(env);
+        call_cljrs_fn(mfn, args.as_ref(), env)?
+    };
     // The macro's call frame no longer roots its result, and converting it can
     // realize lazy seqs, which runs code with GC safepoints.
     let _expanded_root = crate::env::gc_roots::root_value(&expanded_val);
