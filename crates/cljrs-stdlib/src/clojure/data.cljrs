@@ -10,6 +10,7 @@
     (map? x)        :map
     (set? x)        :set
     (sequential? x) :sequential
+    (array? x)      :sequential
     :else           :atom))
 
 (defn atom-diff
@@ -27,27 +28,41 @@
             (vec (repeat (apply max (keys m)) nil))
             m)))
 
+;; `diff` is defined below; the helpers recurse through it.
+(declare diff)
+
+(defn- diff-associative-key
+  "Diff the values of associative a and b at key k. A key that is present with
+  a nil value is distinct from a missing one, hence the use of contains?."
+  [a b k]
+  (let [va (get a k)
+        vb (get b k)
+        [a* b* ab] (diff va vb)
+        in-a (contains? a k)
+        in-b (contains? b k)
+        same (and in-a in-b
+                  (or (not (nil? ab))
+                      (and (nil? va) (nil? vb))))]
+    [(when (and in-a (or (not (nil? a*)) (not same))) {k a*})
+     (when (and in-b (or (not (nil? b*)) (not same))) {k b*})
+     (when same {k ab})]))
+
+(defn- diff-associative
+  "Diff the values of associative a and b at the keys ks."
+  [a b ks]
+  (reduce (fn [acc k]
+            (vec (map merge acc (diff-associative-key a b k))))
+          [nil nil nil]
+          ks))
+
 (defn diff-sequential
   "Diff two sequential collections."
   [a b]
-  (let [a-len (count a)
-        b-len (count b)
-        max-len (max a-len b-len)
-        diffs (map (fn [i]
-                     (diff (nth a i nil) (nth b i nil)))
-                   (range max-len))
-        only-a (map first diffs)
-        only-b (map second diffs)
-        both   (map #(nth % 2) diffs)
-        compact (fn [xs]
-                  (vectorize
-                    (into {}
-                          (keep-indexed (fn [i x]
-                                          (when (not (nil? x)) [i x]))
-                                        xs))))]
-    [(compact only-a)
-     (compact only-b)
-     (compact both)]))
+  ;; Converted through seq first: arrays do not support count.
+  (let [a (if (vector? a) a (into [] (seq a)))
+        b (if (vector? b) b (into [] (seq b)))]
+    (vec (map vectorize
+              (diff-associative a b (range (max (count a) (count b))))))))
 
 (defn diff-set
   "Diff two sets."
@@ -62,30 +77,7 @@
 (defn diff-map
   "Diff two maps."
   [a b]
-  (let [all-keys (set (concat (keys a) (keys b)))
-        categorize (fn [k]
-                     (let [in-a (contains? a k)
-                           in-b (contains? b k)]
-                       (cond
-                         (and in-a in-b)
-                         (let [[da db both] (diff (get a k) (get b k))]
-                           [(when (not (nil? da)) [k da])
-                            (when (not (nil? db)) [k db])
-                            (when (not (nil? both)) [k both])])
-
-                         in-a
-                         [[k (get a k)] nil nil]
-
-                         :else
-                         [nil [k (get b k)] nil])))
-        parts (map categorize all-keys)
-        collect (fn [idx]
-                  (let [entries (keep #(nth % idx) parts)]
-                    (when (seq entries)
-                      (into {} entries))))]
-    [(collect 0)
-     (collect 1)
-     (collect 2)]))
+  (diff-associative a b (set/union (set (keys a)) (set (keys b)))))
 
 (defn diff
   "Recursively computes the difference of a and b, returning a tuple of:

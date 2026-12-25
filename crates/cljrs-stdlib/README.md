@@ -137,6 +137,12 @@ match every thrown value.  Every other name, including `RuntimeException`,
 `IllegalArgumentException` and `ArithmeticException`, matches nothing, so an
 assertion that names one reports an error.
 
+### clojure.data and clojure.spec.alpha notes
+
+`clojure.data/diff` keeps keys and indices whose value is nil, and compares
+arrays as sequential collections.  `(s/def k nil)` removes `k` from the spec
+registry.
+
 ### clojure.spec.alpha functions and macros
 
 A from-scratch, spec-compatible-in-spirit implementation of the core spec

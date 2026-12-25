@@ -991,21 +991,23 @@
   already one of our record-based spec objects, or a bare keyword/symbol
   (registry ref) or set (enum spec), it's stored as-is so live
   re-resolution/forward-refs keep working; a bare predicate fn is wrapped in
-  a PredicateSpec first so describe/form can show its literal form. Returns
-  k."
+  a PredicateSpec first so describe/form can show its literal form. A nil
+  spec removes k from the registry. Returns k."
   [k form spec]
   (when-not (and (ident? k) (namespace k))
     (throw (ex-info (str "s/def requires a qualified keyword or symbol, got: " (pr-str k))
                      {:key k})))
-  (let [s (cond
-            (spec? spec) spec
-            (regex? spec) spec
-            (keyword? spec) spec
-            (symbol? spec) spec
-            (set? spec) spec
-            :else (spec-impl form spec nil))]
-    (swap! registry-ref assoc k (with-name s k))
-    k))
+  (if (nil? spec)
+    (swap! registry-ref dissoc k)
+    (let [s (cond
+              (spec? spec) spec
+              (regex? spec) spec
+              (keyword? spec) spec
+              (symbol? spec) spec
+              (set? spec) spec
+              :else (spec-impl form spec nil))]
+      (swap! registry-ref assoc k (with-name s k))))
+  k)
 
 ;; ── Macros ────────────────────────────────────────────────────────────────────
 ;;

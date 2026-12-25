@@ -507,6 +507,54 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_data_diff_nil_entries_and_arrays() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            run("(require '[clojure.data :refer [diff]])", &mut env).unwrap();
+            for (expr, expected) in [
+                ("(diff {:a nil} {:a false})", "[{:a nil} {:a false} nil]"),
+                ("(diff {:a false} {:a nil})", "[{:a false} {:a nil} nil]"),
+                ("(diff {:a nil} {})", "[{:a nil} nil nil]"),
+                ("(diff {} {:a nil})", "[nil {:a nil} nil]"),
+                (
+                    "(diff {:a nil :b 1} {:a nil :b 2})",
+                    "[{:b 1} {:b 2} {:a nil}]",
+                ),
+                ("(diff [nil 1] [nil 2])", "[[nil 1] [nil 2] [nil]]"),
+                ("(diff [1 2] (into-array [1 2]))", "[nil nil [1 2]]"),
+                ("(diff (into-array [1 2]) [1 2])", "[nil nil [1 2]]"),
+                (
+                    "(diff (into-array [1 2]) (into-array [1 2]))",
+                    "[nil nil [1 2]]",
+                ),
+                (
+                    "(diff (into-array [1 2]) (into-array [1 3]))",
+                    "[[nil 2] [nil 3] [1]]",
+                ),
+            ] {
+                let got = run(&format!("(pr-str {expr})"), &mut env).unwrap();
+                assert_eq!(got, Value::string(expected), "{expr}");
+            }
+        });
+    }
+
+    #[test]
+    fn test_spec_def_nil_removes_entry() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            run("(require '[clojure.spec.alpha :as s])", &mut env).unwrap();
+            let got = run(
+                "(s/def ::k int?)
+                 (s/def ::k nil)
+                 (pr-str [(s/get-spec ::k) (contains? (s/registry) ::k)])",
+                &mut env,
+            )
+            .unwrap();
+            assert_eq!(got, Value::string("[nil false]"));
+        });
+    }
+
     /// Runs `body` on a thread with a 16MB stack (macro-heavy `spec` loading
     /// triggers eager IR lowering, which recurses deeply — see
     /// `test_clojure_test_lazy_load` above for the same pattern).
