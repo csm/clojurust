@@ -1431,6 +1431,7 @@ fn handle_eval(arg_forms: &[Form], env: &mut Env) -> EvalResult {
 ///
 /// The form is evaluated in a fresh top-level environment of the current
 /// namespace, so it sees vars but not the caller's locals — as on the JVM.
+/// A `binding` of `*ns*` selects that namespace instead.
 pub fn eval_eval(args: Vec<Value>, env: &mut Env) -> EvalResult {
     let [value] = args.as_slice() else {
         return Err(EvalError::Arity {
@@ -1449,7 +1450,11 @@ pub fn eval_eval(args: Vec<Value>, env: &mut Env) -> EvalResult {
     }
     let span = cljrs_types::span::Span::new(Arc::new("<eval>".to_string()), 0, 0, 1, 1);
     let form = crate::interp::macros::value_to_form(value, span)?;
-    let mut top = Env::new(env.globals.clone(), &env.current_ns);
+    let ns = match env.globals.lookup_var("clojure.core", "*ns*") {
+        Some(var) if crate::env::dynamics::is_thread_bound(&var) => resolve_current_ns(env),
+        _ => env.current_ns.clone(),
+    };
+    let mut top = Env::new(env.globals.clone(), &ns);
     eval(&form, &mut top)
 }
 

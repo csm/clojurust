@@ -280,13 +280,13 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
 ///
 /// The two differ when a function body is expanded while its caller's
 /// namespace is current. A macro that resolves symbols must see the namespace
-/// the call is written in, as at compile time on the JVM. An explicit
-/// `(binding [*ns* ...])` is left in charge.
+/// the call is written in, as at compile time on the JVM. This holds even when
+/// `*ns*` is thread-bound, by an outer expansion or by a `binding` around the
+/// call of the enclosing function: the expansion is cached, so it must not
+/// depend on who ran it first. `eval` under a `binding` is unaffected, since it
+/// takes `env.current_ns` from `*ns*`.
 pub(crate) fn bind_use_site_ns(env: &Env) -> Option<dynamics::BindingGuard> {
     let var = env.globals.lookup_var("clojure.core", "*ns*")?;
-    if dynamics::is_thread_bound(&var) {
-        return None;
-    }
     match dynamics::deref_var(&var) {
         Some(Value::Namespace(ns)) if ns.get().name != env.current_ns => {}
         _ => return None,

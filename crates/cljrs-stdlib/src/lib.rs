@@ -1906,6 +1906,31 @@ mod tests {
         });
     }
 
+    /// Expansion sees the namespace of the code being expanded even when `*ns*`
+    /// is already bound, by an outer expansion or by a `binding`.
+    #[test]
+    fn test_macro_ns_is_use_site_when_star_ns_is_bound() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            let v = run(
+                "(ns m.where) (defmacro where [] (str (ns-name *ns*)))
+                 (ns m.lib)
+                 (defn helper [] (m.where/where))
+                 (defn direct [] (m.where/where))
+                 (defmacro outer [] (helper))
+                 (ns m.app)
+                 (defn call [] (m.lib/outer))
+                 (in-ns 'user)
+                 (str (m.app/call) \" \"
+                      (binding [*ns* (the-ns 'm.app)] (m.lib/direct)) \" \"
+                      (binding [*ns* (the-ns 'm.app)] (eval '(m.where/where))))",
+                &mut env,
+            )
+            .unwrap();
+            assert_eq!(v, Value::string("m.lib m.lib m.app"));
+        });
+    }
+
     #[test]
     fn test_spec_explain_uses_qualified_preds() {
         run_with_big_stack(|| {
