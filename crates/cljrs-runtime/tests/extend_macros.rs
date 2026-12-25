@@ -168,3 +168,34 @@ fn a_later_extend_replaces_the_earlier_impl() {
     );
     assert_eq!(eval_pr(&src), "\"second:hi\"");
 }
+
+#[test]
+fn object_extension_falls_back_and_specific_extensions_win() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol IFallback (fallback [x]))
+                 (extend-protocol IFallback Object (fallback [x] :object))
+                 (defrecord FallbackRecord [x])
+                 (defn call-fallback [x] (fallback x))
+                 (def before [(call-fallback 1) (call-fallback :k)
+                              (call-fallback (->FallbackRecord 1)) (call-fallback (reify))
+                              (satisfies? IFallback 1) (satisfies? IFallback nil)
+                              (extends? IFallback 'Long) (extenders IFallback)])
+                 (extend-protocol IFallback Long (fallback [x] :long))
+                 (pr-str [before (call-fallback 1) (call-fallback \"x\")])"
+        ),
+        "[[:object :object :object :object true false false (Object)] :long :object]"
+    );
+}
+
+#[test]
+fn nil_extension_is_distinct_from_object_extension() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol INil (-nil [x]))
+                      (extend-protocol INil Object (-nil [x] :object) nil (-nil [x] :nil))
+                      (pr-str [(-nil nil) (-nil 1) (satisfies? INil nil)])"
+        ),
+        "[:nil :object true]"
+    );
+}

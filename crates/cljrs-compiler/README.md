@@ -214,6 +214,8 @@ All functions are `#[unsafe(no_mangle)] pub extern "C"` — called by symbol nam
 - **Scratch:** `rt_scratch_ptr(n_bytes: u32) -> *mut u8` — a thread-local, monotonically growing scratch buffer the wasm backend uses to marshal element-pointer arrays before the slice-taking `rt_alloc_*` bridges (the native backend uses an on-stack slot instead)
 - **Region alloc:** `rt_region_start() -> *mut Region` (returns the real region pointer; also pushes it onto the thread-local stack for opportunistic allocation and GC root tracing), `rt_region_end(*mut Region)`, `rt_region_alloc_vector/map/set/list/cons(*mut Region, ...)` — these bump directly into the passed region (the handle threaded through `RegionStart`/`RegionParam`/`CallWithRegion`; a null handle falls back to the thread-local lookup). Region closes route through `cljrs_gc::region::close_region`, honouring the Phase 10.5 poison/retire protocol; `rt_try` saves/unwinds the rt-side and gc-side region-stack depths independently
 - **Dispatch:** `rt_call(callee, args, nargs)`, `rt_deref(v)`, `rt_load_global(ns, ns_len, name, name_len)`
+- **Arity limit:** compiled closures are called by argument count (captures + fixed params + rest list) through `jit_state::dispatch_jit_call`, up to `cljrs_ir::MAX_NATIVE_ARITY` (64).  `AllocClosure` codegen rejects anything wider and `compile_jit` refuses such a function, so the JIT leaves it at Tier 1, AOT fails the build (a required namespace falls back to interpretation), and the wasm bundle skips the namespace.
+- **Unresolved globals:** `rt_load_global` / `rt_load_var` raise `var not found` / `unbound var`; they never yield nil for a missing var.
 - **Allocation frames:** `rt_frame_mark() -> u64`, `rt_frame_return(mark, result) -> *const Value`, `rt_frame_recur(mark, slots, n)`. Compiled code has no stack maps, so its values are rooted by `cljrs_gc`'s allocation-root stack, and these trim it: around every direct call (only the result survives) and at every loop back-edge (only the `recur` arguments and pre-loop values survive). A survivor that is not a box allocated since the mark, or a region value, is copied. Compiled closures get the same scoping from their `NativeFn` wrappers
 
 **Fallback rule:** a bridge with a native fast path handles only the types it
@@ -271,7 +273,7 @@ walk directly, preserving full semantics.
   inline-cache fill: interns the keyword into a permanently rooted global table and stores the
   stable pointer into the call site's data slot (`rt_const_keyword` itself now interns too);
   `rt_call_ic(callee, args, nargs, slot)` — `rt_call` with a per-call-site protocol-dispatch
-  inline cache keyed `(ProtocolFn identity, dispatch type-tag, protocol generation)`, falling
+  inline cache keyed `(ProtocolFn identity, dispatch type-tag, protocol generation)`, resolving non-nil `Object` fallback through the shared protocol lookup and falling
   through to `rt_call` for non-protocol callees.  Cached values (interned keywords, impl fns)
   are kept alive by an IC root tracer registered per allocating thread; IC slots in compiled
   modules hold only indices/interned pointers, never GC roots.
@@ -742,8 +744,8 @@ Detects four classes of no-gc memory-safety violations in IR functions:
 3. **LazySeqEscape** — lazy-producing call result is bound as an intermediate and returned unrealized.
 4. **EscapingClosure** — `AllocClosure` stored in a static container.
 
-Multi-file support: when the source file uses `(ns ... (:require [...]))`, the
-required namespaces are loaded during compilation (discovered from `src_dirs`)
+Multi-file support: when the source file uses `(ns ... (:require [...]))`,
+`(:use ...)` or a top-level `(use '...)`, the required namespaces are loaded during compilation (discovered from `src_dirs`)
 and **each is AOT-compiled into the same object module** — not bundled as
 source and interpreted at startup. `lower_namespace` parses and macro-expands
 each required namespace, partitions its top-level forms into an interpreted
@@ -764,15 +766,15 @@ versioned loader rather than the plain `require` path.
 **Structural entry namespace:** the *entry* file's own `ns` form is normally an
 interpreted form too, so it ships as readable text and `--require-fully-compiled`
 rejects the program. When that `ns` is the **only** interpreted form and carries
-no clause richer than `:require` — no `:import`, `:gen-class`, docstring or
+no clause richer than `:require` and `:use` — no `:import`, `:gen-class`, docstring or
 `:refer-clojure` — `structural_ns_form` recognises it and the harness establishes
 the namespace directly instead: `get_or_create_ns`, `refer_core`, `sync_star_ns`
 (so `(resolve '-main)` looks in the entry namespace rather than `user`), then one
 `load_ns` call per require. No source text is emitted, so a single-file program
 can pass the opacity gate.
 
-Require specs are parsed by `cljrs_runtime::interp::special::parse_require_spec_form`
-— the same function `eval_ns` uses — and emitted whole, alias and `:refer` and
+Specs are parsed by `cljrs_runtime::interp::special::parse_require_spec_form`
+and `parse_use_spec_form` — the same functions `eval_ns` uses — and emitted whole, alias and `:refer` and
 `@version` included. This path must not re-derive spec parsing: aliases are
 resolved at compile time by `qualify_aliases`, but `:refer` is not. A bare `f`
 lowers to `LoadGlobal(<entry-ns>, "f")` and is resolved through the namespace's

@@ -2257,6 +2257,7 @@ pub unsafe extern "C" fn rt_make_fn(
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: None,
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
@@ -2334,52 +2335,37 @@ pub unsafe extern "C" fn rt_make_fn_variadic(
         Arc::from([])
     };
 
+    // The compiled function receives: captures + fixed_params + 1 (rest seq).
     let fn_addr = fn_ptr as usize;
-    // Compiled function receives: captures + fixed_params + 1 (rest list)
-    let total_compiled_params = ncaptures + fixed_count + 1;
+
+    // Entry point for arguments already shaped `(fixed…, rest)`.
+    let packed: cljrs_value::NativeFnFunc = {
+        let captured_values = captured_values.clone();
+        Arc::new(move |args: &[Value]| {
+            in_alloc_frame(|| call_with_captures(fn_addr, &captured_values, args))
+        })
+    };
 
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: Some(Arc::new(cljrs_value::CompiledShape {
+            max_fixed: None,
+            variadic: Some((fixed_count, packed.clone())),
+        })),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: name.clone(),
         arity: cljrs_value::Arity::Variadic { min: fixed_count },
         func: Arc::new(move |args: &[Value]| {
-            in_alloc_frame(|| {
-                if args.len() < fixed_count {
-                    return Err(cljrs_value::ValueError::ArityError {
-                        name: "compiled-fn".to_string(),
-                        expected: format!("{fixed_count}+"),
-                        got: args.len(),
-                    });
-                }
-
-                let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_compiled_params);
-
-                // Add captured values
-                for cap in captured_values.iter() {
-                    all_ptrs.push(box_val(cap.clone()));
-                }
-
-                // Add fixed args
-                for arg in &args[..fixed_count] {
-                    all_ptrs.push(box_val(arg.clone()));
-                }
-
-                // Pack remaining args into a list for the rest parameter
-                let rest_args: Vec<Value> = args[fixed_count..].to_vec();
-                let rest_list = if rest_args.is_empty() {
-                    Value::Nil
-                } else {
-                    Value::List(GcPtr::new(PersistentList::from_iter(rest_args)))
-                };
-                all_ptrs.push(box_val(rest_list));
-
-                let result_ptr =
-                    unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_compiled_params) };
-                compiled_result(result_ptr)
-            })
+            if args.len() < fixed_count {
+                return Err(cljrs_value::ValueError::ArityError {
+                    name: "compiled-fn".to_string(),
+                    expected: format!("{fixed_count}+"),
+                    got: args.len(),
+                });
+            }
+            in_alloc_frame(|| packed(&pack_args(fixed_count, args)))
         }),
     };
 
@@ -2449,10 +2435,32 @@ pub unsafe extern "C" fn rt_make_fn_multi(
         cljrs_value::Arity::Variadic { min: min_params }
     };
 
+    let max_fixed = arity_table
+        .iter()
+        .filter(|(_, _, v)| !v)
+        .map(|(_, pc, _)| *pc)
+        .max();
+    // The variadic arity's entry point, taking `(fixed…, rest)`.
+    let variadic = arity_table
+        .iter()
+        .find(|(_, _, v)| *v)
+        .map(|&(fn_addr, fixed_count, _)| {
+            let captured_values = captured_values.clone();
+            let packed: cljrs_value::NativeFnFunc = Arc::new(move |args: &[Value]| {
+                in_alloc_frame(|| call_with_captures(fn_addr, &captured_values, args))
+            });
+            (fixed_count, packed)
+        });
+    let shape = cljrs_value::CompiledShape {
+        max_fixed,
+        variadic: variadic.clone(),
+    };
+
     let fn_name = name.clone();
     let native_fn = cljrs_value::NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: Some(Arc::new(shape)),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name,
@@ -2463,42 +2471,14 @@ pub unsafe extern "C" fn rt_make_fn_multi(
                 // Try exact match on fixed arities first.
                 let matched = arity_table.iter().find(|(_, pc, v)| !v && *pc == argc);
                 if let Some(&(fn_addr, _pc, _v)) = matched {
-                    let total_params = ncaptures + argc;
-                    let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_params);
-                    for cap in captured_values.iter() {
-                        all_ptrs.push(box_val(cap.clone()));
-                    }
-                    for arg in args {
-                        all_ptrs.push(box_val(arg.clone()));
-                    }
-                    let result_ptr =
-                        unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_params) };
-                    return compiled_result(result_ptr);
+                    return call_with_captures(fn_addr, &captured_values, args);
                 }
 
                 // Try variadic arity (argc >= fixed_count).
-                let variadic_match = arity_table.iter().find(|(_, pc, v)| *v && argc >= *pc);
-                if let Some(&(fn_addr, fixed_count, _)) = variadic_match {
-                    // Compiled function receives: captures + fixed_params + 1 (rest list)
-                    let total_compiled = ncaptures + fixed_count + 1;
-                    let mut all_ptrs: Vec<*const Value> = Vec::with_capacity(total_compiled);
-                    for cap in captured_values.iter() {
-                        all_ptrs.push(box_val(cap.clone()));
-                    }
-                    for arg in &args[..fixed_count] {
-                        all_ptrs.push(box_val(arg.clone()));
-                    }
-                    // Pack remaining args into a list
-                    let rest_args: Vec<Value> = args[fixed_count..].to_vec();
-                    let rest_list = if rest_args.is_empty() {
-                        Value::Nil
-                    } else {
-                        Value::List(GcPtr::new(PersistentList::from_iter(rest_args)))
-                    };
-                    all_ptrs.push(box_val(rest_list));
-                    let result_ptr =
-                        unsafe { rt_call_compiled(fn_addr, all_ptrs.as_ptr(), total_compiled) };
-                    return compiled_result(result_ptr);
+                if let Some((fixed_count, packed)) = &variadic
+                    && argc >= *fixed_count
+                {
+                    return packed(&pack_args(*fixed_count, args));
                 }
 
                 // No matching arity found.
@@ -2522,282 +2502,49 @@ pub unsafe extern "C" fn rt_make_fn_multi(
     box_val(Value::NativeFunction(GcPtr::new(native_fn)))
 }
 
+/// `args` as `(fixed…, rest)`: the arguments past `fixed_count` as a list, or
+/// nil.
+fn pack_args(fixed_count: usize, args: &[Value]) -> Vec<Value> {
+    let mut packed = args[..fixed_count].to_vec();
+    let rest = &args[fixed_count..];
+    packed.push(if rest.is_empty() {
+        Value::Nil
+    } else {
+        Value::List(GcPtr::new(PersistentList::from_iter(rest.to_vec())))
+    });
+    packed
+}
+
+/// Call the compiled function at `fn_addr` with its captures followed by `args`.
+fn call_with_captures(
+    fn_addr: usize,
+    captures: &[Value],
+    args: &[Value],
+) -> cljrs_value::ValueResult<Value> {
+    let ptrs: Vec<*const Value> = captures
+        .iter()
+        .chain(args)
+        .map(|value| box_val(value.clone()))
+        .collect();
+    let result_ptr = unsafe { rt_call_compiled(fn_addr, ptrs.as_ptr(), ptrs.len()) };
+    compiled_result(result_ptr)
+}
+
 /// Call a compiled function by passing arguments through a pointer array.
 ///
-/// This is a trampoline: the compiled function expects individual pointer-sized
-/// arguments, but we have them in an array. We dispatch based on the argument
-/// count (up to a reasonable maximum).
+/// `nargs` counts captures as well as parameters.  Codegen rejects closures
+/// wider than [`cljrs_ir::MAX_NATIVE_ARITY`], so every closure value fits.
 ///
 /// # Safety
-/// `fn_addr` must be a valid function pointer. `args` must point to `nargs`
-/// valid `*const Value` pointers.
+/// `fn_addr` must be a valid function pointer taking `nargs` arguments.
+/// `args` must point to `nargs` valid `*const Value` pointers.
 unsafe fn rt_call_compiled(
     fn_addr: usize,
     args: *const *const Value,
     nargs: usize,
 ) -> *const Value {
     let args = unsafe { std::slice::from_raw_parts(args, nargs) };
-
-    match nargs {
-        0 => {
-            let f: extern "C" fn() -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f()
-        }
-        1 => {
-            let f: extern "C" fn(*const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0])
-        }
-        2 => {
-            let f: extern "C" fn(*const Value, *const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1])
-        }
-        3 => {
-            let f: extern "C" fn(*const Value, *const Value, *const Value) -> *const Value =
-                unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2])
-        }
-        4 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3])
-        }
-        5 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3], args[4])
-        }
-        6 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(args[0], args[1], args[2], args[3], args[4], args[5])
-        }
-        7 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-            )
-        }
-        8 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-            )
-        }
-        9 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-            )
-        }
-        10 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9],
-            )
-        }
-        11 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10],
-            )
-        }
-        12 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11],
-            )
-        }
-        13 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12],
-            )
-        }
-        14 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13],
-            )
-        }
-        15 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13], args[14],
-            )
-        }
-        16 => {
-            let f: extern "C" fn(
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-                *const Value,
-            ) -> *const Value = unsafe { std::mem::transmute(fn_addr) };
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11], args[12], args[13], args[14], args[15],
-            )
-        }
-        _ => {
-            // The compiled-function trampoline supports up to a fixed maximum
-            // arity (captures + params).  Exceeding it is rare but must never
-            // silently corrupt results (the previous behaviour returned nil,
-            // which produced wrong answers, e.g. a reduce over a let-bound
-            // collection whose closure over-captures enclosing locals).  Log
-            // loudly and surface a thrown error.  `total_params = ncaptures +
-            // param_count`, so this only triggers for closures that capture an
-            // unusually large number of enclosing locals.
-            eprintln!(
-                "[rt] error: compiled function arity {nargs} exceeds trampoline maximum (16)"
-            );
-            signal_error(cljrs_value::ValueError::Thrown(Value::Str(GcPtr::new(
-                format!("compiled function arity {nargs} exceeds trampoline maximum (16)"),
-            ))));
-            rt_const_nil()
-        }
-    }
+    unsafe { cljrs_runtime::tiered::jit_state::dispatch_jit_call(fn_addr as *const (), args) }
 }
 
 // ── Global variable access ──────────────────────────────────────────────────
@@ -2874,6 +2621,19 @@ pub unsafe extern "C" fn rt_load_global(
         if let Some(val) = globals.lookup_in_ns(&current_ns, &format!("{ns}/{name}")) {
             return box_or_intern_val(val);
         }
+        // JVM class names resolve to themselves, as on the other tiers.
+        if cljrs_runtime::interp::eval::is_jvm_class_name(name) {
+            return box_val(Value::symbol(cljrs_value::Symbol::simple(name)));
+        }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        let problem = if globals.lookup_var_in_ns(&resolved, name).is_some() {
+            "unbound var"
+        } else {
+            "var not found"
+        };
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "{problem} {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }
@@ -2970,6 +2730,10 @@ pub unsafe extern "C" fn rt_load_var(
         {
             return box_val(Value::Var(var));
         }
+        let resolved = globals.resolve_ns_part_in(&current_ns, ns);
+        return throw_error(cljrs_value::ValueError::Other(format!(
+            "var not found {resolved}/{name}"
+        )));
     }
     rt_const_nil()
 }
@@ -3568,15 +3332,11 @@ pub unsafe extern "C" fn rt_atom_swap(
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_apply(f: *const Value, arglist: *const Value) -> *const Value {
     let f = unsafe { val_ref(f) }.clone();
-    let arglist = unsafe { val_ref(arglist) };
+    let args = vec![unsafe { val_ref(arglist) }.clone()];
 
     let _root = cljrs_runtime::env::gc_roots::root_value(&f);
-    let args = match cljrs_runtime::builtins::builtins::value_to_seq(arglist) {
-        Ok(args) => args,
-        Err(error) => return signal_error(error),
-    };
 
-    match cljrs_runtime::env::callback::invoke(&f, args) {
+    match cljrs_runtime::env::callback::invoke_apply(&f, args) {
         Ok(result) => box_val(result),
         Err(error) => signal_error(error),
     }
@@ -5327,6 +5087,11 @@ pub unsafe extern "C" fn rt_call_ic(
                         .protocol
                         .get()
                         .protect_implementation(&entry.tag, &pf_ref.method_name);
+                    #[cfg(feature = "no-gc")]
+                    pf_ref
+                        .protocol
+                        .get()
+                        .protect_implementation("Object", &pf_ref.method_name);
                     drop(guard);
                     jit_stats::PROTO_IC_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return invoke_boxed(&impl_fn, unsafe { collect_args(args, nargs as i64) });
@@ -5339,19 +5104,11 @@ pub unsafe extern "C" fn rt_call_ic(
         // `rt_call` for the canonical error path.
         jit_stats::PROTO_IC_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tag = cljrs_runtime::env::apply::type_tag_of(dispatch_val);
-        let impl_fn = {
-            let impls = pf_ref.protocol.get().impls.lock().unwrap();
-            impls
-                .get(tag.as_ref())
-                .and_then(|m| m.get(pf_ref.method_name.as_ref()))
-                .cloned()
-        };
+        let impl_fn = pf_ref
+            .protocol
+            .get()
+            .lookup_implementation(&tag, &pf_ref.method_name);
         if let Some(impl_fn) = impl_fn {
-            #[cfg(feature = "no-gc")]
-            pf_ref
-                .protocol
-                .get()
-                .protect_implementation(&tag, &pf_ref.method_name);
             ensure_ic_tracer_registered();
             let entry = ProtoIcEntry {
                 callee: callee_id,

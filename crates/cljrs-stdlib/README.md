@@ -38,7 +38,7 @@ src/
     set.cljrs             Clojure source for clojure.set   (ns decl; natives pre-registered)
     template.cljrs        Pure Clojure implementation of clojure.template
     test.cljrs            Pure Clojure implementation of clojure.test
-    walk.cljrs            Pure Clojure implementation of clojure.walk
+    walk.cljrs            Pure Clojure implementation of clojure.walk, preserving collection metadata
     data.cljrs            Pure Clojure implementation of clojure.data
     zip.cljrs             Pure Clojure implementation of clojure.zip
     edn.cljrs             Clojure source for clojure.edn (ns decl; natives pre-registered)
@@ -123,12 +123,36 @@ replaces all occurrences and `replace-first` replaces only the first.
 `union`, `intersection`, `difference`, `subset?`, `superset?`,
 `select`, `map-invert`
 
+### clojure.test exception assertions
+
+`(is (thrown? C body...))` and `(is (thrown-with-msg? C re body...))` pass when
+the body throws something that `(catch C e ...)` would handle, and `is` returns
+the exception.  No throw is a failure.  An exception that `C` does not match is
+an error.  For `thrown-with-msg?`, a message that `re-find` rejects is a
+failure.  The classless `(thrown? (f))` accepts any exception.
+
+The runtime has no exception class hierarchy.  `Object`, `Exception`,
+`Throwable`, `Error`, `:default` and `ExceptionInfo` (with any package prefix)
+match every thrown value.  Every other name, including `RuntimeException`,
+`IllegalArgumentException` and `ArithmeticException`, matches nothing, so an
+assertion that names one reports an error.
+
+### clojure.data and clojure.spec.alpha notes
+
+`clojure.data/diff` keeps keys and indices whose value is nil, and compares
+arrays as sequential collections.  `(s/def k nil)` removes `k` from the spec
+registry.
+
 ### clojure.spec.alpha functions and macros
 
 A from-scratch, spec-compatible-in-spirit implementation of the core spec
 engine: predicate/set/keyword specs, `and`/`or` composition, `keys`/`merge`,
 the derivative-based regex engine (`cat`/`alt`/`*`/`+`/`?`/`&`), collection
 specs, and fn-specs (`fdef`/`fspec`).
+
+`form` and the `:pred` of `explain-data` carry fully qualified symbols, as
+upstream does; `describe` and `explain-str` abbreviate them. The macros resolve
+symbols at macroexpansion time, in the namespace that writes the call.
 
 Macros: `def`, `spec`, `and`, `or`, `keys`, `merge`, `cat`, `alt`, `*`, `+`,
 `?`, `&`, `every`, `coll-of`, `every-kv`, `map-of`, `tuple`, `nilable`,
@@ -147,9 +171,12 @@ deviations)
   `stest/check`/`stest/check-fn` all throw a clear `ex-info` instead of
   running test.check. `s/with-gen` stores the generator fn without ever
   invoking it.
-- `s/form` and `s/describe` show forms exactly as written (unqualified) —
-  they do not auto-qualify bare symbols to `clojure.core` the way upstream
-  does.
+- `s/form` of `int-in` and `double-in` is the call itself,
+  `(clojure.spec.alpha/int-in 1 10)`, not upstream's expansion to `s/and`.
+- `fspec` forms list the options as written; upstream always lists `:args`,
+  `:ret` and `:fn`.
+- A function value with no written form (`(s/form odd?)`) is named by a var
+  that holds it, else `::s/unknown`.
 - `multi-spec` unform re-dispatches by calling the multimethod on the
   *conformed* value rather than applying JVM spec's `retag` mechanism.
 - `check-asserts` takes effect immediately (read at assert-expansion time),

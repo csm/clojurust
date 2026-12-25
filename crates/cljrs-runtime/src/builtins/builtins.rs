@@ -1206,6 +1206,13 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
         "tap>",
         "Sends val to any registered tap functions asynchronously; returns true.",
     ),
+    // Namespaces
+    (
+        "use",
+        "Loads each namespace and refers its public vars into the current one. \
+         Takes the specs of (ns ... (:use ...)): :only, :exclude, :rename, :as \
+         and prefix lists.",
+    ),
     // Interop
     (
         "new",
@@ -1833,6 +1840,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ),
         // interop
         ("new", Arity::Variadic { min: 1 }, builtin_new),
+        ("use", Arity::Variadic { min: 1 }, builtin_use),
         (
             "Exception.",
             Arity::Variadic { min: 1 },
@@ -1950,6 +1958,37 @@ pub fn register_experimental(globals: &Arc<GlobalEnv>, ns: &str) {
 // Bootstrap Clojure source defining higher-order functions.
 pub const BOOTSTRAP_SOURCE: &str = include_str!("bootstrap.cljrs");
 pub const CLOJURE_TEST_SOURCE: &str = include_str!("clojure_test.cljrs");
+
+/// Intern the native helpers that the embedded `clojure.test` sources call.
+/// Must run before either source is evaluated.
+pub fn register_clojure_test_natives(globals: &Arc<GlobalEnv>) {
+    const NAME: &str = "-catch-matches?";
+    let helper = NativeFn::new(NAME, Arity::Fixed(2), builtin_catch_matches_q);
+    globals.intern(
+        "clojure.test",
+        Arc::from(NAME),
+        Value::NativeFunction(GcPtr::new(helper)),
+    );
+}
+
+/// `(clojure.test/-catch-matches? class value)` — would `(catch class e …)`
+/// handle `value`? `thrown?` asks this rather than relying on a typed `catch`,
+/// so that every execution tier applies the one rule.
+fn builtin_catch_matches_q(args: &[Value]) -> ValueResult<Value> {
+    let class = match args[0].unwrap_meta() {
+        Value::Symbol(s) => s.get().full_name(),
+        Value::Keyword(k) => k.get().name.to_string(),
+        other => {
+            return Err(ValueError::WrongType {
+                expected: "class name",
+                got: other.type_name().to_string(),
+            });
+        }
+    };
+    Ok(Value::Bool(crate::interp::special::catch_type_matches(
+        &class, &args[1],
+    )))
+}
 // Clojure source for the experimental namespace (see `EXPERIMENTAL_NS`).
 pub const EXPERIMENTAL_SOURCE: &str = include_str!("experimental.cljrs");
 
@@ -2541,6 +2580,9 @@ fn builtin_sub_quote(args: &[Value]) -> ValueResult<Value> {
         NumCat::Double if !args.is_empty() => builtin_sub(args),
         NumCat::Long if !args.is_empty() => {
             let mut sum = numeric_as_bigint(&args[0])?;
+            if args.len() == 1 {
+                sum = -sum;
+            }
             for v in args[1..].iter() {
                 sum -= numeric_as_bigint(v)?;
             }
@@ -4180,7 +4222,7 @@ fn builtin_rseq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     // Iteratively unwrap lazy seqs to avoid stack overflow.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4322,7 +4364,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_first(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_first(args: &[Value]) -> ValueResult<Value> {
     // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4364,7 +4406,7 @@ fn builtin_first(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
     // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4462,10 +4504,13 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
             let new_list = PersistentList::cons(head, Arc::new(tail));
             Ok(Value::List(GcPtr::new(new_list)))
         }
-        v => Err(ValueError::WrongType {
-            expected: "seq",
-            got: v.type_name().to_string(),
-        }),
+        Value::WithMeta(inner, _) => builtin_cons(&[head, inner.as_ref().clone()]),
+        // Arrays, queues and records.
+        other => {
+            let tail = PersistentList::from_iter(value_to_seq(other)?);
+            let new_list = PersistentList::cons(head, Arc::new(tail));
+            Ok(Value::List(GcPtr::new(new_list)))
+        }
     }
 }
 
@@ -4776,7 +4821,7 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
                 }
             }
         }
-        _ => (None, Value::Nil),
+        _ => return concat_first_rest(&builtin_seq(std::slice::from_ref(val))?),
     })
 }
 
@@ -7747,15 +7792,27 @@ fn builtin_ceil(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ceil()))
 }
 fn builtin_round(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Long(numeric_as_f64(&args[0])?.round() as i64))
+    let x = numeric_as_f64(&args[0])?;
+    let floor = x.floor();
+    Ok(Value::Long(if x - floor >= 0.5 {
+        (floor as i64).saturating_add(1)
+    } else {
+        floor as i64
+    }))
 }
 fn builtin_sqrt(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.sqrt()))
 }
 fn builtin_pow(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Double(
-        numeric_as_f64(&args[0])?.powf(numeric_as_f64(&args[1])?),
-    ))
+    let base = numeric_as_f64(&args[0])?;
+    let exp = numeric_as_f64(&args[1])?;
+    Ok(Value::Double(if exp == 0.0 {
+        1.0
+    } else if (base.abs() == 1.0 && exp.is_infinite()) || (base == 1.0 && exp.is_nan()) {
+        f64::NAN
+    } else {
+        base.powf(exp)
+    }))
 }
 fn builtin_log(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ln()))
@@ -7896,17 +7953,19 @@ fn builtin_sort(args: &[Value]) -> ValueResult<Value> {
         let comp = args[0].clone();
         let mut items = value_to_seq(&args[1])?;
         merge_sort(&mut items, &|a, b| invoke_compare(&comp, a, b))?;
-        match &args[1] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     } else {
         // (sort coll)
         let mut items = value_to_seq(&args[0])?;
         merge_sort(&mut items, &|a, b| value_compare_result(a, b))?;
-        match &args[0] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     }
 }
@@ -8014,9 +8073,10 @@ fn builtin_sort_by(args: &[Value]) -> ValueResult<Value> {
         return Err(err);
     }
     let sorted: Vec<Value> = indices.into_iter().map(|i| items[i].clone()).collect();
-    match coll {
-        Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-        _ => Ok(cons_from_iter(sorted)),
+    if sorted.is_empty() {
+        Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+    } else {
+        Ok(cons_from_iter(sorted))
     }
 }
 
@@ -8174,8 +8234,7 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let tag = type_tag_of(&args[1]);
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(tag.as_ref())))
+    Ok(Value::Bool(proto.get().implements_type(&tag)))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8189,6 +8248,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let type_tag: Arc<str> = match &args[1] {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         Value::Keyword(k) => Arc::from(k.get().name.as_ref()),
@@ -8199,6 +8259,8 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
+    // Direct extensions only, as in Clojure: the Object fallback makes a value
+    // satisfy the protocol, but does not make its type an extender.
     let impls = proto.get().impls.lock().unwrap();
     Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
 }
@@ -8385,7 +8447,10 @@ pub(crate) fn builtin_compare_and_set(args: &[Value]) -> ValueResult<Value> {
             // Lock-free CAS: succeed only if the live value still equals the
             // expected one, by content, at the moment of the atomic store.
             let cur = sa.deref_val();
-            if demote(&cur) != args[1] {
+            // `identical` covers NaN, which is never equal to itself and would
+            // otherwise make every deref/CAS retry loop spin forever.
+            let live = demote(&cur);
+            if live != args[1] && !live.identical(&args[1]) {
                 return Ok(Value::Bool(false));
             }
             let sv = promote(&args[2]).map_err(PromoteError::into_value_error)?;
@@ -8663,6 +8728,7 @@ fn builtin_protocol_fn(args: &[Value]) -> ValueResult<Value> {
 /// Returns nil.
 fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
     let type_tag: Arc<str> = match args[0].unwrap_meta() {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         v => {
@@ -8719,6 +8785,26 @@ fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
         }
     }
     cljrs_value::bump_protocol_generation();
+    Ok(Value::Nil)
+}
+
+/// `(use '[some.ns :only [x]] …)` — `require` plus refer, into the current
+/// namespace.
+fn builtin_use(args: &[Value]) -> ValueResult<Value> {
+    let (globals, current_ns) = crate::env::callback::capture_eval_context()
+        .ok_or_else(|| ValueError::Other("use called outside eval context".into()))?;
+    let mut specs = Vec::new();
+    for arg in args {
+        let span = cljrs_types::span::Span::new(Arc::new("<use>".to_string()), 0, 0, 1, 1);
+        let form = crate::interp::macros::value_to_form(arg, span)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+        specs
+            .extend(crate::interp::special::parse_use_spec_form(&form).map_err(ValueError::Other)?);
+    }
+    for spec in &specs {
+        crate::env::loader::load_ns(globals.clone(), spec, &current_ns)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+    }
     Ok(Value::Nil)
 }
 
@@ -9402,6 +9488,41 @@ mod doc_tests {
     use super::*;
     use crate::ExecutionMode;
     use crate::env::env::GlobalEnv;
+
+    #[test]
+    fn java_round_and_pow_edge_cases() {
+        for (input, expected) in [
+            (f64::NAN, 0),
+            (f64::INFINITY, i64::MAX),
+            (f64::NEG_INFINITY, i64::MIN),
+            (0.49999999999999994, 0),
+            (4503599627370497.0, 4503599627370497),
+            (-4.5, -4),
+            (-1.5, -1),
+            (-0.5, 0),
+            (0.5, 1),
+            (1.5, 2),
+        ] {
+            assert_eq!(
+                builtin_round(&[Value::Double(input)]).unwrap(),
+                Value::Long(expected)
+            );
+        }
+        for base in [1.0, -1.0] {
+            for exp in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(
+                    matches!(builtin_pow(&[Value::Double(base), Value::Double(exp)]).unwrap(), Value::Double(x) if x.is_nan())
+                );
+            }
+        }
+        assert!(
+            matches!(builtin_pow(&[Value::Double(1.0), Value::Double(f64::NAN)]).unwrap(), Value::Double(x) if x.is_nan())
+        );
+        assert!(matches!(
+            builtin_pow(&[Value::Double(f64::NAN), Value::Double(0.0)]).unwrap(),
+            Value::Double(1.0)
+        ));
+    }
 
     // `register_all` never calls back into the evaluator, so the mode here
     // only picks which dispatch path an (unreachable) call would take.
