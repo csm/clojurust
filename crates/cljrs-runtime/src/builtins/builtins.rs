@@ -8199,7 +8199,10 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
-    Ok(Value::Bool(proto.get().implements_type(&type_tag)))
+    // Direct extensions only, as in Clojure: the Object fallback makes a value
+    // satisfy the protocol, but does not make its type an extender.
+    let impls = proto.get().impls.lock().unwrap();
+    Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
 }
 
 /// `(extenders protocol)` — the types that extend `protocol`, as symbols.

@@ -184,7 +184,7 @@ fn object_extension_falls_back_and_specific_extensions_win() {
                  (extend-protocol IFallback Long (fallback [x] :long))
                  (pr-str [before (call-fallback 1) (call-fallback \"x\")])"
         ),
-        "[[:object :object :object :object true false true (Object)] :long :object]"
+        "[[:object :object :object :object true false false (Object)] :long :object]"
     );
 }
 
