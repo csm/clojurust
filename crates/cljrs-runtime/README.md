@@ -34,6 +34,8 @@ environment's address.
 The core bootstrap includes `lazy-cat`, `reductions`, `while`, `reset-vals!`,
 and `swap-vals!`; the atom operations return the committed old and new values.
 
+Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions.
+
 ## File layout
 
 ```
@@ -437,6 +439,10 @@ pub fn resolve_ns_part_in(&self, current_ns: &str, ns_part: &str) -> Arc<str>;
 /// names an earlier `refer-clojure` left out.
 pub fn refer_all(&self, dst_ns: &str, src_ns: &str);
 pub fn refer_named(&self, dst_ns: &str, src_ns: &str, names: &[Arc<str>]);
+
+/// `use`: refer `src_ns`'s publics, narrowed by `filter`. A name `dst_ns`
+/// interns is left alone; a missing or private name in `:only` is an error.
+pub fn refer_use(&self, dst_ns: &str, src_ns: &str, filter: &UseFilter) -> Result<(), String>;
 
 /// The automatic `clojure.core` refer every namespace starts with, narrowed
 /// by `dst_ns`'s `ReferClojureFilter`.  This — not `refer_all` — is what
@@ -1430,6 +1436,33 @@ impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
 
+### `use`
+
+`(ns … (:use …))` and the `clojure.core/use` native both parse each spec with
+`interp::special::parse_use_spec_form(form) -> Result<Vec<RequireSpec>, String>`
+(lib symbols, `[lib :only … :exclude … :rename {…} :as …]`, prefix lists; the
+`:reload`/`:reload-all`/`:verbose` flags are ignored) and load it with the
+ordinary `load_ns`, as `RequireRefer::Use(UseFilter { only, exclude, rename })`.
+`use` is a function, not a special form, so a user `use` shadows it; the
+transaction policy denies it, as it does `require`.
+
+### Constructor syntax (`new`, `Name.`)
+
+`deftype*` records each type's constructor fields in `GlobalEnv`
+(`register_type_fields(tag, TypeFields)` / `type_fields(tag)`, where
+`TypeFields = Arc<[(Arc<str>, bool)]>` of name and mutability). `new`
+(`builtins/new.rs`) builds the instance from them, so it does not go through the
+user-visible `->Name` var; a wrong field count is an `ArityError`.
+
+`interp::macros::rewrite_constructor(head, args, env, shadowed,
+known_type_only)` is the single rewrite every tier uses: `(Name. args…)` →
+`(clojure.core/new Name args…)` unless `Name.` is a local or var, and a
+class-style `my.ns.Name` → `my.ns/Name`. `eval_call` and the async evaluator
+call it directly; IR and AOT reach it through macroexpansion (so the nREPL
+macroexpand ops show the `new` form too).
+`macroexpand_all_with_bound(form, env, bound)` is `macroexpand_all` for a
+function body whose params are not in `env`'s frames.
+
 ---
 
 ## Module `tiered`
@@ -1489,7 +1522,8 @@ pub mod lower {
 
     // Phase 10.7 — the two halves of lowering, split for background use:
     /// Macro-expand a body on the calling thread (macros need the interpreter).
-    pub fn macroexpand_body(body: &[Form], env: &mut Env) -> Vec<Form>;
+    /// `bound` names the arity's params and rest param.
+    pub fn macroexpand_body(body: &[Form], env: &mut Env, bound: &[Arc<str>]) -> Vec<Form>;
     /// Env-free lowering of an already-expanded body; callable off-thread.
     /// `arity_id: Some(id)` uses defn_registry::snapshot_externals (atomic
     /// dependent recording, required off the mutator thread); `None` uses the

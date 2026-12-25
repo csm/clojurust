@@ -1206,6 +1206,13 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
         "tap>",
         "Sends val to any registered tap functions asynchronously; returns true.",
     ),
+    // Namespaces
+    (
+        "use",
+        "Loads each namespace and refers its public vars into the current one. \
+         Takes the specs of (ns ... (:use ...)): :only, :exclude, :rename, :as \
+         and prefix lists.",
+    ),
     // Interop
     (
         "new",
@@ -1833,6 +1840,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ),
         // interop
         ("new", Arity::Variadic { min: 1 }, builtin_new),
+        ("use", Arity::Variadic { min: 1 }, builtin_use),
         (
             "Exception.",
             Arity::Variadic { min: 1 },
@@ -8223,8 +8231,7 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let tag = type_tag_of(&args[1]);
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(tag.as_ref())))
+    Ok(Value::Bool(proto.get().implements_type(&tag)))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8238,6 +8245,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
         }
     };
     let type_tag: Arc<str> = match &args[1] {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         Value::Keyword(k) => Arc::from(k.get().name.as_ref()),
@@ -8248,6 +8256,8 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
+    // Direct extensions only, as in Clojure: the Object fallback makes a value
+    // satisfy the protocol, but does not make its type an extender.
     let impls = proto.get().impls.lock().unwrap();
     Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
 }
@@ -8715,6 +8725,7 @@ fn builtin_protocol_fn(args: &[Value]) -> ValueResult<Value> {
 /// Returns nil.
 fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
     let type_tag: Arc<str> = match args[0].unwrap_meta() {
+        Value::Nil => Arc::from("nil"),
         Value::Symbol(s) => Arc::from(s.get().name.as_ref()),
         Value::Str(s) => Arc::from(s.get().as_str()),
         v => {
@@ -8771,6 +8782,26 @@ fn builtin_extend(args: &[Value]) -> ValueResult<Value> {
         }
     }
     cljrs_value::bump_protocol_generation();
+    Ok(Value::Nil)
+}
+
+/// `(use '[some.ns :only [x]] …)` — `require` plus refer, into the current
+/// namespace.
+fn builtin_use(args: &[Value]) -> ValueResult<Value> {
+    let (globals, current_ns) = crate::env::callback::capture_eval_context()
+        .ok_or_else(|| ValueError::Other("use called outside eval context".into()))?;
+    let mut specs = Vec::new();
+    for arg in args {
+        let span = cljrs_types::span::Span::new(Arc::new("<use>".to_string()), 0, 0, 1, 1);
+        let form = crate::interp::macros::value_to_form(arg, span)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+        specs
+            .extend(crate::interp::special::parse_use_spec_form(&form).map_err(ValueError::Other)?);
+    }
+    for spec in &specs {
+        crate::env::loader::load_ns(globals.clone(), spec, &current_ns)
+            .map_err(crate::env::callback::eval_error_to_value_error)?;
+    }
     Ok(Value::Nil)
 }
 

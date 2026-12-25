@@ -267,7 +267,15 @@ fn request_background_lower(f: &CljxFn, caller_env: &mut Env) {
             rest_param: a.rest_param.clone(),
             destructure_params: a.destructure_params.clone(),
             destructure_rest: a.destructure_rest.clone(),
-            expanded_body: crate::tiered::lower::macroexpand_body(&a.body, caller_env),
+            expanded_body: crate::tiered::lower::macroexpand_body(
+                &a.body,
+                caller_env,
+                &a.params
+                    .iter()
+                    .chain(a.rest_param.iter())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
             param_hints: a.param_hints.clone(),
         })
         .collect();

@@ -86,6 +86,26 @@ impl Protocol {
             drop(previous);
         }
     }
+    /// Resolve a method by type, falling back to Object for non-nil values.
+    pub fn lookup_implementation(&self, tag: &str, method: &str) -> Option<Value> {
+        let impls = self.impls.lock().unwrap();
+        let exact = impls.get(tag);
+        let (owner, methods) = match exact {
+            Some(methods) => (tag, methods),
+            None if tag != "nil" => ("Object", impls.get("Object")?),
+            None => return None,
+        };
+        let value = methods.get(method)?.clone();
+        self.protect_implementation(owner, method);
+        Some(value)
+    }
+
+    /// Whether a type has an implementation, including the non-nil Object fallback.
+    pub fn implements_type(&self, tag: &str) -> bool {
+        let impls = self.impls.lock().unwrap();
+        impls.contains_key(tag) || (tag != "nil" && impls.contains_key("Object"))
+    }
+
     /// Borrow a cached implementation without allocating a composite key.
     pub fn protect_implementation(&self, tag: &str, method: &str) {
         #[cfg(feature = "no-gc")]

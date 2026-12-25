@@ -19,6 +19,17 @@ pub enum RequireRefer {
     None,
     All,
     Named(Vec<Arc<str>>),
+    /// `use`: every public var, narrowed by the filter.
+    Use(UseFilter),
+}
+
+/// The `:only`, `:exclude` and `:rename` options of a `use` spec.
+#[derive(Debug, Clone, Default)]
+pub struct UseFilter {
+    pub only: Option<Vec<Arc<str>>>,
+    pub exclude: Vec<Arc<str>>,
+    /// `(name in the used namespace, name referred as)`.
+    pub rename: Vec<(Arc<str>, Arc<str>)>,
 }
 
 /// A parsed `require` specification.
@@ -30,6 +41,9 @@ pub struct RequireSpec {
     pub alias: Option<Arc<str>>,
     pub refer: RequireRefer,
 }
+
+/// A type's constructor fields in declaration order, as `(name, mutable?)`.
+pub type TypeFields = Arc<[(Arc<str>, bool)]>;
 
 // ── Frame ─────────────────────────────────────────────────────────────────────
 
@@ -93,6 +107,10 @@ pub struct GlobalEnv {
     /// Signalled whenever a namespace finishes loading (or fails).  A
     /// parking event: a waiting fiber parks, a plain thread blocks.
     pub loading_done: cljrs_value::parking::Event,
+    /// Constructor fields of each `deftype`/`defrecord`, keyed by type tag, as
+    /// `(name, mutable?)`. `new` reads it, so constructing a type does not
+    /// depend on the user-visible `->Name` var.
+    type_fields: RwLock<HashMap<Arc<str>, TypeFields>>,
     /// Built-in namespace sources embedded in the binary.
     /// Checked by `load_ns` before falling back to source-path search.
     pub builtin_sources: RwLock<HashMap<Arc<str>, &'static str>>,
@@ -252,6 +270,7 @@ impl GlobalEnv {
             loading: Mutex::new(HashMap::new()),
             loading_done: cljrs_value::parking::Event::default(),
             builtin_sources: RwLock::new(HashMap::new()),
+            type_fields: RwLock::new(HashMap::new()),
             gc_config: RwLock::new(None),
             execution_mode,
             tier_state: AtomicU8::new(TierState::TreeWalk as u8),
@@ -277,6 +296,17 @@ impl GlobalEnv {
     /// Replace the source path list.
     pub fn set_source_paths(&self, paths: Vec<std::path::PathBuf>) {
         *self.source_paths.write().unwrap() = paths;
+    }
+
+    /// Record the constructor fields of the type tagged `tag`, replacing those
+    /// of an earlier definition.
+    pub fn register_type_fields(&self, tag: Arc<str>, fields: TypeFields) {
+        self.type_fields.write().unwrap().insert(tag, fields);
+    }
+
+    /// The constructor fields of the type tagged `tag`, if it was defined.
+    pub fn type_fields(&self, tag: &str) -> Option<TypeFields> {
+        self.type_fields.read().unwrap().get(tag).cloned()
     }
 
     /// Register an embedded namespace source (called by cljrs-stdlib at startup).
@@ -736,6 +766,56 @@ impl GlobalEnv {
                 dst_refers.insert(name.clone(), var.clone());
             }
         }
+    }
+
+    /// Refer `src_ns`'s public vars into `dst_ns` for `use`, narrowed by
+    /// `filter`. A name `dst_ns` interns itself is left alone. Naming a var in
+    /// `:only` that `src_ns` does not publish is an error.
+    pub fn refer_use(&self, dst_ns: &str, src_ns: &str, filter: &UseFilter) -> Result<(), String> {
+        let map = self.namespaces.read().unwrap();
+        let (Some(src), Some(dst)) = (map.get(src_ns).cloned(), map.get(dst_ns).cloned()) else {
+            return Ok(());
+        };
+        drop(map);
+        if src_ns == dst_ns {
+            return Ok(());
+        }
+        let selected: Vec<(Arc<str>, GcPtr<Var>)> = {
+            let src_interns = src.get().interns.lock().unwrap();
+            match &filter.only {
+                Some(names) => names
+                    .iter()
+                    .map(|name| match src_interns.get(name) {
+                        None => Err(format!("use :only: {name} does not exist in {src_ns}")),
+                        Some(var) if Self::var_is_private(var.get()) => {
+                            Err(format!("use :only: {name} is not public in {src_ns}"))
+                        }
+                        Some(var) => Ok((name.clone(), var.clone())),
+                    })
+                    .collect::<Result<_, _>>()?,
+                None => src_interns
+                    .iter()
+                    .filter(|(_, var)| !Self::var_is_private(var.get()))
+                    .map(|(name, var)| (name.clone(), var.clone()))
+                    .collect(),
+            }
+        };
+        let dst_interns = dst.get().interns.lock().unwrap();
+        let mut dst_refers = dst.get().refers.lock().unwrap();
+        for (name, var) in selected {
+            if filter.exclude.contains(&name) {
+                continue;
+            }
+            let local = filter
+                .rename
+                .iter()
+                .find(|(from, _)| *from == name)
+                .map_or(name, |(_, to)| to.clone());
+            if !dst_interns.contains_key(&local) {
+                dst_refers.insert(local, var);
+            }
+        }
+        Ok(())
     }
 
     /// Register `alias` → `full_ns` in `current_ns`'s alias table.

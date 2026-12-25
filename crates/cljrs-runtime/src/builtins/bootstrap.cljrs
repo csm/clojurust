@@ -1472,12 +1472,13 @@
   "Split a flat extend spec list into ([head impls] ...). Each head is a symbol
   and impls are the method forms that follow it, in source order."
   [specs]
-  (loop [s (seq specs) head nil acc [] out []]
+  (loop [s (seq specs) head nil have-head false acc [] out []]
     (cond
-      (nil? s)            (if head (conj out [head acc]) out)
-      (symbol? (first s)) (recur (next s) (first s) []
-                                 (if head (conj out [head acc]) out))
-      :else               (recur (next s) head (conj acc (first s)) out))))
+      (nil? s) (if have-head (conj out [head acc]) out)
+      (or (symbol? (first s)) (nil? (first s)))
+      (recur (next s) (first s) true []
+             (if have-head (conj out [head acc]) out))
+      :else (recur (next s) head have-head (conj acc (first s)) out))))
 
 (defn extend-impl-map
   "Collapse method forms ((m [a] ...) (m [a b] ...)) into

@@ -752,6 +752,20 @@ async fn eval_call_async(head: &Form, args: &[Form], whole: &Form, env: &mut Env
         return cljrs_runtime::interp::apply::dispatch_method(&s[1..], &target, &argv);
     }
 
+    // `(Name. args…)` constructor sugar, as in `eval_call`.
+    if let Some((head, args)) = cljrs_runtime::interp::macros::rewrite_constructor(
+        head,
+        args,
+        env,
+        &Default::default(),
+        false,
+    ) {
+        let mut parts = vec![head.clone()];
+        parts.extend(args.iter().cloned());
+        let whole = Form::new(FormKind::List(parts), whole.span.clone());
+        return Box::pin(eval_call_async(&head, &args, &whole, env)).await;
+    }
+
     let callee = eval(head, env)?;
     match &callee {
         Value::NativeFunction(nf)

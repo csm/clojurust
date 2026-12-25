@@ -14,6 +14,7 @@ use crate::env::env::Env;
 use crate::env::error::{EvalError, EvalResult, value_error_to_eval_error};
 use crate::interp::destructure::value_to_seq_vec;
 use crate::interp::eval::eval_unscoped as eval;
+use crate::interp::macros::rewrite_constructor;
 
 /// Convert an EvalError to a Value for storage (e.g. agent errors).
 /// Preserves Thrown values (ex-info); other errors become strings.
@@ -248,6 +249,13 @@ pub fn eval_call(
         && is_method_sugar(s)
     {
         return eval_method_call(&s[1..], arg_forms, env);
+    }
+
+    // `(Name. args…)` / `(new my.ns.Name args…)`.
+    if let Some((head, args)) =
+        rewrite_constructor(func_form, arg_forms, env, &Default::default(), false)
+    {
+        return eval_call(None, &head, &args, env);
     }
 
     // Evaluate the callee first.

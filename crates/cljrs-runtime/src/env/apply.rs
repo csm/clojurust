@@ -537,12 +537,12 @@ fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> Eva
             }
 
             let tag = type_tag_of(dispatch_val);
-            let impls = pf_ref.protocol.get().impls.lock().unwrap();
-            let impl_fn = impls
-                .get(tag.as_ref())
-                .and_then(|m| m.get(pf_ref.method_name.as_ref()))
-                .cloned()
+            let impl_fn = pf_ref
+                .protocol
+                .get()
+                .lookup_implementation(&tag, &pf_ref.method_name)
                 .ok_or_else(|| {
+                    let impls = pf_ref.protocol.get().impls.lock().unwrap();
                     EvalError::Runtime(format!(
                         "No implementation of protocol {} for type {}{}",
                         pf_ref.protocol.get().name,
@@ -550,12 +550,6 @@ fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> Eva
                         unqualified_impl_hint(&impls, &tag, &pf_ref.method_name)
                     ))
                 })?;
-            drop(impls);
-            #[cfg(feature = "no-gc")]
-            pf_ref
-                .protocol
-                .get()
-                .protect_implementation(&tag, &pf_ref.method_name);
             let _impl_root = crate::env::gc_roots::root_value(&impl_fn);
             apply_value(&impl_fn, args, env)
         }

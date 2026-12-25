@@ -1404,7 +1404,7 @@ fn test_variadic_multi_arity() {
 
 /// Compile a multi-file program. `deps` is a list of (filename, source) pairs
 /// for dependency files. The main file requires them via `ns`/`require`.
-#[cfg(feature = "aot_full_test")]
+#[allow(dead_code)]
 fn compile_and_run_multi(name: &str, main_source: &str, deps: &[(&str, &str)]) -> String {
     let _guard = AOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -3585,4 +3585,70 @@ fn aot_rejects_functions_wider_than_the_native_maximum() {
         .unwrap()
         .expect("compilation should fail");
     assert!(error.contains("native arguments"), "{error}");
+}
+
+// ── Record constructors (issue #557) ─────────────────────────────────────
+
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn test_record_constructor_syntax() {
+    let out = compile_and_run_multi(
+        "record_ctors",
+        r#"
+(ns record-ctors
+  (:require [ctors.shapes :as s :refer [Box boxed]]))
+(defrecord Local [x])
+(defn make [v] [(Box. v) (new s/Box v) (ctors.shapes.Box. v) (boxed v) (Local. v) (new Local v)])
+(defn shadowed [] (let [Local. (fn [x] x)] (Local. :shadowed)))
+(println (loop [i 0 acc nil]
+           (if (< i 200) (recur (inc i) (mapv :value (take 4 (make i)))) acc)))
+(println (map :x (drop 4 (make 7))))
+(println (= (s/->Box 1) (first (make 1))) (shadowed))
+(println (ex-message (java.lang.Exception. "boom")) (ex-message (new Exception "bang")))
+"#,
+        &[(
+            "ctors/shapes.cljrs",
+            r#"
+(ns ctors.shapes)
+(defrecord Box [value])
+(defmacro boxed [x] `(Box. ~x))
+"#,
+        )],
+    );
+    assert_eq!(
+        out.trim(),
+        "[199 199 199 199]\n(7 7)\ntrue :shadowed\nboom bang"
+    );
+}
+
+// ── `:use` (issue #557) ──────────────────────────────────────────────────
+
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn test_ns_use() {
+    let out = compile_and_run_multi(
+        "ns_use",
+        r#"
+(ns ns-use
+  (:use clojure.set
+        [uselib.core :only [alpha] :rename {alpha a}]
+        (uselib [other :exclude [hidden-one]])))
+(use '[uselib.top :only (top)])
+(println (loop [i 0 acc nil]
+           (if (< i 200) (recur (inc i) [(a) (delta) (top) (count (union #{1} #{2}))]) acc)))
+"#,
+        &[
+            (
+                "uselib/core.cljrs",
+                "(ns uselib.core (:use uselib.deep)) (defn alpha [] (deep))",
+            ),
+            ("uselib/deep.cljrs", "(ns uselib.deep) (defn deep [] :deep)"),
+            (
+                "uselib/other.cljrs",
+                "(ns uselib.other) (defn delta [] :delta) (defn hidden-one [] 1)",
+            ),
+            ("uselib/top.cljrs", "(ns uselib.top) (defn top [] :top)"),
+        ],
+    );
+    assert_eq!(out.trim(), "[:deep :delta :top 2]");
 }
