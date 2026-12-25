@@ -107,12 +107,12 @@ pub struct GlobalEnv {
     /// Signalled whenever a namespace finishes loading (or fails).  A
     /// parking event: a waiting fiber parks, a plain thread blocks.
     pub loading_done: cljrs_value::parking::Event,
-    /// Built-in namespace sources embedded in the binary.
-    /// Checked by `load_ns` before falling back to source-path search.
     /// Constructor fields of each `deftype`/`defrecord`, keyed by type tag, as
     /// `(name, mutable?)`. `new` reads it, so constructing a type does not
     /// depend on the user-visible `->Name` var.
     type_fields: RwLock<HashMap<Arc<str>, TypeFields>>,
+    /// Built-in namespace sources embedded in the binary.
+    /// Checked by `load_ns` before falling back to source-path search.
     pub builtin_sources: RwLock<HashMap<Arc<str>, &'static str>>,
     /// GC configuration for automatic collection based on memory pressure.
     pub gc_config: RwLock<Option<Arc<GcConfig>>>,
