@@ -154,6 +154,13 @@ fn add_use(uses: &mut HashMap<VarId, Vec<UseInfo>>, var: VarId, block: BlockId, 
 
 fn add_uses_for_inst(uses: &mut HashMap<VarId, Vec<UseInfo>>, inst: &Inst, block_id: BlockId) {
     match inst {
+        // `apply` hands its argument seq itself to the callee as the rest
+        // parameter, so the callee can retain any part of it.
+        Inst::CallKnown(_, KnownFn::Apply, args) => {
+            for &arg in args {
+                add_use(uses, arg, block_id, UseKind::StoredInHeap);
+            }
+        }
         Inst::CallKnown(call_dst, func, args) => {
             for (i, &arg) in args.iter().enumerate() {
                 add_use(

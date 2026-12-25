@@ -4180,7 +4180,7 @@ fn builtin_rseq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     // Iteratively unwrap lazy seqs to avoid stack overflow.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4322,7 +4322,7 @@ fn builtin_seq(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_first(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_first(args: &[Value]) -> ValueResult<Value> {
     // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4364,7 +4364,7 @@ fn builtin_first(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_rest(args: &[Value]) -> ValueResult<Value> {
     // Unwrap lazy seqs in a loop: `filter` and friends can nest them deeply.
     let mut val = args[0].unwrap_meta().clone();
     while let Value::LazySeq(ls) = &val {
@@ -4462,10 +4462,13 @@ fn builtin_cons(args: &[Value]) -> ValueResult<Value> {
             let new_list = PersistentList::cons(head, Arc::new(tail));
             Ok(Value::List(GcPtr::new(new_list)))
         }
-        v => Err(ValueError::WrongType {
-            expected: "seq",
-            got: v.type_name().to_string(),
-        }),
+        Value::WithMeta(inner, _) => builtin_cons(&[head, inner.as_ref().clone()]),
+        // Arrays, queues and records.
+        other => {
+            let tail = PersistentList::from_iter(value_to_seq(other)?);
+            let new_list = PersistentList::cons(head, Arc::new(tail));
+            Ok(Value::List(GcPtr::new(new_list)))
+        }
     }
 }
 

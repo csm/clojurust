@@ -1117,10 +1117,31 @@ fn alloc_closure(
     let closure_ns = ns.clone();
     let closure_globals = globals.clone();
 
+    let shape = cljrs_value::CompiledShape {
+        max_fixed: param_counts
+            .iter()
+            .zip(&is_variadic)
+            .filter(|(_, variadic)| !**variadic)
+            .map(|(count, _)| *count)
+            .max(),
+        // The variadic arity's entry point, taking `(fixed…, rest)`.
+        variadic: is_variadic.iter().position(|v| *v).map(|idx| {
+            let captured_values = captured_values.clone();
+            let subfunc = subfuncs[idx].clone();
+            let globals = closure_globals.clone();
+            let ns = closure_ns.clone();
+            let packed: cljrs_value::NativeFnFunc = Arc::new(move |args: &[Value]| {
+                run_ir_closure(&subfunc, &captured_values, args, &globals, &ns)
+            });
+            (param_counts[idx], packed)
+        }),
+    };
+
     // Create a native function that dispatches to the IR interpreter.
     let nf = NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: Some(Arc::new(shape)),
         diagnostic_id: Default::default(),
         captures: captured_values.clone(),
         name: fn_name.as_deref().unwrap_or("<ir-closure>").into(),
@@ -1165,47 +1186,56 @@ fn alloc_closure(
                     ))
                 })?;
 
-                let subfunc = &subfuncs[idx];
-
-                // Build full args: captures + call_args (+ rest list for variadic).
-                let mut full_args = captured_values.to_vec();
-                if is_variadic[idx] {
+                let packed;
+                let args = if is_variadic[idx] {
                     let pc = param_counts[idx];
-                    // Fixed params.
-                    for a in call_args[..pc.min(nargs)].iter() {
-                        full_args.push(a.clone());
-                    }
-                    // Rest as a list.
-                    let rest: Vec<Value> = if nargs > pc {
-                        call_args[pc..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    full_args.push(Value::List(GcPtr::new(PersistentList::from_iter(rest))));
+                    let mut shaped = call_args[..pc].to_vec();
+                    shaped.push(crate::interp::apply::pack_rest(&call_args[pc..]));
+                    packed = shaped;
+                    &packed[..]
                 } else {
-                    full_args.extend_from_slice(call_args);
-                }
+                    call_args
+                };
 
-                // Call back into the interpreter via callback::invoke infrastructure.
-                // We need an Env, which we get from the callback context.
-                let result = crate::env::callback::with_eval_context(|env| {
-                    interpret_ir(subfunc, full_args, &closure_globals, &closure_ns, env)
-                });
-                match result {
-                    Ok(v) => Ok(v),
-                    Err(EvalError::Runtime(msg)) => Err(cljrs_value::ValueError::Other(msg)),
-                    Err(EvalError::Thrown(v)) => Err(cljrs_value::ValueError::Thrown(v)),
-                    Err(EvalError::Recur(vals)) => Err(cljrs_value::ValueError::Other(format!(
-                        "recur from non-tail position ({} values)",
-                        vals.len()
-                    ))),
-                    Err(other) => Err(cljrs_value::ValueError::Other(format!("{other}"))),
-                }
+                run_ir_closure(
+                    &subfuncs[idx],
+                    &captured_values,
+                    args,
+                    &closure_globals,
+                    &closure_ns,
+                )
             }
         }),
     };
 
     Ok(Value::NativeFunction(GcPtr::new(nf)))
+}
+
+/// Interpret an IR closure body with its captures followed by `args`.
+fn run_ir_closure(
+    subfunc: &IrFunction,
+    captures: &[Value],
+    args: &[Value],
+    globals: &Arc<GlobalEnv>,
+    ns: &Arc<str>,
+) -> cljrs_value::ValueResult<Value> {
+    let full_args: Vec<Value> = captures.iter().chain(args).cloned().collect();
+
+    // Call back into the interpreter via callback::invoke infrastructure.
+    // We need an Env, which we get from the callback context.
+    let result = crate::env::callback::with_eval_context(|env| {
+        interpret_ir(subfunc, full_args, globals, ns, env)
+    });
+    match result {
+        Ok(v) => Ok(v),
+        Err(EvalError::Runtime(msg)) => Err(cljrs_value::ValueError::Other(msg)),
+        Err(EvalError::Thrown(v)) => Err(cljrs_value::ValueError::Thrown(v)),
+        Err(EvalError::Recur(vals)) => Err(cljrs_value::ValueError::Other(format!(
+            "recur from non-tail position ({} values)",
+            vals.len()
+        ))),
+        Err(other) => Err(cljrs_value::ValueError::Other(format!("{other}"))),
+    }
 }
 
 /// Deep clone an IrFunction (it doesn't implement Clone due to Debug derive).
@@ -1597,11 +1627,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
             }
             let mut args = args;
             let f = args.remove(0);
-            let last = args.pop().unwrap();
-            let spread = crate::builtins::builtins::value_to_seq(&last)
-                .map_err(crate::env::error::value_error_to_eval_error)?;
-            args.extend(spread);
-            apply_value(&f, args, env)
+            crate::env::apply_seq::apply_to_seq(&f, args, env)
         }
 
         // ── Dynamic binding / exception handling ────────────────────────

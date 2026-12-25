@@ -3560,6 +3560,18 @@ fn aot_many_argument_functions() {
     );
 }
 
+/// Issue #557: compiled code realizes only as much of `apply`'s final argument
+/// as choosing an arity needs.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn aot_lazy_apply() {
+    assert_output(
+        "lazy_apply",
+        include_str!("../../../tests/fixtures/lazy_apply.cljc"),
+        "done",
+    );
+}
+
 /// A function too wide for compiled code is rejected when compiling rather
 /// than failing when the binary calls it.
 #[test]

@@ -610,11 +610,35 @@ pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], caller_env: &mut Env) -> EvalRe
 /// a lazy-sequence head that `recur` replaces with its `next` — is no longer
 /// pinned by this frame. Callers that pass a vector they still read must use
 /// [`call_cljrs_fn`] instead.
+#[inline(always)]
 pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
+    run_fn(f, args, false, caller_env)
+}
+
+/// Tree-walk `f`'s variadic arity with `args` as `(fixed…, rest)`: the rest
+/// parameter is bound to the last value as it is, without realizing it.
+#[inline(always)]
+pub fn call_cljrs_fn_packed(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -> EvalResult {
+    run_fn(f, args, true, caller_env)
+}
+
+/// The variadic arity of `f`, which a packed argument vector is for.
+pub(crate) fn variadic_arity(f: &CljxFn) -> EvalResult<&CljxFnArity> {
+    f.arities
+        .iter()
+        .find(|a| a.rest_param.is_some())
+        .ok_or_else(|| EvalError::Runtime("packed call to a function without `&`".into()))
+}
+
+fn run_fn(f: &CljxFn, args: Vec<Value>, mut packed: bool, caller_env: &mut Env) -> EvalResult {
     // The caller unrooted `args` before handing them over; nothing here may
     // reach a GC safepoint until the loop below roots them (debug-checked).
     let mut handoff = Some(crate::env::gc_roots::unrooted_handoff());
-    let arity = select_arity(f, args.len())?;
+    let arity = if packed {
+        variadic_arity(f)?
+    } else {
+        select_arity(f, args.len())?
+    };
 
     // Register the caller's env as a GC root so its local bindings survive
     // any collection triggered while we're executing the callee's body.
@@ -668,7 +692,7 @@ pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -
         }
 
         // Bind params.
-        bind_fn_params(arity, &current_args, &mut env)?;
+        bind_fn_params_impl(arity, &current_args, &mut env, true, packed)?;
         // The frame now owns the parameters; drop this duplicate so a value
         // the body releases (e.g. a consumed sequence head) is collectable.
         // Overwrite in place: `_args_root` still points at these slots.
@@ -693,35 +717,10 @@ pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -
         match result {
             Ok(v) => return Ok(v),
             Err(EvalError::Recur(new_args)) => {
-                // The old parameter frame is gone and `current_args` was
-                // cleared, so these values are rooted only here. Spreading a
-                // variadic tail can realize a lazy seq and collect.
-                let _new_args_root = crate::env::gc_roots::root_values(&new_args);
-                // For variadic arities, recur provides n+1 values where the
-                // last value IS the rest collection (not spread args to be
-                // re-collected). Flatten it so bind_fn_params sees the right
-                // number of individual args.
-                if arity.rest_param.is_some() {
-                    let n = arity.params.len();
-                    if new_args.len() == n + 1 {
-                        let mut flat = new_args[..n].to_vec();
-                        // Spread the rest collection back into individual args.
-                        let rest_val = &new_args[n];
-                        match rest_val {
-                            Value::Nil => {} // no extra args
-                            _ => {
-                                let rest_items = value_to_seq_vec(rest_val)
-                                    .map_err(crate::env::error::value_error_to_eval_error)?;
-                                flat.extend(rest_items);
-                            }
-                        }
-                        current_args = flat;
-                    } else {
-                        current_args = new_args;
-                    }
-                } else {
-                    current_args = new_args;
-                }
+                // For a variadic arity, `recur` supplies the packed shape: the
+                // last value is the rest parameter itself.
+                packed = arity.rest_param.is_some() && new_args.len() == arity.params.len() + 1;
+                current_args = new_args;
             }
             Err(e) => return Err(e),
         }
@@ -731,7 +730,18 @@ pub fn call_cljrs_fn_owned(f: &CljxFn, args: Vec<Value>, caller_env: &mut Env) -
 /// Bind function parameters in the current (top) frame, expanding any
 /// destructuring patterns the arity carries.
 pub fn bind_fn_params(arity: &CljxFnArity, args: &[Value], env: &mut Env) -> EvalResult<()> {
-    bind_fn_params_impl(arity, args, env, true)
+    bind_fn_params_impl(arity, args, env, true, false)
+}
+
+/// [`bind_fn_params`] for arguments that are already `(fixed…, rest)` when
+/// `packed`, as a variadic `recur` or `apply` supplies them.
+pub fn bind_fn_params_packed(
+    arity: &CljxFnArity,
+    args: &[Value],
+    packed: bool,
+    env: &mut Env,
+) -> EvalResult<()> {
+    bind_fn_params_impl(arity, args, env, true, packed)
 }
 
 /// Bind only the *named* parameters — the positional slots and the rest list —
@@ -749,7 +759,26 @@ pub fn bind_fn_params_positional(
     args: &[Value],
     env: &mut Env,
 ) -> EvalResult<()> {
-    bind_fn_params_impl(arity, args, env, false)
+    bind_fn_params_impl(arity, args, env, false, false)
+}
+
+/// [`bind_fn_params_positional`] for arguments that may be packed.
+pub(crate) fn bind_fn_params_positional_packed(
+    arity: &CljxFnArity,
+    args: &[Value],
+    packed: bool,
+    env: &mut Env,
+) -> EvalResult<()> {
+    bind_fn_params_impl(arity, args, env, false, packed)
+}
+
+/// The rest parameter's value for the arguments past the positional ones.
+pub(crate) fn pack_rest(rest_items: &[Value]) -> Value {
+    if rest_items.is_empty() {
+        Value::Nil
+    } else {
+        Value::List(GcPtr::new(PersistentList::from_iter(rest_items.to_vec())))
+    }
 }
 
 fn bind_fn_params_impl(
@@ -757,6 +786,7 @@ fn bind_fn_params_impl(
     args: &[Value],
     env: &mut Env,
     destructure: bool,
+    packed: bool,
 ) -> EvalResult<()> {
     let n = arity.params.len();
     // Bind positional params.
@@ -766,11 +796,10 @@ fn bind_fn_params_impl(
     }
     // Bind rest param.
     if let Some(ref rest) = arity.rest_param {
-        let rest_items = args[n..].to_vec();
-        let rest_val = if rest_items.is_empty() {
-            Value::Nil
+        let rest_val = if packed {
+            args.get(n).cloned().unwrap_or(Value::Nil)
         } else {
-            Value::List(GcPtr::new(PersistentList::from_iter(rest_items)))
+            pack_rest(&args[n..])
         };
         env.bind(rest.clone(), rest_val.clone());
         // Apply rest destructuring if present.
@@ -778,7 +807,10 @@ fn bind_fn_params_impl(
             // When the rest pattern is a map destructure (e.g. `& {:keys [bar]}`),
             // convert the rest args list into a map of alternating key-value pairs,
             // matching Clojure's keyword-arguments convention.
-            let destructure_val = if pattern.is_kwargs_rest_pattern() {
+            // A map passed whole (by `recur`) is already the keyword map.
+            let destructure_val = if pattern.is_kwargs_rest_pattern()
+                && !matches!(rest_val.unwrap_meta(), Value::Map(_))
+            {
                 let items = value_to_seq_vec(&rest_val)
                     .map_err(crate::env::error::value_error_to_eval_error)?;
                 Value::from_kwargs_rest(items).map_err(value_error_to_eval_error)?
@@ -947,16 +979,7 @@ fn handle_apply_call(arg_forms: &[Form], env: &mut Env) -> EvalResult {
     }
 
     let f = evaled.remove(0);
-    let last = evaled.pop().unwrap();
-    // Root f, last, and remaining evaled args during spread (which may realize lazy seqs).
-    let _f_root = crate::env::gc_roots::root_value(&f);
-    let _last_root = crate::env::gc_roots::root_value(&last);
-    let _evaled_root = crate::env::gc_roots::root_values(&evaled);
-    // Spread last arg.
-    let spread =
-        crate::builtins::builtins::value_to_seq(&last).map_err(value_error_to_eval_error)?;
-    evaled.extend(spread);
-    crate::env::apply::apply_value(&f, evaled, env)
+    crate::env::apply_seq::apply_to_seq(&f, evaled, env)
 }
 
 /// Handle `(make-lazy-seq f)` — wraps a zero-arg fn in a lazy sequence.
