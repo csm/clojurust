@@ -164,19 +164,8 @@ fn default_hard_limit() -> usize {
 
     #[cfg(target_os = "windows")]
     fn get_total_ram() -> Option<usize> {
-        // Use GlobalMemoryStatusEx
-        use std::mem::size_of;
-        use windows::Win32::System::SystemInformation::GlobalMemoryStatusEx;
-        use windows::Win32::System::SystemInformation::MEMORYSTATUSEX;
-
-        let mut mem_status = MEMORYSTATUSEX::default();
-        mem_status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-
-        if unsafe { GlobalMemoryStatusEx(&mut mem_status) }.is_ok() {
-            Some(mem_status.ullTotalPhys as usize)
-        } else {
-            None
-        }
+        // `system-memory` wraps GlobalMemoryStatusEx.
+        usize::try_from(system_memory::total()).ok()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

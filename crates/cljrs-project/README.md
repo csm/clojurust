@@ -63,7 +63,7 @@ what it needs.
 |---------|---------|-----------|-------------|
 | `vcs`     | on (crate default) | `cljrs-runtime/deps`, `cljrs` | The `vcs` module: local git reads (gitoxide) and commit-signature verification (rPGP, `ssh-key`). No network stack. |
 | `vcs-net` | on (crate default) | `cljrs` | `fetch_remote`: clone/fetch a remote into the local cache. Selects gix's blocking http transport, and with it reqwest/hyper/rustls/aws-lc-rs/tokio. Implies `vcs`. |
-| `ssh`     | off     | `cljrs` | Native pure-Rust SSH transport (`russh`) for `ssh://`/scp-like remotes. Host keys are verified against `~/.ssh/known_hosts`; authentication is via a running ssh-agent (`$SSH_AUTH_SOCK`). Implies `vcs-net`. |
+| `ssh`     | off     | `cljrs` | Native pure-Rust SSH transport (`russh`) for `ssh://`/scp-like remotes. Host keys are verified against `~/.ssh/known_hosts`; authentication is via a running ssh-agent (`$SSH_AUTH_SOCK`; on Windows a named pipe, defaulting to `\\.\pipe\openssh-ssh-agent`). Implies `vcs-net`. |
 
 [`gix`]: https://docs.rs/gix
 
