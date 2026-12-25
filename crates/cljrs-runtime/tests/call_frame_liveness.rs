@@ -1,6 +1,6 @@
 //! #538: consuming a lazy sequence must not pin its consumed prefix through
-//! an obsolete reference in the native `reduce` call path or the tree-walking
-//! function-call path, while every reference the program can still observe
+//! an obsolete reference in `reduce`, tree walking, or owned IR execution,
+//! while every reference the program can still observe
 //! (a global, a local used later, a closure capture) keeps the head alive.
 //!
 //! A native `probe` mapper forces two collections (sweeping grants a grace
@@ -280,12 +280,205 @@ const SEMANTIC_CASES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Install independently lowered IR so a tree-walking fallback would throw.
+fn install_ir(env: &mut Env, params: &str, body: &str) -> u64 {
+    eval(&format!("(defn consume {params} (throw :tree-walk))"), env);
+    let Value::Fn(f) = env.lookup("consume").unwrap() else {
+        panic!("consume should be a function");
+    };
+    let arity = &f.get().arities[0];
+    let names = arity
+        .params
+        .iter()
+        .chain(&arity.rest_param)
+        .cloned()
+        .collect::<Vec<_>>();
+    let forms = Parser::new(body.into(), "<forced-ir>".into())
+        .parse_all()
+        .unwrap();
+    let ir =
+        cljrs_ir::lower::lower_fn_body(Some("consume"), "user", &names, &forms, false).unwrap();
+    env.globals
+        .ir_cache()
+        .store(arity.ir_arity_id, Arc::new(ir));
+    arity.ir_arity_id
+}
+
+fn check_owned_ir() {
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let mut env = setup(ExecutionMode::TieredNoJit, &samples);
+    let call = "(consume (map probe (range 8000)))";
+    let loop_body = "(loop [s source acc 0]
+                       (if (seq s) (recur (next s) (+ acc (first s))) acc))";
+    for (params, body, call) in [
+        ("[source]", "(reduce + source)", call),
+        ("[source]", "(let [r reduce] (r + 0 source))", call),
+        ("[]", "(reduce + (map probe (range 8000)))", "(consume)"),
+        ("[source]", loop_body, call),
+        (
+            "[s acc]",
+            "(loop [s s acc acc] (if (seq s) (recur (next s) (+ acc (first s))) acc))",
+            "(consume (map probe (range 8000)) 0)",
+        ),
+        ("[& sources]", "(reduce + (first sources))", call),
+    ] {
+        install_ir(&mut env, params, body);
+        let grew = growth(call, SUM, &mut env, &samples);
+        assert!(
+            grew < CHUNKED_BOUNDED,
+            "owned IR {body}: live objects grew by {grew}"
+        );
+    }
+
+    for (body, expected) in [
+        ("(+ (reduce + source) (count source))", SUM + 8000),
+        (
+            "(let [keep (fn* [] source)]
+            (+ (loop [s source acc 0]
+                 (if (seq s) (recur (next s) (+ acc (first s))) acc))
+               (count (keep))))",
+            SUM + 8000,
+        ),
+    ] {
+        install_ir(&mut env, "[source]", body);
+        let grew = growth(call, expected, &mut env, &samples);
+        assert!(
+            grew >= CHUNKED_RETAINED,
+            "owned IR lost a live alias in {body}: {grew}"
+        );
+    }
+
+    install_ir(
+        &mut env,
+        "[a b n]",
+        "(loop [a a b b n n]
+           (if (> n 0) (do (probe 2000) (recur b a (- n 1))) [a b]))",
+    );
+    assert_eq!(
+        eval("(consume [1 2] {:x 3} 5)", &mut env).to_string(),
+        "[{:x 3} [1 2]]"
+    );
+
+    let id = install_ir(&mut env, "[source]", "(do (probe 2000) nil)");
+    let mut ir = (*env.globals.ir_cache().get(id).unwrap()).clone();
+    let value = cljrs_ir::VarId(ir.next_var);
+    ir.next_var += 1;
+    let block = ir.blocks.last_mut().unwrap();
+    block
+        .insts
+        .push(cljrs_ir::Inst::LoadLocal(value, "source".into()));
+    block.terminator = cljrs_ir::Terminator::Return(value);
+    env.globals.ir_cache().store(id, Arc::new(ir));
+    assert_eq!(eval("(consume [1 2 3])", &mut env).to_string(), "[1 2 3]");
+
+    install_ir(&mut env, "[]", "(throw {:error [4 5]})");
+    assert_eq!(
+        eval(
+            "(try (try (consume) (finally (probe 2000))) (catch :default e e))",
+            &mut env
+        )
+        .to_string(),
+        "{:error [4 5]}"
+    );
+    install_ir(&mut env, "[]", "{:ok [4 5]}");
+    eval("(def payload consume)", &mut env);
+    install_ir(&mut env, "[]", "(try (payload) (finally (probe 2000)))");
+    assert_eq!(eval("(consume)", &mut env).to_string(), "{:ok [4 5]}");
+    assert_eq!(
+        eval("(try (payload) (finally (probe 2000)))", &mut env).to_string(),
+        "{:ok [4 5]}"
+    );
+
+    let id = install_ir(&mut env, "[source]", loop_body);
+    assert!(growth(call, SUM, &mut env, &samples) < CHUNKED_BOUNDED);
+    let mut ir = (*env.globals.ir_cache().get(id).unwrap()).clone();
+    for block in &mut ir.blocks {
+        if let cljrs_ir::Terminator::RecurJump { args, .. } = &mut block.terminator {
+            // The interpreter uses the incoming phis. A mismatch with the
+            // native codegen tuple rejects shared liveness for this snapshot.
+            args.clear();
+        }
+    }
+    env.globals.ir_cache().store(id, Arc::new(ir));
+    assert!(growth(call, SUM, &mut env, &samples) >= CHUNKED_RETAINED);
+}
+
+fn check_tiered_ir() {
+    // Tiered mode allows OSR and leaves the pre-call allocation handoff
+    // disabled. These cases exercise last-use retirement on its own.
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let mut env = setup(ExecutionMode::Tiered, &samples);
+    install_ir(
+        &mut env,
+        "[source]",
+        "(loop [s source acc 0] (if (seq s) (recur (next s) (+ acc (first s))) acc))",
+    );
+    let grew = growth(
+        "(consume (map probe (take 8000 (range))))",
+        SUM,
+        &mut env,
+        &samples,
+    );
+    assert!(
+        grew < BOUNDED,
+        "Tiered loop retained its consumed prefix: {grew}"
+    );
+
+    env.globals.intern(
+        "user",
+        "heap-count".into(),
+        Value::NativeFunction(GcPtr::new(NativeFn::new(
+            "heap-count",
+            Arity::Fixed(0),
+            |_| {
+                force_gc();
+                Ok(Value::Long(HEAP.count() as i64))
+            },
+        ))),
+    );
+    let mut measure = |body: &str| {
+        install_ir(&mut env, "[source]", body);
+        let Value::Fn(f) = env.lookup("consume").unwrap() else {
+            panic!("consume must be a function");
+        };
+        let alloc = cljrs_gc::push_alloc_frame();
+        let items = (0..4000).map(|n| Value::string(format!("item-{n}")));
+        let input = Value::Vector(GcPtr::new(cljrs_value::PersistentVector::from_iter(items)));
+        alloc.release();
+        let Value::Long(count) = env.call_cljrs_fn_owned(f.get(), vec![input]).unwrap() else {
+            panic!("expected a heap count");
+        };
+        count
+    };
+    let released = measure("(do (nil? source) (heap-count))");
+    let retained = measure("(let [count (heap-count)] (nil? source) count)");
+    assert!(
+        retained - released >= 3500,
+        "straight-line last use kept its input live: {released} vs {retained}"
+    );
+
+    // Borrowed native callers can still hold the result in plain Rust
+    // storage. A returned rest list comes from the retired setup frame.
+    install_ir(&mut env, "[& xs]", "xs");
+    let Value::Fn(f) = env.lookup("consume").unwrap() else {
+        panic!("consume must be a function");
+    };
+    let result = env
+        .call_cljrs_fn(f.get(), &[Value::Long(1), Value::Long(2)])
+        .unwrap();
+    gc_roots::force_collect(&env);
+    gc_roots::force_collect(&env);
+    assert_eq!(result.to_string(), "(1 2)");
+}
+
 #[test]
 fn obsolete_call_frame_references_do_not_pin_lazy_prefixes() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             let _mutator = cljrs_gc::register_mutator();
+            check_owned_ir();
+            check_tiered_ir();
             for mode in [ExecutionMode::TreeWalk, ExecutionMode::TieredNoJit] {
                 let samples = Arc::new(Mutex::new(Vec::new()));
                 let mut env = setup(mode, &samples);

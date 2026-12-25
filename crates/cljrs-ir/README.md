@@ -30,6 +30,8 @@ src/
              resolve under the engines' lookup rules, calling conventions
              (hidden region param, arity) match; PassChecker runs it at every
              optimize_with_externals pass boundary in debug builds
+  liveness.rs — backward operand liveness for async lowering and owned IR calls,
+                with phi inputs attributed to their predecessor edges
   osr.rs  — OSR-entry transform (Phase 10.4): build_osr_function rewrites a
              function so its entry jumps straight to a hot loop header, with
              live-in values (loop φs + pre-loop defs) arriving as parameters

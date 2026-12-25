@@ -294,6 +294,7 @@ async fn eval_try_async(args: &[Form], env: &mut Env) -> EvalResult {
 
     // Always run finally (its value is discarded).
     if !fin_body.is_empty() {
+        let _result_root = cljrs_runtime::env::gc_roots::root_eval_result(&result);
         let _ = eval_body_async(fin_body, env).await;
     }
 

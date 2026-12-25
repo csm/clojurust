@@ -1568,6 +1568,17 @@ pub mod defn_registry {
    uncaught native `(throw …)` and re-raises it as `EvalError::Thrown` (same in
    `try_osr_enter` for OSR entries)
 
+With GC enabled, the IR cache computes register retirement lists once per
+snapshot. Call setup roots arguments until the register file takes ownership
+and preserves named bindings for implicit `LoadLocal` reads. The interpreter
+clears registers at last use and on the chosen control-flow edge. Loop header
+phis stay rooted through the OSR transfer attempt.
+
+Owned `TieredNoJit` calls also hand off dead operands before generic calls through
+`apply_value` and specialized `reduce`. This releases obsolete shadow roots and
+allocation roots while the callee is running. Borrowed and OSR-capable calls keep
+their allocation-root contracts.
+
 ### Background lowering & cold-IR eviction (Phase 10.7)
 
 The default tiering pipeline is count-driven end to end:
