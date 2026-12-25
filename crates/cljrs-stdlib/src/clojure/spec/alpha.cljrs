@@ -24,7 +24,8 @@
 ;; This is the final milestone for this file; clojure.spec.test.alpha and
 ;; clojure.spec.gen.alpha (both new files) round out the M5 deliverable.
 
-(ns clojure.spec.alpha)
+(ns clojure.spec.alpha
+  (:require [clojure.walk :as walk]))
 
 ;; ── Spec protocol ─────────────────────────────────────────────────────────────
 ;;
@@ -129,6 +130,82 @@
     :else
     [(problem path form v via in)]))
 
+;; ── Spec forms ────────────────────────────────────────────────────────────────
+;;
+;; As upstream, the macros record each spec form with its symbols resolved to
+;; qualified names (`res`). This happens at macroexpansion time, when `*ns*` is
+;; the namespace that uses the macro, so aliases and refers resolve there, and
+;; compiled code carries the resolved names as constants.
+
+(defn- res-sym
+  "The qualified name of the var that s resolves to, else s. Special symbols
+  stay bare although some have a var here, and `fn`, a macro var on the JVM but
+  only a special form here, is named explicitly."
+  [s]
+  (if (special-symbol? s)
+    s
+    (let [v (resolve s)]
+      (cond
+        (var? v) (symbol v)
+        (= s 'fn) 'clojure.core/fn
+        :else s))))
+
+(defn- unfn
+  "Rewrites the reader's expansion of #(...), (fn* [p] ...), as (fn [%] ...)."
+  [expr]
+  (if (and (seq? expr) (= 'fn* (first expr)))
+    (let [[[s] & body] (rest expr)]
+      (conj (walk/postwalk-replace {s '%} body) '[%] 'fn))
+    expr))
+
+(defn- res
+  "Resolves every symbol in a spec form. Unresolvable symbols stay as written."
+  [form]
+  (cond
+    (symbol? form) (res-sym form)
+    (sequential? form) (walk/postwalk (fn [x] (if (symbol? x) (res-sym x) x))
+                                      (unfn form))
+    :else form))
+
+(defn- res-opts
+  "Resolves the :kind option in a flat every/coll-of/map-of option list."
+  [opts]
+  (mapcat (fn [[k v]] [k (if (= k :kind) (res v) v)])
+          (partition 2 opts)))
+
+(defn- abbrev
+  "The short form of a spec form: symbols lose their namespaces and
+  (fn [%] body) becomes body."
+  [form]
+  (let [short-sym (fn [x]
+                    (if (and (symbol? x) (namespace x))
+                      (symbol (name x))
+                      x))]
+    (if (seq? form)
+      (walk/postwalk (fn [x]
+                       (if (and (seq? x) (= 'fn (first x)) (= '[%] (second x)))
+                         (last x)
+                         (short-sym x)))
+                     form)
+      (short-sym form))))
+
+(defn- fn-sym
+  "The qualified name of a var whose value is the function f, preferring the
+  var with the function's own name, then clojure.core. Nil if no var holds f.
+  Only used where no written form exists."
+  [f]
+  (let [own (second (re-find #"^#<(?:Native)?Fn (.+)>$" (pr-str f)))
+        syms (for [n (all-ns)
+                   [_ v] (ns-interns n)
+                   :when (try (identical? f (var-get v))
+                              (catch Exception _e false))]
+               (symbol v))]
+    (first (sort-by (fn [s]
+                      [(if (= (name s) own) 0 1)
+                       (if (= (namespace s) "clojure.core") 0 1)
+                       (str s)])
+                    syms))))
+
 ;; ── Bare values as specs ────────────────────────────────────────────────────────
 ;;
 ;; `Fn` covers Fn/NativeFunction/ProtocolFn/MultiFn — all callables share the
@@ -145,8 +222,8 @@
   (unform* [spec x] x)
   (explain* [spec path via in x]
     (when (invalid? (conform* spec x))
-      [(problem path spec x via in)]))
-  (describe* [spec] spec))
+      [(problem path (describe* spec) x via in)]))
+  (describe* [spec] (or (fn-sym spec) ::unknown)))
 
 ;; A set used as a spec conforms/validates via set membership (enum spec).
 
@@ -178,7 +255,7 @@
       [(problem path spec x via in)]))
   (describe* [spec]
     (if-let [s (get-spec spec)]
-      (if (keyword? s) s (describe*-dispatch s))
+      (describe*-dispatch s)
       spec)))
 
 ;; A symbol used as a spec resolves to a var and delegates to its value —
@@ -215,7 +292,12 @@
   (explain* [spec path via in x]
     (when (invalid? (conform* spec x))
       [(problem path (:form spec) x via in)]))
-  (describe* [spec] (:form spec)))
+  (describe* [spec]
+    ;; As upstream, wrapping a spec, regex or spec name adds nothing to the form.
+    (let [pred (:pred spec)]
+      (if (or (keyword? pred) (spec? pred) (regex? pred))
+        (describe*-dispatch pred)
+        (:form spec)))))
 
 ;; ── AndSpec ───────────────────────────────────────────────────────────────────
 ;;
@@ -256,7 +338,7 @@
   all of those already implement Spec directly (no `specize` wrapping step
   needed)."
   [forms preds]
-  (->AndSpec (cons 'and forms) (vec forms) (vec preds) nil))
+  (->AndSpec (cons 'clojure.spec.alpha/and forms) (vec forms) (vec preds) nil))
 
 ;; ── OrSpec ────────────────────────────────────────────────────────────────────
 ;;
@@ -298,7 +380,7 @@
   "Impl fn for s/or. `keys` are the branch tag keywords, `forms` their literal
   spec forms, `preds` their evaluated spec values — all parallel vectors."
   [keys forms preds]
-  (->OrSpec (cons 'or (interleave keys forms)) (vec keys) (vec forms) (vec preds) nil))
+  (->OrSpec (cons 'clojure.spec.alpha/or (interleave keys forms)) (vec keys) (vec forms) (vec preds) nil))
 
 ;; ── KeysSpec ──────────────────────────────────────────────────────────────────
 ;;
@@ -348,14 +430,19 @@
     (throw (ex-info (str "s/keys: unsupported :req element " (pr-str form))
                     {:form form}))))
 
-(defn- req-pred-form
-  "Builds the reportable pred form for a missing-req problem, upstream-style:
-  a keyword k becomes (contains? % k); connectives wrap recursively, e.g.
+(defn- req-pred-expr
+  "(contains? % k) for a keyword k; connectives wrap recursively, e.g.
   (or (contains? % ::a) (contains? % ::b))."
   [form un?]
   (if (keyword? form)
-    (list 'contains? '% (if un? (keyword (name form)) form))
-    (cons (first form) (map (fn [f] (req-pred-form f un?)) (rest form)))))
+    (list 'clojure.core/contains? '% (if un? (keyword (name form)) form))
+    (cons (symbol "clojure.core" (name (first form)))
+          (map (fn [f] (req-pred-expr f un?)) (rest form)))))
+
+(defn- req-pred-form
+  "The reportable pred form for a missing-req problem, upstream-style."
+  [form un?]
+  (list 'clojure.core/fn '[%] (req-pred-expr form un?)))
 
 (defn- req-spec-keys
   "All qualified keywords mentioned in a :req/:req-un element (a bare keyword
@@ -402,7 +489,7 @@
           ret))))
   (explain* [spec path via in x]
     (if (not (map-like? x))
-      [(problem path 'map? x via in)]
+      [(problem path 'clojure.core/map? x via in)]
       (let [req-probs (keep (fn [f]
                               (when (not (key-present? x f false))
                                 (problem path (req-pred-form f false) x via in)))
@@ -482,7 +569,7 @@
   "Impl fn for s/merge. `forms` are the literal child spec forms, `preds`
   their evaluated spec values — parallel vectors."
   [forms preds]
-  (->MergeSpec (cons 'merge forms) (vec forms) (vec preds) nil))
+  (->MergeSpec (cons 'clojure.spec.alpha/merge forms) (vec forms) (vec preds) nil))
 
 ;; ── Regex engine (s/cat, s/alt, s/*, s/+, s/?, s/&) ──────────────────────────
 ;;
@@ -583,7 +670,7 @@
   rep."
   [form p]
   (pcat* {:ps [p (rep* p p [] true form)]
-          :forms [form (list '* form)]
+          :forms [form (list 'clojure.spec.alpha/* form)]
           :ret []
           :rep+ form}))
 
@@ -758,16 +845,21 @@
       (cond
         (= op ::accept) nil
         (nil? op) (if (ident? p) p (describe*-dispatch p))
-        (= op ::amp) (cons '& (cons (:amp rp) (:forms rp)))
+        (= op ::amp) (cons 'clojure.spec.alpha/& (cons (:amp rp) (:forms rp)))
         (= op ::pcat) (if (:rep+ rp)
-                        (list '+ (:rep+ rp))
+                        (list 'clojure.spec.alpha/+ (:rep+ rp))
                         (if (:ks rp)
-                          (cons 'cat (interleave (:ks rp) (:forms rp)))
-                          (cons 'cat (:forms rp))))
+                          (cons 'clojure.spec.alpha/cat
+                                (interleave (:ks rp) (:forms rp)))
+                          (cons 'clojure.spec.alpha/cat (:forms rp))))
         (= op ::alt) (if (:maybe rp)
-                       (list '? (:maybe rp))
-                       (cons 'alt (interleave (:ks rp) (:forms rp))))
-        (= op ::rep) (list (if (:splice rp) '+ '*) (:forms rp))))))
+                       (list 'clojure.spec.alpha/? (:maybe rp))
+                       (cons 'clojure.spec.alpha/alt
+                             (interleave (:ks rp) (:forms rp))))
+        (= op ::rep) (list (if (:splice rp)
+                             'clojure.spec.alpha/+
+                             'clojure.spec.alpha/*)
+                           (:forms rp))))))
 
 (defn- op-unform
   "Inverse of the conform machinery for one regex op; returns a SEQ of
@@ -942,7 +1034,11 @@
     (if (regex? spec)
       (if (or (nil? x) (sequential? x))
         (re-explain path via in spec (seq x))
-        [(problem path (op-describe spec) x via in)])
+        [(problem path
+                  '(clojure.core/fn [%]
+                     (clojure.core/or (clojure.core/nil? %)
+                                      (clojure.core/sequential? %)))
+                  x via in)])
       (not-a-spec! spec)))
   (describe* [spec]
     (if (regex? spec)
@@ -1036,21 +1132,21 @@
   regex-op form, makes an entry in the registry mapping k to the spec. Do NOT
   put a def in a defn — spec kits should be at the top level. Returns k."
   [k spec-form]
-  `(def-impl '~k '~spec-form ~spec-form))
+  `(def-impl '~k '~(res spec-form) ~spec-form))
 (def def def-form)
 
 (defmacro spec
   "Takes a single predicate/spec form and returns a spec object wrapping it,
   preserving the literal form for describe/form output."
   [pred-form]
-  `(spec-impl '~pred-form ~pred-form nil))
+  `(spec-impl '~(res pred-form) ~pred-form nil))
 
 (defmacro and-form
   "Takes predicate/spec-forms, e.g. (s/and int? even?), and returns a spec
   that returns the conformed value of the last predicate if all pass, else
   ::invalid."
   [& pred-forms]
-  `(and-spec-impl '~(vec pred-forms) [~@pred-forms]))
+  `(and-spec-impl '~(mapv res pred-forms) [~@pred-forms]))
 (def and and-form)
 
 (defmacro or-form
@@ -1061,7 +1157,7 @@
   (let [pairs (partition 2 key-pred-forms)
         ks (mapv first pairs)
         pred-forms (mapv second pairs)]
-    `(or-spec-impl '~ks '~pred-forms [~@pred-forms])))
+    `(or-spec-impl '~ks '~(mapv res pred-forms) [~@pred-forms])))
 (def or or-form)
 
 ;; `keys`/`merge` are NOT special forms, so they can be defmacro'd under their
@@ -1082,14 +1178,18 @@
         req (get opts :req [])
         opt (get opts :opt [])
         req-un (get opts :req-un [])
-        opt-un (get opts :opt-un [])]
-    `(keys-impl '~req '~opt '~req-un '~opt-un '~(cons 'keys kspecs))))
+        opt-un (get opts :opt-un [])
+        ;; Upstream order, whatever order the options were written in.
+        form (cons 'clojure.spec.alpha/keys
+                   (mapcat (fn [k] (when (contains? opts k) [k (get opts k)]))
+                           [:req :opt :req-un :opt-un]))]
+    `(keys-impl '~req '~opt '~req-un '~opt-un '~form)))
 
 (defmacro merge
   "Takes map-validating specs (e.g. keys specs or keyword refs to them) and
   returns a spec that returns a conformed map satisfying all of the specs."
   [& pred-forms]
-  `(merge-spec-impl '~(vec pred-forms) [~@pred-forms]))
+  `(merge-spec-impl '~(mapv res pred-forms) [~@pred-forms]))
 
 ;; Regex-op macros. `cat`/`alt` are plain names; `*` and `+` shadow
 ;; clojure.core arithmetic and `cat` shadows the core transducer for
@@ -1110,7 +1210,7 @@
     (when (odd? (count key-pred-forms))
       (throw (ex-info "s/cat expects an even number of key/pred forms"
                       {:forms key-pred-forms})))
-    `(cat-impl '~ks [~@pred-forms] '~pred-forms)))
+    `(cat-impl '~ks [~@pred-forms] '~(mapv res pred-forms))))
 
 (defmacro alt
   "Takes key+pred pairs, e.g. (s/alt :i int? :s string?), and returns a
@@ -1123,32 +1223,32 @@
     (when (odd? (count key-pred-forms))
       (throw (ex-info "s/alt expects an even number of key/pred forms"
                       {:forms key-pred-forms})))
-    `(alt-impl '~ks [~@pred-forms] '~pred-forms)))
+    `(alt-impl '~ks [~@pred-forms] '~(mapv res pred-forms))))
 
 (defmacro *
   "Returns a regex op that matches zero or more values matching pred,
   conforming to a vector."
   [pred-form]
-  `(rep-impl '~pred-form ~pred-form))
+  `(rep-impl '~(res pred-form) ~pred-form))
 
 (defmacro +
   "Returns a regex op that matches one or more values matching pred,
   conforming to a vector."
   [pred-form]
-  `(rep+impl '~pred-form ~pred-form))
+  `(rep+impl '~(res pred-form) ~pred-form))
 
 (defmacro ?
   "Returns a regex op that matches zero or one value matching pred,
   conforming to the single conformed value (or nil when absent)."
   [pred-form]
-  `(maybe-impl ~pred-form '~pred-form))
+  `(maybe-impl ~pred-form '~(res pred-form)))
 
 (defmacro &
   "Takes a regex op re and one or more predicates; returns a regex op that
   matches re and whose conformed result must additionally satisfy all the
   preds (threaded left to right, like s/and)."
   [re & preds]
-  `(amp-impl ~re '~re [~@preds] '~(vec preds)))
+  `(amp-impl ~re '~(res re) [~@preds] '~(mapv res preds)))
 
 ;; ── Public API ────────────────────────────────────────────────────────────────
 
@@ -1192,7 +1292,7 @@
   "Returns an abbreviated description of the spec, suitable for presenting
   to a user."
   [spec]
-  (describe* spec))
+  (abbrev (form spec)))
 
 ;; ── explain ───────────────────────────────────────────────────────────────────
 
@@ -1234,7 +1334,7 @@
             via (:via p)
             in (:in p)]
         (println (str (pr-str v)
-                      " - failed: " (pr-str pred)
+                      " - failed: " (pr-str (abbrev pred))
                       (if (empty? in) "" (str " in: " (pr-str in)))
                       (if (empty? path) "" (str " at: " (pr-str path)))
                       (if (empty? via) "" (str " spec: " (pr-str (last via))))))))
@@ -1318,10 +1418,9 @@
 (defn- every-count-pred-form [spec]
   (let [cnt (:cnt spec) mn (:min-count spec) mx (:max-count spec)]
     (cond
-      cnt (list '= (list 'count '%) cnt)
-      (and mn mx) (list '<= mn (list 'count '%) mx)
-      mn (list '<= mn (list 'count '%))
-      mx (list '<= (list 'count '%) mx)
+      cnt (list 'clojure.core/= cnt (list 'clojure.core/count '%))
+      (or mn mx) (list 'clojure.core/<= (or mn 0) (list 'clojure.core/count '%)
+                       (or mx 'Integer/MAX_VALUE))
       :else 'true)))
 
 (defn- every-shape-problem [spec path via in x]
@@ -1335,7 +1434,8 @@
       [(problem path 'distinct? x via in)]
       :else nil)
     (catch Exception _e
-      [(problem path (or (:kind-form spec) (:kind spec) 'coll?) x via in)])))
+      [(problem path (or (:kind-form spec) (:kind spec) 'clojure.core/coll?)
+                x via in)])))
 
 (defn- every-default-empty
   "The empty accumulator to conj conformed elements/entries onto when no
@@ -1447,10 +1547,10 @@
   (explain* [spec path via in x]
     (if (:kfn spec)
       (if (not (map? x))
-        [(problem path 'map? x via in)]
+        [(problem path 'clojure.core/map? x via in)]
         (every-explain-map spec path via in x))
       (if (not (coll? x))
-        [(problem path 'coll? x via in)]
+        [(problem path 'clojure.core/coll? x via in)]
         (every-explain-seq spec path via in x))))
   (describe* [spec] (:form spec)))
 
@@ -1476,8 +1576,9 @@
   describe parity though every never rebuilds) :gen-max :gen (ignored)."
   [pred-form & opts]
   (let [o (apply hash-map opts)]
-    `(every-impl '~(list* 'every pred-form opts) ~pred-form nil
-                 ~(:kind o) '~(:kind o)
+    `(every-impl '~(list* 'clojure.spec.alpha/every (res pred-form) (res-opts opts))
+                 ~pred-form nil
+                 ~(:kind o) '~(res (:kind o))
                  ~(:count o) ~(:min-count o) ~(:max-count o) ~(:distinct o)
                  ~(contains? o :into) ~(:into o) false false)))
 
@@ -1488,8 +1589,9 @@
   Options as per s/every."
   [pred-form & opts]
   (let [o (apply hash-map opts)]
-    `(every-impl '~(list* 'coll-of pred-form opts) ~pred-form nil
-                 ~(:kind o) '~(:kind o)
+    `(every-impl '~(list* 'clojure.spec.alpha/coll-of (res pred-form) (res-opts opts))
+                 ~pred-form nil
+                 ~(:kind o) '~(res (:kind o))
                  ~(:count o) ~(:min-count o) ~(:max-count o) ~(:distinct o)
                  ~(contains? o :into) ~(:into o) true false)))
 
@@ -1498,8 +1600,10 @@
   kpred-form/vpred-form; conform returns x unchanged when valid."
   [kpred-form vpred-form & opts]
   (let [o (apply hash-map opts)]
-    `(every-impl '~(list* 'every-kv kpred-form vpred-form opts) ~vpred-form ~kpred-form
-                 ~(:kind o) '~(:kind o)
+    `(every-impl '~(list* 'clojure.spec.alpha/every-kv
+                          (res kpred-form) (res vpred-form) (res-opts opts))
+                 ~vpred-form ~kpred-form
+                 ~(:kind o) '~(res (:kind o))
                  ~(:count o) ~(:min-count o) ~(:max-count o) ~(:distinct o)
                  ~(contains? o :into) ~(:into o) false false)))
 
@@ -1510,8 +1614,10 @@
   :conform-keys true (default false, matching upstream)."
   [kpred-form vpred-form & opts]
   (let [o (apply hash-map opts)]
-    `(every-impl '~(list* 'map-of kpred-form vpred-form opts) ~vpred-form ~kpred-form
-                 ~(:kind o) '~(:kind o)
+    `(every-impl '~(list* 'clojure.spec.alpha/map-of
+                          (res kpred-form) (res vpred-form) (res-opts opts))
+                 ~vpred-form ~kpred-form
+                 ~(:kind o) '~(res (:kind o))
                  ~(:count o) ~(:min-count o) ~(:max-count o) ~(:distinct o)
                  ~(contains? o :into) ~(:into o) true ~(:conform-keys o))))
 
@@ -1540,8 +1646,11 @@
   (explain* [spec path via in x]
     (let [preds (:preds spec) forms (:forms spec) n (count preds)]
       (cond
-        (not (vector? x)) [(problem path 'vector? x via in)]
-        (not (= (count x) n)) [(problem path (list '= (list 'count '%) n) x via in)]
+        (not (vector? x)) [(problem path 'clojure.core/vector? x via in)]
+        (not (= (count x) n)) [(problem path
+                                         (list 'clojure.core/=
+                                               (list 'clojure.core/count '%) n)
+                                         x via in)]
         :else
         (loop [i 0]
           (when (< i n)
@@ -1555,13 +1664,13 @@
   "Impl fn for s/tuple. forms/preds parallel: literal per-index spec forms,
   their evaluated spec values."
   [forms preds]
-  (->TupleSpec (cons 'tuple forms) (vec preds) (vec forms) nil))
+  (->TupleSpec (cons 'clojure.spec.alpha/tuple forms) (vec preds) (vec forms) nil))
 
 (defmacro tuple
   "Returns a spec for a fixed-length vector, positionally conforming each
   element against the corresponding pred-form."
   [& pred-forms]
-  `(tuple-impl '~(vec pred-forms) [~@pred-forms]))
+  `(tuple-impl '~(mapv res pred-forms) [~@pred-forms]))
 
 ;; ── NilableSpec (s/nilable) ───────────────────────────────────────────────
 
@@ -1580,7 +1689,7 @@
     (when (and (not (nil? x)) (invalid? (conform*-dispatch (:pred spec) x)))
       (vec (concat (explain-1 (:form spec) (:pred spec) (conj path ::pred) via in x)
                    [(problem (conj path ::nil) 'nil? x via in)]))))
-  (describe* [spec] (list 'nilable (:form spec))))
+  (describe* [spec] (list 'clojure.spec.alpha/nilable (:form spec))))
 
 (defn nilable-impl
   [form pred]
@@ -1590,7 +1699,7 @@
   "Returns a spec that accepts nil (conforming to nil) or delegates to
   pred-form."
   [pred-form]
-  `(nilable-impl '~pred-form ~pred-form))
+  `(nilable-impl '~(res pred-form) ~pred-form))
 
 ;; ── MultiSpec (s/multi-spec) ──────────────────────────────────────────────
 ;;
@@ -1613,7 +1722,7 @@
 ;; it can misbehave for specs whose conform strips the dispatch value
 ;; entirely — a known, documented gap.
 
-(defrecord MultiSpec [form mm retag name])
+(defrecord MultiSpec [form mm-form mm retag name])
 
 (extend-type MultiSpec Spec
   (conform* [spec x]
@@ -1628,12 +1737,13 @@
     (try
       (explain*-dispatch ((:mm spec) x) path via in x)
       (catch Exception _e
-        [{:path path :pred (:form spec) :val x :via via :in in :reason "no method"}])))
+        [{:path path :pred (:mm-form spec) :val x :via via :in in
+          :reason "no method"}])))
   (describe* [spec] (:form spec)))
 
 (defn multi-spec-impl
-  [form mm retag]
-  (->MultiSpec form mm retag nil))
+  [form mm-form mm retag]
+  (->MultiSpec form mm-form mm retag nil))
 
 (defmacro multi-spec
   "Takes mm-form (a multimethod, e.g. a symbol naming one defined via
@@ -1642,7 +1752,9 @@
   Returns a spec whose conform*/explain* delegate to whichever spec
   `(mm x)` returns."
   [mm-form retag-form]
-  `(multi-spec-impl '~(list 'multi-spec mm-form retag-form) ~mm-form ~retag-form))
+  `(multi-spec-impl '~(list 'clojure.spec.alpha/multi-spec
+                            (res mm-form) (res retag-form))
+                    '~(res mm-form) ~mm-form ~retag-form))
 
 ;; ── ConformerSpec (s/conformer) ───────────────────────────────────────────
 
@@ -1666,8 +1778,11 @@
   "Takes a fn f of one arg (returning the conformed value, or ::invalid to
   fail) and an optional inverse unf for unform. Threads transformed values
   through s/and like any other predicate/spec."
-  ([f-form] `(conformer-impl '~f-form ~f-form))
-  ([f-form unf-form] `(conformer-impl '~f-form ~f-form ~unf-form)))
+  ([f-form]
+   `(conformer-impl '(conformer ~(res f-form)) ~f-form))
+  ([f-form unf-form]
+   `(conformer-impl '(conformer ~(res f-form) ~(res unf-form))
+                    ~f-form ~unf-form)))
 
 ;; ── Leaf helpers: int-in / double-in / inst-in / nonconforming ──────────────
 
@@ -1680,7 +1795,7 @@
 (defn int-in
   "Returns a spec validating ints in the range [start, end)."
   [start end]
-  (spec-impl (list 'int-in start end) (fn [x] (int-in-range? start end x)) nil))
+  (spec-impl (list 'clojure.spec.alpha/int-in start end) (fn [x] (int-in-range? start end x)) nil))
 
 (defn double-in
   "Returns a spec validating doubles. Options (all optional, keyword args):
@@ -1695,7 +1810,7 @@
         mx (:max o)
         inf-opt (get o :infinite? true)
         nan-opt (get o :NaN? true)]
-    (spec-impl (list* 'double-in opts)
+    (spec-impl (list* 'clojure.spec.alpha/double-in opts)
                (fn [x]
                  (and (double? x)
                       (cond
@@ -1725,7 +1840,8 @@
   (unform* [spec x] x)
   (explain* [spec path via in x]
     (explain*-dispatch (:pred spec) path via in x))
-  (describe* [spec] (list 'nonconforming (describe*-dispatch (:pred spec)))))
+  (describe* [spec]
+    (list 'clojure.spec.alpha/nonconforming (describe*-dispatch (:pred spec)))))
 
 (defn nonconforming-impl
   [pred]
@@ -1786,8 +1902,10 @@
   s/form / (:args ...) etc., and :args is used by
   clojure.spec.test.alpha/instrument."
   [& opts]
-  (let [o (apply hash-map opts)]
-    `(fspec-impl ~(:args o) ~(:ret o) ~(:fn o) '~(list* 'fspec opts))))
+  (let [o (apply hash-map opts)
+        form (cons 'clojure.spec.alpha/fspec
+                   (mapcat (fn [[k v]] [k (res v)]) (partition 2 opts)))]
+    `(fspec-impl ~(:args o) ~(:ret o) ~(:fn o) '~form)))
 
 (defmacro fdef
   "Takes a symbol naming a fn (var) and the same options as s/fspec

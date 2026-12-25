@@ -692,7 +692,10 @@ mod tests {
 
             run("(s/def ::pos-even (s/and int? even? pos?))", &mut env).unwrap();
             let form_v = run("(s/form ::pos-even)", &mut env).unwrap();
-            assert_eq!(format!("{form_v}"), "(and int? even? pos?)");
+            assert_eq!(
+                format!("{form_v}"),
+                "(clojure.spec.alpha/and clojure.core/int? clojure.core/even? clojure.core/pos?)"
+            );
             let describe_v = run("(s/describe ::pos-even)", &mut env).unwrap();
             assert_eq!(format!("{describe_v}"), "(and int? even? pos?)");
         });
@@ -816,7 +819,10 @@ mod tests {
                 &mut env,
             )
             .unwrap();
-            assert_eq!(pred, Value::string("(contains? % :user/a)"));
+            assert_eq!(
+                pred,
+                Value::string("(clojure.core/fn [%] (clojure.core/contains? % :user/a))")
+            );
             assert_bool(
                 "(= [] (:path (first (:clojure.spec.alpha/problems ed1))))",
                 true,
@@ -1629,6 +1635,307 @@ mod tests {
             ] {
                 assert!(run(src, &mut env).is_err(), "expected {src} to throw");
             }
+        });
+    }
+
+    // ── clojure.spec.alpha forms are fully qualified, as upstream (#557) ─────
+
+    /// Evaluates `setup`, then checks `(pr-str expr)` for each case.
+    fn assert_spec_prints(setup: &str, cases: &[(&str, &str)], env: &mut Env) {
+        run("(require '[clojure.spec.alpha :as s])", env).unwrap();
+        run(setup, env).unwrap();
+        for (expr, expected) in cases {
+            let got = run(&format!("(pr-str {expr})"), env).unwrap();
+            assert_eq!(got, Value::string(*expected), "expression: {expr}");
+        }
+    }
+
+    #[test]
+    fn test_spec_form_collections() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            assert_spec_prints(
+                "",
+                &[
+                    (
+                        "(s/form (s/coll-of int?))",
+                        "(clojure.spec.alpha/coll-of clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/coll-of int? :kind vector? :into []))",
+                        "(clojure.spec.alpha/coll-of clojure.core/int? :kind clojure.core/vector? :into [])",
+                    ),
+                    (
+                        "(s/form (s/every int?))",
+                        "(clojure.spec.alpha/every clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/every-kv int? int?))",
+                        "(clojure.spec.alpha/every-kv clojure.core/int? clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/map-of int? any?))",
+                        "(clojure.spec.alpha/map-of clojure.core/int? clojure.core/any?)",
+                    ),
+                    (
+                        "(s/form (s/coll-of (s/tuple (s/tuple int?))))",
+                        "(clojure.spec.alpha/coll-of (clojure.spec.alpha/tuple (clojure.spec.alpha/tuple clojure.core/int?)))",
+                    ),
+                    ("(s/describe (s/coll-of int?))", "(coll-of int?)"),
+                    (
+                        "(s/describe (s/map-of int? (s/nilable string?)))",
+                        "(map-of int? (nilable string?))",
+                    ),
+                ],
+                &mut env,
+            );
+        });
+    }
+
+    #[test]
+    fn test_spec_form_every_spec_kind() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            assert_spec_prints(
+                "(s/def ::a int?)
+                 (s/def ::b ::a)
+                 (s/def ::c ::b)
+                 (s/def ::set #{:x})
+                 (s/def ::pred odd?)
+                 (defmulti mm :type)
+                 (defn mine? [_] true)",
+                &[
+                    (
+                        "(s/form (s/and int? even?))",
+                        "(clojure.spec.alpha/and clojure.core/int? clojure.core/even?)",
+                    ),
+                    (
+                        "(s/form (s/or :i int? :s string?))",
+                        "(clojure.spec.alpha/or :i clojure.core/int? :s clojure.core/string?)",
+                    ),
+                    (
+                        "(s/form (s/keys :req-un [::a] :req [::a (or ::b ::c)]))",
+                        "(clojure.spec.alpha/keys :req [:user/a (or :user/b :user/c)] :req-un [:user/a])",
+                    ),
+                    (
+                        "(s/form (s/merge (s/keys) ::a))",
+                        "(clojure.spec.alpha/merge (clojure.spec.alpha/keys) :user/a)",
+                    ),
+                    (
+                        "(s/form (s/tuple int? string?))",
+                        "(clojure.spec.alpha/tuple clojure.core/int? clojure.core/string?)",
+                    ),
+                    (
+                        "(s/form (s/nilable int?))",
+                        "(clojure.spec.alpha/nilable clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/cat :a int? :b ::a))",
+                        "(clojure.spec.alpha/cat :a clojure.core/int? :b :user/a)",
+                    ),
+                    ("(s/form (s/cat))", "(clojure.spec.alpha/cat)"),
+                    (
+                        "(s/form (s/alt :a int?))",
+                        "(clojure.spec.alpha/alt :a clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/alt :a int? :b (s/* string?)))",
+                        "(clojure.spec.alpha/alt :a clojure.core/int? :b (clojure.spec.alpha/* clojure.core/string?))",
+                    ),
+                    (
+                        "(s/form (s/* int?))",
+                        "(clojure.spec.alpha/* clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/+ int?))",
+                        "(clojure.spec.alpha/+ clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/? int?))",
+                        "(clojure.spec.alpha/? clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/& (s/* int?) even?))",
+                        "(clojure.spec.alpha/& (clojure.spec.alpha/* clojure.core/int?) clojure.core/even?)",
+                    ),
+                    (
+                        "(s/form (s/fspec :args (s/cat :a int?) :ret int?))",
+                        "(clojure.spec.alpha/fspec :args (clojure.spec.alpha/cat :a clojure.core/int?) :ret clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/multi-spec mm :type))",
+                        "(clojure.spec.alpha/multi-spec user/mm :type)",
+                    ),
+                    (
+                        "(s/form (s/conformer name name))",
+                        "(clojure.spec.alpha/conformer clojure.core/name clojure.core/name)",
+                    ),
+                    (
+                        "(s/form (s/nonconforming (s/or :i int?)))",
+                        "(clojure.spec.alpha/nonconforming (clojure.spec.alpha/or :i clojure.core/int?))",
+                    ),
+                    (
+                        "(s/form (s/nonconforming int?))",
+                        "(clojure.spec.alpha/nonconforming clojure.core/int?)",
+                    ),
+                    (
+                        "(s/form (s/int-in 1 10))",
+                        "(clojure.spec.alpha/int-in 1 10)",
+                    ),
+                    (
+                        "(s/form (s/double-in :min 1.0))",
+                        "(clojure.spec.alpha/double-in :min 1.0)",
+                    ),
+                    ("(s/form (s/spec mine?))", "user/mine?"),
+                    (
+                        "(s/form (s/spec (s/* int?)))",
+                        "(clojure.spec.alpha/* clojure.core/int?)",
+                    ),
+                    ("(s/form ::c)", "clojure.core/int?"),
+                    ("(s/form ::set)", "#{:x}"),
+                    ("(s/form #{:x})", "#{:x}"),
+                    ("(s/form ::pred)", "clojure.core/odd?"),
+                    (
+                        "(s/form (s/with-gen (s/and int?) (fn [] nil)))",
+                        "(clojure.spec.alpha/and clojure.core/int?)",
+                    ),
+                ],
+                &mut env,
+            );
+        });
+    }
+
+    #[test]
+    fn test_spec_form_resolves_fn_literals_and_quoted_data() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            assert_spec_prints(
+                "(def limit 5)",
+                &[
+                    (
+                        "(s/form (s/spec #(> % limit)))",
+                        "(clojure.core/fn [%] (clojure.core/> % user/limit))",
+                    ),
+                    (
+                        "(s/form (s/spec (fn [x] (and (pos? x) (unknown x)))))",
+                        "(clojure.core/fn [x] (clojure.core/and (clojure.core/pos? x) (unknown x)))",
+                    ),
+                    (
+                        "(s/form (s/spec (comp #{'int?} symbol)))",
+                        // Upstream walks quoted data too.
+                        "(clojure.core/comp #{(quote clojure.core/int?)} clojure.core/symbol)",
+                    ),
+                    ("(s/describe (s/spec #(> % limit)))", "(> % limit)"),
+                    ("(s/describe (s/and int? #(pos? %)))", "(and int? (pos? %))"),
+                ],
+                &mut env,
+            );
+        });
+    }
+
+    #[test]
+    fn test_spec_form_names_bare_functions() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            assert_spec_prints(
+                "(require '[clojure.string :as str])
+                 (def my-odd odd?)
+                 (defn mine? [_] true)",
+                &[
+                    ("(s/form odd?)", "clojure.core/odd?"),
+                    ("(s/describe odd?)", "odd?"),
+                    ("(s/form my-odd)", "clojure.core/odd?"),
+                    ("(s/form str/blank?)", "clojure.string/blank?"),
+                    ("(s/form mine?)", "user/mine?"),
+                    ("(s/form #(odd? %))", ":clojure.spec.alpha/unknown"),
+                    ("(s/form (complement odd?))", ":clojure.spec.alpha/unknown"),
+                ],
+                &mut env,
+            );
+        });
+    }
+
+    /// Aliases, refers and own vars resolve where the macro is used.
+    #[test]
+    fn test_spec_form_resolves_in_the_using_namespace() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            run(
+                "(ns other.ns
+                   (:require [clojure.spec.alpha :as sp :refer [coll-of]]
+                             [clojure.string :as text :refer [blank?]]))
+                 (defn local-pred [_] true)
+                 (sp/def ::k (coll-of (sp/or :a blank? :b text/includes? :c local-pred)))
+                 (in-ns 'user)",
+                &mut env,
+            )
+            .unwrap();
+            assert_spec_prints(
+                "",
+                &[(
+                    "(s/form :other.ns/k)",
+                    "(clojure.spec.alpha/coll-of (clojure.spec.alpha/or :a clojure.string/blank? :b clojure.string/includes? :c other.ns/local-pred))",
+                )],
+                &mut env,
+            );
+        });
+    }
+
+    #[test]
+    fn test_spec_explain_uses_qualified_preds() {
+        run_with_big_stack(|| {
+            let (_, mut env) = make_env();
+            assert_spec_prints(
+                "(s/def ::i int?)
+                 (s/def ::m (s/keys :req [::i]))
+                 (defn preds [spec x]
+                   (mapv :pred (:clojure.spec.alpha/problems (s/explain-data spec x))))",
+                &[
+                    ("(preds ::i :x)", "[clojure.core/int?]"),
+                    ("(preds keyword? nil)", "[clojure.core/keyword?]"),
+                    (
+                        "(preds ::m {})",
+                        "[(clojure.core/fn [%] (clojure.core/contains? % :user/i))]",
+                    ),
+                    ("(preds ::m 1)", "[clojure.core/map?]"),
+                    ("(preds (s/coll-of int?) 1)", "[clojure.core/coll?]"),
+                    ("(preds (s/map-of int? int?) 1)", "[clojure.core/map?]"),
+                    ("(preds (s/tuple int?) 1)", "[clojure.core/vector?]"),
+                    (
+                        "(preds (s/tuple int?) [])",
+                        "[(clojure.core/= (clojure.core/count %) 1)]",
+                    ),
+                    (
+                        "(preds (s/coll-of int? :count 1) [])",
+                        "[(clojure.core/= 1 (clojure.core/count %))]",
+                    ),
+                    (
+                        "(preds (s/coll-of int? :min-count 1) [])",
+                        "[(clojure.core/<= 1 (clojure.core/count %) Integer/MAX_VALUE)]",
+                    ),
+                    (
+                        "(preds (s/& int? even?) [0 2])",
+                        "[(clojure.spec.alpha/& clojure.core/int? clojure.core/even?)]",
+                    ),
+                    (
+                        "(preds (s/? keyword?) :k)",
+                        "[(clojure.core/fn [%] (clojure.core/or (clojure.core/nil? %) (clojure.core/sequential? %)))]",
+                    ),
+                    (
+                        "(:via (first (:clojure.spec.alpha/problems (s/explain-data ::m {::i :x}))))",
+                        "[:user/m :user/i]",
+                    ),
+                    (
+                        "(s/explain-str ::i :x)",
+                        "\":x - failed: int? spec: :user/i\\n\"",
+                    ),
+                    (
+                        "(s/explain-str ::m {})",
+                        "\"{} - failed: (contains? % :user/i) spec: :user/m\\n\"",
+                    ),
+                ],
+                &mut env,
+            );
         });
     }
 
