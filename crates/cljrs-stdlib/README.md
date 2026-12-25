@@ -38,7 +38,7 @@ src/
     set.cljrs             Clojure source for clojure.set   (ns decl; natives pre-registered)
     template.cljrs        Pure Clojure implementation of clojure.template
     test.cljrs            Pure Clojure implementation of clojure.test
-    walk.cljrs            Pure Clojure implementation of clojure.walk
+    walk.cljrs            Pure Clojure implementation of clojure.walk, preserving collection metadata
     data.cljrs            Pure Clojure implementation of clojure.data
     zip.cljrs             Pure Clojure implementation of clojure.zip
     edn.cljrs             Clojure source for clojure.edn (ns decl; natives pre-registered)

@@ -2541,6 +2541,9 @@ fn builtin_sub_quote(args: &[Value]) -> ValueResult<Value> {
         NumCat::Double if !args.is_empty() => builtin_sub(args),
         NumCat::Long if !args.is_empty() => {
             let mut sum = numeric_as_bigint(&args[0])?;
+            if args.len() == 1 {
+                sum = -sum;
+            }
             for v in args[1..].iter() {
                 sum -= numeric_as_bigint(v)?;
             }
@@ -4776,7 +4779,7 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
                 }
             }
         }
-        _ => (None, Value::Nil),
+        _ => return concat_first_rest(&builtin_seq(std::slice::from_ref(val))?),
     })
 }
 
@@ -7747,15 +7750,27 @@ fn builtin_ceil(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ceil()))
 }
 fn builtin_round(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Long(numeric_as_f64(&args[0])?.round() as i64))
+    let x = numeric_as_f64(&args[0])?;
+    let floor = x.floor();
+    Ok(Value::Long(if x - floor >= 0.5 {
+        (floor as i64).saturating_add(1)
+    } else {
+        floor as i64
+    }))
 }
 fn builtin_sqrt(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.sqrt()))
 }
 fn builtin_pow(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Double(
-        numeric_as_f64(&args[0])?.powf(numeric_as_f64(&args[1])?),
-    ))
+    let base = numeric_as_f64(&args[0])?;
+    let exp = numeric_as_f64(&args[1])?;
+    Ok(Value::Double(if exp == 0.0 {
+        1.0
+    } else if (base.abs() == 1.0 && exp.is_infinite()) || (base == 1.0 && exp.is_nan()) {
+        f64::NAN
+    } else {
+        base.powf(exp)
+    }))
 }
 fn builtin_log(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(numeric_as_f64(&args[0])?.ln()))
@@ -7896,17 +7911,19 @@ fn builtin_sort(args: &[Value]) -> ValueResult<Value> {
         let comp = args[0].clone();
         let mut items = value_to_seq(&args[1])?;
         merge_sort(&mut items, &|a, b| invoke_compare(&comp, a, b))?;
-        match &args[1] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     } else {
         // (sort coll)
         let mut items = value_to_seq(&args[0])?;
         merge_sort(&mut items, &|a, b| value_compare_result(a, b))?;
-        match &args[0] {
-            Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-            _ => Ok(cons_from_iter(items)),
+        if items.is_empty() {
+            Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+        } else {
+            Ok(cons_from_iter(items))
         }
     }
 }
@@ -8014,9 +8031,10 @@ fn builtin_sort_by(args: &[Value]) -> ValueResult<Value> {
         return Err(err);
     }
     let sorted: Vec<Value> = indices.into_iter().map(|i| items[i].clone()).collect();
-    match coll {
-        Value::Nil => Ok(Value::List(GcPtr::new(PersistentList::Empty))),
-        _ => Ok(cons_from_iter(sorted)),
+    if sorted.is_empty() {
+        Ok(Value::List(GcPtr::new(PersistentList::Empty)))
+    } else {
+        Ok(cons_from_iter(sorted))
     }
 }
 
@@ -9402,6 +9420,41 @@ mod doc_tests {
     use super::*;
     use crate::ExecutionMode;
     use crate::env::env::GlobalEnv;
+
+    #[test]
+    fn java_round_and_pow_edge_cases() {
+        for (input, expected) in [
+            (f64::NAN, 0),
+            (f64::INFINITY, i64::MAX),
+            (f64::NEG_INFINITY, i64::MIN),
+            (0.49999999999999994, 0),
+            (4503599627370497.0, 4503599627370497),
+            (-4.5, -4),
+            (-1.5, -1),
+            (-0.5, 0),
+            (0.5, 1),
+            (1.5, 2),
+        ] {
+            assert_eq!(
+                builtin_round(&[Value::Double(input)]).unwrap(),
+                Value::Long(expected)
+            );
+        }
+        for base in [1.0, -1.0] {
+            for exp in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(
+                    matches!(builtin_pow(&[Value::Double(base), Value::Double(exp)]).unwrap(), Value::Double(x) if x.is_nan())
+                );
+            }
+        }
+        assert!(
+            matches!(builtin_pow(&[Value::Double(1.0), Value::Double(f64::NAN)]).unwrap(), Value::Double(x) if x.is_nan())
+        );
+        assert!(matches!(
+            builtin_pow(&[Value::Double(f64::NAN), Value::Double(0.0)]).unwrap(),
+            Value::Double(1.0)
+        ));
+    }
 
     // `register_all` never calls back into the evaluator, so the mode here
     // only picks which dispatch path an (unreachable) call would take.
