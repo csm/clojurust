@@ -117,6 +117,13 @@ fn edge_cases() {
             "(let [a (atom 0) hits (atom [])] (add-watch a :w (fn [k r old new] (swap! hits conj [old new]))) [(reset-vals! a 1) (swap-vals! a inc) @hits])",
             "[[0 1] [1 2] [[0 1] [1 2]]]",
         ),
+        ("(vec (reductions + (reduced 5) [1 2]))", "[5]"),
+        // NaN is unequal to itself; the CAS retry must still terminate.
+        ("(reset-vals! (shared-atom ##NaN) 3)", "[##NaN 3]"),
+        (
+            "(swap-vals! (shared-atom \"a\") str \"b\")",
+            "[\"a\" \"ab\"]",
+        ),
     ] {
         assert_eq!(shows(src), expected, "{src}");
     }

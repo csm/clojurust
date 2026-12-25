@@ -8403,7 +8403,10 @@ pub(crate) fn builtin_compare_and_set(args: &[Value]) -> ValueResult<Value> {
             // Lock-free CAS: succeed only if the live value still equals the
             // expected one, by content, at the moment of the atomic store.
             let cur = sa.deref_val();
-            if demote(&cur) != args[1] {
+            // `identical` covers NaN, which is never equal to itself and would
+            // otherwise make every deref/CAS retry loop spin forever.
+            let live = demote(&cur);
+            if live != args[1] && !live.identical(&args[1]) {
                 return Ok(Value::Bool(false));
             }
             let sv = promote(&args[2]).map_err(PromoteError::into_value_error)?;
