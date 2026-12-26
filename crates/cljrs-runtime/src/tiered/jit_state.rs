@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use cljrs_ir::IrFunction;
+pub use cljrs_ir::MAX_NATIVE_ARITY;
 use cljrs_value::Value;
 
 use crate::tiered::backend::JitBackend;
@@ -415,6 +416,19 @@ impl JitState {
         }
         // Threshold crossed — enqueue exactly once.
         if entry.compile_queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Too wide to call natively: stay at Tier 1.  `compile_queued` stays
+        // set, so the check is not repeated.
+        let arity = ir_func.max_dispatch_arity();
+        if arity > MAX_NATIVE_ARITY {
+            tracing::debug!(
+                target: "jit",
+                "not compiling arity_id={}: native arity {} exceeds {}",
+                arity_id,
+                arity,
+                MAX_NATIVE_ARITY
+            );
             return;
         }
         if let Some(backend) = self.backend() {
@@ -876,103 +890,55 @@ pub fn live_epochs() -> HashSet<u64> {
 
 // ── JIT function dispatch ─────────────────────────────────────────────────────
 
-/// Transmute `fn_ptr` to the correct arity and invoke native JIT code.
+/// Call `fn_ptr` as a native function with one `*const Value` parameter per
+/// element of `args` and a `*const Value` result.
+///
+/// This is the only place compiled code is entered by argument count: direct
+/// JIT calls, OSR entries and compiled closures all come through here.
+///
+/// # Panics
+/// With more than [`MAX_NATIVE_ARITY`] arguments.  Nothing that wide is ever
+/// compiled, so reaching this is a bug.
 ///
 /// # Safety
-/// - `fn_ptr` must be a valid JIT-compiled function using the default
-///   platform C calling convention (SystemV on x86-64 Linux/macOS).
-/// - The function must accept exactly `args.len()` parameters of type
-///   `*const Value` and return `*const Value`.
-/// - The returned pointer is valid until the GC collects the backing object;
-///   callers must clone the `Value` before yielding a safepoint.
-#[allow(clippy::too_many_arguments)]
+/// `fn_ptr` must be compiled C-ABI code taking exactly `args.len()` pointer
+/// parameters, and every pointer in `args` must be live for the call.
 pub unsafe fn dispatch_jit_call(fn_ptr: *const (), args: &[*const Value]) -> *const Value {
-    unsafe {
-        match args.len() {
-            0 => {
-                let f: unsafe extern "C" fn() -> *const Value = std::mem::transmute(fn_ptr);
-                f()
-            }
-            1 => {
-                let f: unsafe extern "C" fn(*const Value) -> *const Value =
-                    std::mem::transmute(fn_ptr);
-                f(args[0])
-            }
-            2 => {
-                let f: unsafe extern "C" fn(*const Value, *const Value) -> *const Value =
-                    std::mem::transmute(fn_ptr);
-                f(args[0], args[1])
-            }
-            3 => {
-                let f: unsafe extern "C" fn(
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                ) -> *const Value = std::mem::transmute(fn_ptr);
-                f(args[0], args[1], args[2])
-            }
-            4 => {
-                let f: unsafe extern "C" fn(
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                ) -> *const Value = std::mem::transmute(fn_ptr);
-                f(args[0], args[1], args[2], args[3])
-            }
-            5 => {
-                let f: unsafe extern "C" fn(
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                ) -> *const Value = std::mem::transmute(fn_ptr);
-                f(args[0], args[1], args[2], args[3], args[4])
-            }
-            6 => {
-                let f: unsafe extern "C" fn(
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                ) -> *const Value = std::mem::transmute(fn_ptr);
-                f(args[0], args[1], args[2], args[3], args[4], args[5])
-            }
-            7 => {
-                let f: unsafe extern "C" fn(
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                ) -> *const Value = std::mem::transmute(fn_ptr);
-                f(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-                )
-            }
-            8 => {
-                let f: unsafe extern "C" fn(
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                    *const Value,
-                ) -> *const Value = std::mem::transmute(fn_ptr);
-                f(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-                )
-            }
-            n => panic!("JIT dispatch: unsupported arity {n} (max 8 in Phase 10.1)"),
-        }
+    /// `*const Value`, ignoring the index that drives the repetition.
+    macro_rules! param {
+        ($index:literal) => {
+            *const Value
+        };
     }
+
+    // One `if` per arity: peel an index off the second list into the first,
+    // which holds the argument positions of the current arity.
+    macro_rules! by_arity {
+        ([$($i:literal)*]) => {};
+        ([$($i:literal)*] $next:literal $($rest:literal)*) => {
+            if args.len() == <[u8]>::len(&[$($i),*]) {
+                // A closure of its own, so that unoptimized builds do not give
+                // this function a stack frame holding every arm's arguments.
+                let call = || {
+                    // SAFETY: the caller's contract gives the signature.
+                    let f: unsafe extern "C" fn($(param!($i)),*) -> *const Value =
+                        unsafe { std::mem::transmute(fn_ptr) };
+                    // SAFETY: see above.
+                    unsafe { f($(args[$i]),*) }
+                };
+                return call();
+            }
+            by_arity!([$($i)* $next] $($rest)*);
+        };
+    }
+
+    // Indices 0..=MAX_NATIVE_ARITY: the last one is only peeled, so that the
+    // arm for MAX_NATIVE_ARITY arguments is emitted.
+    by_arity!([] 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64);
+    panic!(
+        "JIT dispatch: unsupported arity {} (max {MAX_NATIVE_ARITY})",
+        args.len()
+    );
 }
 
 #[cfg(test)]

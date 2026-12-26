@@ -1797,6 +1797,17 @@ impl Emitter<'_> {
             return self.call_import("rt_const_nil");
         }
 
+        // The closure is called by argument count, captures included (mirrors
+        // `codegen.rs`).
+        if let Some(arity) = tmpl.max_native_arity(captures.len())
+            && arity > cljrs_ir::MAX_NATIVE_ARITY
+        {
+            return Err(WasmError::Unsupported(format!(
+                "closure needs {arity} native arguments, more than {}",
+                cljrs_ir::MAX_NATIVE_ARITY
+            )));
+        }
+
         self.asm.needs_table = true;
 
         let name_str: &str = tmpl.name.as_deref().unwrap_or(&tmpl.arity_fn_names[0]);
@@ -2939,6 +2950,40 @@ mod tests {
         let bytes =
             super::super::compile_bundle(&[&outer], &WasmBackend::default()).expect("emit bundle");
         validate(&bytes);
+    }
+
+    /// A closure too wide for the dispatch trampoline is refused at emit time.
+    #[test]
+    fn alloc_closure_above_native_arity_is_unsupported() {
+        let mut outer = IrFunction::new(Some(Arc::from("mk")), None);
+        let clo = outer.fresh_var();
+        let ob = outer.fresh_block();
+        outer.blocks.push(Block {
+            id: ob,
+            phis: vec![],
+            insts: vec![Inst::AllocClosure(
+                clo,
+                template("v", &["v"], &[cljrs_ir::MAX_NATIVE_ARITY + 1], &[false]),
+                vec![],
+            )],
+            terminator: Terminator::Return(clo),
+        });
+        let mut inner = IrFunction::new(Some(Arc::from("v")), None);
+        let iy = inner.fresh_var();
+        let ib = inner.fresh_block();
+        inner.params = vec![(Arc::from("y"), iy)];
+        inner.blocks.push(Block {
+            id: ib,
+            phis: vec![],
+            insts: vec![],
+            terminator: Terminator::Return(iy),
+        });
+        outer.subfunctions.push(inner);
+
+        match super::super::compile_bundle(&[&outer], &WasmBackend::default()) {
+            Err(WasmError::Unsupported(msg)) => assert!(msg.contains("native arguments"), "{msg}"),
+            other => panic!("expected Unsupported, got {:?}", other.map(|b| b.len())),
+        }
     }
 
     /// A variadic closure with no captures routes through `rt_make_fn_variadic`

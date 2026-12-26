@@ -212,6 +212,7 @@ fn versioned_values_survive_gc() {
     let nf = cljrs_value::NativeFn {
         blocking_func: None,
         consuming_func: None,
+        shape: None,
         diagnostic_id: Default::default(),
         captures: Default::default(),
         name: Arc::from("native-fn"),

@@ -1264,6 +1264,12 @@ fn structural_ns_form(
         let FormKind::Keyword(k) = &kw.kind else {
             return None;
         };
+        if k == "use" {
+            for spec in &items[1..] {
+                requires.extend(cljrs_runtime::interp::special::parse_use_spec_form(spec).ok()?);
+            }
+            continue;
+        }
         if k != "require" {
             // :import, :gen-class, :refer-clojure with exclusions — richer than
             // this path models. Keep the textual preamble; the gate will say so.
@@ -1304,6 +1310,31 @@ fn render_require_spec(spec: &cljrs_runtime::env::env::RequireSpec) -> String {
                 .join(", ");
             format!("cljrs_runtime::env::env::RequireRefer::Named(vec![{items}])")
         }
+        RequireRefer::Use(filter) => {
+            let arc = |n: &std::sync::Arc<str>| format!("std::sync::Arc::from({:?})", n.as_ref());
+            let list = |names: &[std::sync::Arc<str>]| {
+                format!(
+                    "vec![{}]",
+                    names.iter().map(arc).collect::<Vec<_>>().join(", ")
+                )
+            };
+            let only = filter
+                .only
+                .as_ref()
+                .map_or("None".to_string(), |n| format!("Some({})", list(n)));
+            let rename = filter
+                .rename
+                .iter()
+                .map(|(from, to)| format!("({}, {})", arc(from), arc(to)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "cljrs_runtime::env::env::RequireRefer::Use(\
+                 cljrs_runtime::env::env::UseFilter {{ only: {only}, exclude: {}, \
+                 rename: vec![{rename}] }})",
+                list(&filter.exclude)
+            )
+        }
     };
     format!(
         "cljrs_runtime::env::env::RequireSpec {{ ns: std::sync::Arc::from({:?}), \
@@ -1328,7 +1359,13 @@ fn needs_interpreter(form: &cljrs_reader::Form) -> bool {
                 // The datatype/protocol/multimethod family modifies global
                 // dispatch tables and is handled by the interpreter at
                 // startup; its membership is named once, in `dispatch_family`.
+                // `use` is an ordinary function, so only its literal
+                // top-level spelling, with quoted specs, is module-level.
                 return matches!(s.as_str(), "defmacro" | "defonce" | "ns" | "require")
+                    || (s == "use"
+                        && parts[1..]
+                            .iter()
+                            .all(|p| matches!(p.kind, FormKind::Quote(_) | FormKind::Keyword(_))))
                     || cljrs_ir::lower::in_dispatch_family(s.as_str());
             }
             false

@@ -45,6 +45,14 @@ fn indent_dec() {
     INDENT.with(|indent| *indent.borrow_mut() -= 2);
 }
 
+// ── Native ABI limit ─────────────────────────────────────────────────────────
+
+/// The most physical arguments native code can be called with by argument
+/// count (`cljrs_runtime::tiered::jit_state::dispatch_jit_call`).  A rest
+/// parameter is one argument, and a closure's captures are arguments too.
+/// Functions that would need more stay on the IR tier; AOT rejects them.
+pub const MAX_NATIVE_ARITY: usize = 64;
+
 // ── Variable IDs ─────────────────────────────────────────────────────────────
 
 /// A unique variable identifier within an IR function.
@@ -609,6 +617,18 @@ pub struct ClosureTemplate {
     pub capture_names: Vec<Arc<str>>,
 }
 
+impl ClosureTemplate {
+    /// The widest physical signature among this closure's arities when it
+    /// captures `ncaptures` values: captures, fixed params and the rest list.
+    pub fn max_native_arity(&self, ncaptures: usize) -> Option<usize> {
+        self.param_counts
+            .iter()
+            .zip(&self.is_variadic)
+            .map(|(&n, &variadic)| ncaptures + n + usize::from(variadic))
+            .max()
+    }
+}
+
 // ── Terminators ──────────────────────────────────────────────────────────────
 
 /// A block terminator — controls flow between basic blocks.
@@ -751,6 +771,31 @@ impl IrFunction {
     /// (non-poll) case.
     pub fn abi_param_count(&self) -> usize {
         self.params.len() + usize::from(self.takes_region_param())
+    }
+
+    /// The widest physical signature that compiling this function would have
+    /// the runtime call by argument count: its own parameters, and
+    /// [`Self::max_closure_arity`].  Above [`MAX_NATIVE_ARITY`] it must not be
+    /// compiled.
+    pub fn max_dispatch_arity(&self) -> usize {
+        self.params.len().max(self.max_closure_arity())
+    }
+
+    /// The widest `captures + params + rest` signature of any closure this
+    /// function or one of its subfunctions creates (0 if none).
+    pub fn max_closure_arity(&self) -> usize {
+        let own = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|inst| match inst {
+                Inst::AllocClosure(_, template, captures) => {
+                    template.max_native_arity(captures.len())
+                }
+                _ => None,
+            });
+        let nested = self.subfunctions.iter().map(Self::max_closure_arity);
+        own.chain(nested).max().unwrap_or(0)
     }
 
     /// Whether this function compiles to the state-machine poll ABI

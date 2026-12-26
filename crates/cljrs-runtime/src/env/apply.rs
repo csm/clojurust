@@ -426,11 +426,72 @@ pub fn apply_fn_body(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalRes
 
 /// Apply `callee` to the already-evaluated `args`.
 pub fn apply_value(callee: &Value, args: Vec<Value>, env: &mut Env) -> EvalResult {
-    cljrs_value::realization::catch_value(|| apply_value_inner(callee, args, env))
+    cljrs_value::realization::catch_value(|| apply_value_inner(callee, args, None, env))
         .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
 }
 
-fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> EvalResult {
+/// Apply a protocol function or multimethod to `args` followed by the seq
+/// `tail` (see [`crate::env::apply_seq`]); dispatch reads `args`, and the
+/// implementation chosen receives `tail` unrealized.
+pub(crate) fn apply_value_with_tail(
+    callee: &Value,
+    args: Vec<Value>,
+    tail: Value,
+    env: &mut Env,
+) -> EvalResult {
+    let _tail_root = crate::env::gc_roots::root_value(&tail);
+    cljrs_value::realization::catch_value(|| {
+        apply_value_inner(callee, args, Some(tail.clone()), env)
+    })
+    .unwrap_or_else(|message| Err(crate::env::error::value_error_to_eval_error(message)))
+}
+
+/// `apply_value`, or `apply_to_seq` when a seq of further arguments follows.
+/// The caller drops its root on `args` first: the vector may grow or be freed.
+fn apply_with(
+    callee: &Value,
+    mut args: Vec<Value>,
+    tail: Option<Value>,
+    env: &mut Env,
+) -> EvalResult {
+    match tail {
+        None => apply_value(callee, args, env),
+        Some(tail) => {
+            args.push(tail);
+            crate::env::apply_seq::apply_to_seq(callee, args, env)
+        }
+    }
+}
+
+/// Call a compiled function's variadic arity with `(fixed…, rest)`, with the
+/// same context `apply_value` gives a native call.
+pub(crate) fn call_native_packed(
+    callee: &Value,
+    nf: &cljrs_value::NativeFn,
+    args: Vec<Value>,
+    env: &mut Env,
+) -> EvalResult {
+    let Some((_, packed)) = nf.shape.as_ref().and_then(|shape| shape.variadic.as_ref()) else {
+        return Err(EvalError::Runtime(format!("{} is not variadic", nf.name)));
+    };
+    let _callee_root = crate::env::gc_roots::root_value(callee);
+    let _args_root = crate::env::gc_roots::root_values(&args);
+    crate::env::gc_roots::gc_safepoint(env)?;
+    crate::env::policy::check_native(&nf.name)?;
+    let _caller_root = crate::env::gc_roots::push_env_root(env);
+    let _context = crate::env::callback::scoped_eval_context(env);
+    let _native_frame = cljrs_gc::fiber::native_frame(&nf.name, &nf.diagnostic_id);
+    cljrs_value::realization::catch_value(|| packed(&args))
+        .and_then(|result| result)
+        .map_err(crate::env::error::value_error_to_eval_error)
+}
+
+fn apply_value_inner(
+    callee: &Value,
+    mut args: Vec<Value>,
+    mut tail: Option<Value>,
+    env: &mut Env,
+) -> EvalResult {
     // Root the callee and args so they survive any GC triggered at the safepoint.
     // These values are on the Rust stack but not yet in any Env frame.
     let _callee_root = crate::env::gc_roots::root_value(callee);
@@ -449,12 +510,11 @@ fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> Eva
             // Handle that already-evaluated path here instead of invoking the
             // registration sentinel.
             if nf.get().name.as_ref() == "apply" {
-                let callee = args[0].clone();
-                let mut applied = args[1..args.len() - 1].to_vec();
-                let spread = crate::builtins::builtins::value_to_seq(&args[args.len() - 1])
-                    .map_err(crate::env::error::value_error_to_eval_error)?;
-                applied.extend(spread);
-                return apply_value(&callee, applied, env);
+                // The vector changes owner; `apply_to_seq` roots what it
+                // needs before anything can collect.
+                drop(_args_root);
+                let target = args.remove(0);
+                return crate::env::apply_seq::apply_to_seq(&target, args, env);
             }
             // Atom mutators must run the validator/watch protocol, which needs
             // the environment; the plain builtins only touch storage.
@@ -532,17 +592,18 @@ fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> Eva
                 ));
                 if let Some(impl_fn) = m.get(&method_sym) {
                     let _impl_root = crate::env::gc_roots::root_value(&impl_fn);
-                    return apply_value(&impl_fn, args, env);
+                    drop(_args_root);
+                    return apply_with(&impl_fn, args, tail.take(), env);
                 }
             }
 
             let tag = type_tag_of(dispatch_val);
-            let impls = pf_ref.protocol.get().impls.lock().unwrap();
-            let impl_fn = impls
-                .get(tag.as_ref())
-                .and_then(|m| m.get(pf_ref.method_name.as_ref()))
-                .cloned()
+            let impl_fn = pf_ref
+                .protocol
+                .get()
+                .lookup_implementation(&tag, &pf_ref.method_name)
                 .ok_or_else(|| {
+                    let impls = pf_ref.protocol.get().impls.lock().unwrap();
                     EvalError::Runtime(format!(
                         "No implementation of protocol {} for type {}{}",
                         pf_ref.protocol.get().name,
@@ -550,18 +611,13 @@ fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> Eva
                         unqualified_impl_hint(&impls, &tag, &pf_ref.method_name)
                     ))
                 })?;
-            drop(impls);
-            #[cfg(feature = "no-gc")]
-            pf_ref
-                .protocol
-                .get()
-                .protect_implementation(&tag, &pf_ref.method_name);
             let _impl_root = crate::env::gc_roots::root_value(&impl_fn);
-            apply_value(&impl_fn, args, env)
+            drop(_args_root);
+            apply_with(&impl_fn, args, tail.take(), env)
         }
         Value::MultiFn(mf) => {
             let mf_ref = mf.get();
-            let dispatch_val = apply_value(&mf_ref.dispatch_fn, args.clone(), env)?;
+            let dispatch_val = apply_with(&mf_ref.dispatch_fn, args.clone(), tail.clone(), env)?;
             let _dispatch_root = crate::env::gc_roots::root_value(&dispatch_val);
             cljrs_gc::safepoint();
             let key = format!("{}", dispatch_val);
@@ -613,7 +669,8 @@ fn apply_value_inner(callee: &Value, mut args: Vec<Value>, env: &mut Env) -> Eva
                 }
             };
             let _impl_root = crate::env::gc_roots::root_value(&impl_fn);
-            apply_value(&impl_fn, args, env)
+            drop(_args_root);
+            apply_with(&impl_fn, args, tail.take(), env)
         }
         Value::Keyword(_kw) => {
             // (kw map-or-record) → map.get(kw)

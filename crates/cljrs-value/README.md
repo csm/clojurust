@@ -1214,6 +1214,13 @@ Scalar vectors maintain a summary so ownership tracing skips their elements.
 Unobserved future failures warn on drop, including resource failures. Internal thread delivery futures count as observed.
 Bounded invocations retain their original allocation rules.
 
+`NativeFn::shape: Option<Arc<CompiledShape>>` is set on a compiled Clojure
+closure (IR, JIT or AOT) so that `apply` can choose an arity without realizing
+its whole argument seq; struct literals for Rust callables set it to `None`.
+`CompiledShape { max_fixed: Option<usize>, variadic: Option<(usize, NativeFnFunc)> }`
+holds the widest fixed arity, and the variadic arity's required count with an
+entry point that takes `(fixed…, rest)`.
+
 `NativeFn::captures: Arc<[Value]>` records managed values retained by a Rust callable.
 `NativeFn::diagnostic_id: cljrs_gc::fiber::NativeDiagnosticId` caches the function's
 watchdog name id; struct literals set it to `Default::default()`.
@@ -1291,7 +1298,7 @@ Key hashing stays in the existing realization-safe mutation path.
 Managed `persistent!` borrows the containing region. Rust stack containers protect the returned graph instead.
 This fallback permits those results to outlive the temporary container.
 
-`Protocol::set_implementation(tag: Arc<str>, method: Arc<str>, value: Value)` installs an implementation and its ownership cache.
+`Protocol::set_implementation(tag: Arc<str>, method: Arc<str>, value: Value)` installs an implementation and its ownership cache. `Protocol::lookup_implementation(tag: &str, method: &str)` resolves a method, with a non-nil Object fallback, and `Protocol::implements_type(tag: &str)` checks type support using the same fallback.
 `Protocol::protect_implementation(tag: &str, method: &str)` borrows the cache without formatting a key.
 `MultiFn::set_method(key: String, value: Value)` and `remove_method(key: &str) -> bool` maintain method ownership.
 Use these methods when modifying managed implementation tables.

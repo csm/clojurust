@@ -166,6 +166,14 @@ impl Lexer {
     ) -> CljxResult<(Token, Span)> {
         self.advance(); // consume '#'
         match self.peek() {
+            // Legacy metadata syntax: `#^` reads exactly like `^`.
+            Some('^') => {
+                self.advance();
+                Ok((
+                    Token::Meta,
+                    self.span_from(start_pos, start_line, start_col),
+                ))
+            }
             Some('(') => {
                 self.advance();
                 Ok((
@@ -310,6 +318,10 @@ impl Lexer {
                         let ch = self.read_unicode_escape(start_pos, start_line, start_col)?;
                         buf.push(ch);
                     }
+                    Some(c) if c.is_ascii_digit() => {
+                        let ch = self.read_octal_escape(c, start_pos, start_line, start_col)?;
+                        buf.push(ch);
+                    }
                     Some(c) => {
                         let span = self.span_from(start_pos, start_line, start_col);
                         return Err(self.make_error(format!("unknown string escape: \\{c}"), span));
@@ -328,35 +340,88 @@ impl Lexer {
         ))
     }
 
-    /// Read exactly 4 hex digits after `\u` and return the corresponding char.
+    /// Read the scalar value of a string escape whose `\u` has been consumed.
+    ///
+    /// A UTF-16 surrogate pair (`\uD83D\uDE00`) combines into one scalar
+    /// value; a surrogate without its partner is an error.
     fn read_unicode_escape(
         &mut self,
         start_pos: usize,
         start_line: u32,
         start_col: u32,
     ) -> CljxResult<char> {
-        let mut hex = String::with_capacity(4);
-        for _ in 0..4 {
-            match self.advance() {
-                Some(c) if c.is_ascii_hexdigit() => hex.push(c),
-                Some(c) => {
-                    let span = self.span_from(start_pos, start_line, start_col);
-                    return Err(self.make_error(
-                        format!("invalid \\u escape: expected hex digit, got {c:?}"),
-                        span,
-                    ));
+        let first = self.read_hex4(start_pos, start_line, start_col)?;
+        let code = match first {
+            0xD800..=0xDBFF if self.source[self.pos..].starts_with("\\u") => {
+                self.advance(); // consume '\'
+                self.advance(); // consume 'u'
+                match self.read_hex4(start_pos, start_line, start_col)? {
+                    low @ 0xDC00..=0xDFFF => 0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00),
+                    _ => first,
                 }
+            }
+            _ => first,
+        };
+        char::from_u32(code).ok_or_else(|| {
+            let span = self.span_from(start_pos, start_line, start_col);
+            self.make_error(format!("lone surrogate in string: \\u{first:04X}"), span)
+        })
+    }
+
+    /// Read exactly 4 hex digits.
+    fn read_hex4(&mut self, start_pos: usize, start_line: u32, start_col: u32) -> CljxResult<u32> {
+        let mut code = 0;
+        for _ in 0..4 {
+            let next = self.advance();
+            match next.and_then(|c| c.to_digit(16)) {
+                Some(digit) => code = code * 16 + digit,
                 None => {
                     let span = self.span_from(start_pos, start_line, start_col);
-                    return Err(self.make_error("unterminated \\u escape", span));
+                    let message = match next {
+                        Some(c) => format!("invalid \\u escape: expected hex digit, got {c:?}"),
+                        None => "unterminated \\u escape".to_string(),
+                    };
+                    return Err(self.make_error(message, span));
                 }
             }
         }
-        let code = u32::from_str_radix(&hex, 16).unwrap();
-        char::from_u32(code).ok_or_else(|| {
-            let span = self.span_from(start_pos, start_line, start_col);
-            self.make_error(format!("invalid unicode code point: \\u{hex}"), span)
-        })
+        Ok(code)
+    }
+
+    /// Read an octal string escape of 1 to 3 digits, `first` being the digit
+    /// already consumed. Follows Clojure's `LispReader`: a shorter escape ends
+    /// at whitespace or a macro character, any other non-octal character is an
+    /// error, and the value may not exceed `\377`.
+    fn read_octal_escape(
+        &mut self,
+        first: char,
+        start_pos: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> CljxResult<char> {
+        let invalid = |lexer: &Self, c: char| {
+            let span = lexer.span_from(start_pos, start_line, start_col);
+            lexer.make_error(format!("invalid digit in octal escape: {c:?}"), span)
+        };
+        let mut code = first.to_digit(8).ok_or_else(|| invalid(self, first))?;
+        for _ in 1..3 {
+            let Some(c) = self.peek() else { break };
+            match c.to_digit(8) {
+                Some(digit) => {
+                    code = code * 8 + digit;
+                    self.advance();
+                }
+                None if c.is_whitespace() || ",\";'@^`~()[]{}\\%#".contains(c) => break,
+                None => return Err(invalid(self, c)),
+            }
+        }
+        match u8::try_from(code) {
+            Ok(byte) => Ok(char::from(byte)),
+            Err(_) => {
+                let span = self.span_from(start_pos, start_line, start_col);
+                Err(self.make_error("octal escape sequence must be in range [0, 377]", span))
+            }
+        }
     }
 
     // ── Character literal `\X` ────────────────────────────────────────────
@@ -409,8 +474,8 @@ impl Lexer {
             }
             _ if rest.starts_with('u') && rest.len() >= 5 => {
                 // Try \uXXXX
-                let hex_part = &rest[1..5];
-                if hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                let hex_part = rest.get(1..5).unwrap_or_default();
+                if !hex_part.is_empty() && hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
                     let code = u32::from_str_radix(hex_part, 16).unwrap();
                     let c = char::from_u32(code).ok_or_else(|| {
                         let span = self.span_from(start_pos, start_line, start_col);
@@ -448,8 +513,8 @@ impl Lexer {
                 self.col += rest.len() as u32;
                 char::from_u32(code).unwrap()
             }
-            _ if rest.len() == 1 => {
-                // Single ASCII or first char
+            _ if rest.chars().count() == 1 => {
+                // A single character, of any UTF-8 width
                 let c = self.source[rest_start..].chars().next().unwrap();
                 self.pos += c.len_utf8();
                 self.col += c.len_utf8() as u32;
@@ -1435,5 +1500,98 @@ mod tests {
     fn test_error_bad_string_escape() {
         let msg = lex_err("\"\\q\"");
         assert!(msg.contains("unknown string escape"));
+    }
+
+    // ── Issue #557: chars, octal escapes, #^ and surrogate pairs ──────────
+
+    #[test]
+    fn test_non_ascii_char_literal() {
+        assert_eq!(lex_one("\\Ɣ"), Token::Char('Ɣ'));
+        assert_eq!(lex_one("\\é"), Token::Char('é'));
+        assert_eq!(lex_one("\\中"), Token::Char('中'));
+        assert_eq!(lex_one("\\😀"), Token::Char('😀'));
+        assert_eq!(
+            lex_all("[\\Ɣ x]"),
+            vec![
+                Token::LBracket,
+                Token::Char('Ɣ'),
+                Token::Symbol("x".to_string()),
+                Token::RBracket
+            ]
+        );
+        assert!(lex_err("\\ƔƔ").contains("unknown character name"));
+        // Must be an error, not a panic on a non-char-boundary slice.
+        assert!(lex_err("\\uééé").contains("unknown character name"));
+    }
+
+    #[test]
+    fn test_non_ascii_char_literal_span_is_bytes() {
+        let mut l = Lexer::new("\\Ɣ x".to_string(), "<test>".to_string());
+        let (_, span) = l.next_token().unwrap();
+        assert_eq!((span.start, span.end), (0, 3));
+        let (_, span) = l.next_token().unwrap();
+        assert_eq!((span.start, span.end), (4, 5));
+    }
+
+    #[test]
+    fn test_octal_char_literal() {
+        assert_eq!(lex_one("\\o33"), Token::Char('\x1b'));
+        assert_eq!(lex_one("\\o377"), Token::Char('\u{ff}'));
+        assert!(lex_err("\\o400").contains("out of range"));
+        assert!(lex_err("\\o378").contains("invalid octal"));
+    }
+
+    #[test]
+    fn test_string_octal_escapes() {
+        let s = |v: &str| Token::Str(v.to_string());
+        assert_eq!(lex_one(r#""\033""#), s("\x1b"));
+        assert_eq!(lex_one(r#""\33[0m""#), s("\x1b[0m"));
+        assert_eq!(lex_one(r#""\0""#), s("\0"));
+        assert_eq!(lex_one(r#""\7 x""#), s("\x07 x"));
+        assert_eq!(lex_one(r#""\1\2,""#), s("\x01\x02,"));
+        assert_eq!(lex_one(r#""\377""#), s("\u{ff}"));
+        // Three digits at most.
+        assert_eq!(lex_one(r#""\1014""#), s("A4"));
+        assert!(lex_err(r#""\400""#).contains("[0, 377]"));
+        // Clojure's LispReader rejects a non-octal character that directly
+        // follows a short escape, unless it is whitespace or a macro char.
+        assert!(lex_err(r#""\08""#).contains("invalid digit"));
+        assert!(lex_err(r#""\0a""#).contains("invalid digit"));
+        assert!(lex_err(r#""\8""#).contains("invalid digit"));
+    }
+
+    #[test]
+    fn test_surrogate_pair_escape() {
+        assert_eq!(
+            lex_one(r#""a\uD83D\uDE00b""#),
+            Token::Str("a😀b".to_string())
+        );
+        for lone in [
+            r#""\uD83D""#,
+            r#""\uD83Dx""#,
+            r#""\uD83D\n""#,
+            r#""\uD83D\u0041""#,
+            r#""\uDE00""#,
+        ] {
+            assert!(lex_err(lone).contains("surrogate"), "{lone}");
+        }
+        assert!(lex_err("\\uD83D").contains("invalid unicode code point"));
+    }
+
+    #[test]
+    fn test_legacy_meta_reader_macro() {
+        assert_eq!(
+            lex_all("#^:private x"),
+            vec![
+                Token::Meta,
+                Token::Keyword("private".to_string()),
+                Token::Symbol("x".to_string())
+            ]
+        );
+        assert_eq!(lex_all("#^String x")[0], Token::Meta);
+        assert_eq!(lex_all("#^{:a 1} x")[..2], [Token::Meta, Token::LBrace]);
+        let mut l = Lexer::new("#^:a x".to_string(), "<test>".to_string());
+        let (_, span) = l.next_token().unwrap();
+        assert_eq!((span.start, span.end), (0, 2));
     }
 }

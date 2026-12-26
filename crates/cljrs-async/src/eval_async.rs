@@ -36,15 +36,13 @@ use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_runtime::builtins::form::{expand_pairs, expand_reader_conds_cow};
 use cljrs_runtime::env::env::Env;
-use cljrs_runtime::env::error::{EvalError, EvalResult, value_error_to_eval_error};
-use cljrs_runtime::interp::apply::{bind_fn_params, select_arity};
-use cljrs_runtime::interp::destructure::{bind_pattern, value_to_seq_vec};
+use cljrs_runtime::env::error::{EvalError, EvalResult};
+use cljrs_runtime::interp::apply::{bind_fn_params_packed, select_arity};
+use cljrs_runtime::interp::destructure::bind_pattern;
 use cljrs_runtime::interp::eval::{eval, is_special_form};
 use cljrs_runtime::interp::macros::macroexpand;
 use cljrs_value::value::SetValue;
-use cljrs_value::{
-    CljxFnArity, MapValue, PersistentHashSet, PersistentList, PersistentVector, Value,
-};
+use cljrs_value::{MapValue, PersistentHashSet, PersistentList, PersistentVector, Value};
 
 /// Run the body of an `^:async` function to completion, yielding at every
 /// `await`. Returns the value of the last body form.
@@ -71,9 +69,10 @@ pub async fn run_async_fn(callee: Value, args: Vec<Value>, base: &Env) -> EvalRe
     let _env_root = cljrs_runtime::env::gc_roots::push_env_root(&env);
 
     let mut current_args = args;
+    let mut packed = false;
     loop {
         env.push_frame();
-        bind_fn_params(&arity, &current_args, &mut env)?;
+        bind_fn_params_packed(&arity, &current_args, packed, &mut env)?;
         if let Some(name) = &f.name {
             env.bind(name.clone(), callee.clone());
         }
@@ -90,7 +89,9 @@ pub async fn run_async_fn(callee: Value, args: Vec<Value>, base: &Env) -> EvalRe
         match result {
             Ok(v) => return Ok(v),
             Err(EvalError::Recur(new_args)) => {
-                current_args = flatten_recur_args(&arity, new_args)?;
+                // A variadic `recur` passes the rest parameter itself.
+                packed = arity.rest_param.is_some() && new_args.len() == arity.params.len() + 1;
+                current_args = new_args;
             }
             Err(e) => return Err(e),
         }
@@ -752,6 +753,20 @@ async fn eval_call_async(head: &Form, args: &[Form], whole: &Form, env: &mut Env
         return cljrs_runtime::interp::apply::dispatch_method(&s[1..], &target, &argv);
     }
 
+    // `(Name. args…)` constructor sugar, as in `eval_call`.
+    if let Some((head, args)) = cljrs_runtime::interp::macros::rewrite_constructor(
+        head,
+        args,
+        env,
+        &Default::default(),
+        false,
+    ) {
+        let mut parts = vec![head.clone()];
+        parts.extend(args.iter().cloned());
+        let whole = Form::new(FormKind::List(parts), whole.span.clone());
+        return Box::pin(eval_call_async(&head, &args, &whole, env)).await;
+    }
+
     let callee = eval(head, env)?;
     match &callee {
         Value::NativeFunction(nf)
@@ -774,23 +789,4 @@ async fn eval_call_async(head: &Form, args: &[Form], whole: &Form, env: &mut Env
         argv.push(val);
     }
     cljrs_runtime::env::apply::apply_value(&callee, argv, env)
-}
-
-/// Flatten `recur` arguments for a variadic arity so the rest collection is
-/// spread back into individual positional arguments (mirrors `call_cljrs_fn`).
-fn flatten_recur_args(arity: &CljxFnArity, new_args: Vec<Value>) -> EvalResult<Vec<Value>> {
-    if arity.rest_param.is_some() {
-        let n = arity.params.len();
-        if new_args.len() == n + 1 {
-            let mut flat = new_args[..n].to_vec();
-            match &new_args[n] {
-                Value::Nil => {}
-                rest_val => {
-                    flat.extend(value_to_seq_vec(rest_val).map_err(value_error_to_eval_error)?)
-                }
-            }
-            return Ok(flat);
-        }
-    }
-    Ok(new_args)
 }

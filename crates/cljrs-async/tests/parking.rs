@@ -545,7 +545,9 @@ fn sequence_consumers_propagate_carrier_wait_errors() {
             "{s 1 :a 2 :b 3 :c 4 :d 5 :e 6 :f 7 :g 8 :h 9}",
             "#{s}",
             "(apply vector s)",
-            "(let [f (fn [& xs] (if (seq? xs) (recur s) xs))] (f 1))",
+            // `recur` binds `s` itself as the rest parameter, so reading it
+            // is what reaches the realizer.
+            "(let [f (fn [& xs] (if (number? (first xs)) (recur s) xs))] (f 1))",
             "`(~@s)",
             "(do (require '[clojure.core.async :as a]) (a/alts!! s))",
             "(clojure.core.async/join-all s)",

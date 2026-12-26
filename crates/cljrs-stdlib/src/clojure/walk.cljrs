@@ -8,9 +8,9 @@
   Recognizes all Clojure data structures. Consumes seqs as with doall."
   [inner outer form]
   (cond
-    (list? form)      (outer (apply list (map inner form)))
+    (list? form)      (outer (with-meta (apply list (map inner form)) (meta form)))
     (map-entry? form) (outer (map-entry (inner (key form)) (inner (val form))))
-    (seq? form)       (outer (doall (map inner form)))
+    (seq? form)       (outer (with-meta (doall (map inner form)) (meta form)))
     (record? form)    (outer (reduce (fn [r x] (conj r (inner x))) form form))
     (coll? form)      (outer (into (empty form) (map inner form)))
     :else             (outer form)))

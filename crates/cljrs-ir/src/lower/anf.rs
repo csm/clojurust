@@ -469,7 +469,7 @@ fn lower_form(ctx: &mut LowerCtx, form: &Form) -> R {
         FormKind::Var(inner) => {
             // `#'symbol` — load the Var object.
             if let FormKind::Symbol(s) = &inner.kind {
-                let (var_ns, var_name) = split_sym(s, ctx.ns());
+                let (var_ns, var_name) = split_sym(ctx, s);
                 let dst = ctx.fresh_var();
                 ctx.emit(Inst::LoadVar(dst, var_ns, var_name));
                 Ok(dst)
@@ -697,7 +697,7 @@ fn lower_list(ctx: &mut LowerCtx, parts: &[Form]) -> R {
         // "not callable: <nil>" as soon as the caller was IR-promoted.
         "var" => {
             if let Some(FormKind::Symbol(s)) = args.first().map(|f| &f.kind) {
-                let (var_ns, var_name) = split_sym(s, ctx.ns());
+                let (var_ns, var_name) = split_sym(ctx, s);
                 let dst = ctx.fresh_var();
                 ctx.emit(Inst::LoadVar(dst, var_ns, var_name));
                 Ok(dst)
@@ -2041,7 +2041,7 @@ fn lower_binding(ctx: &mut LowerCtx, args: &[Form]) -> R {
                 "binding var must be a symbol".into(),
             ));
         };
-        let (var_ns, var_name) = split_sym(sym_str, ctx.ns());
+        let (var_ns, var_name) = split_sym(ctx, sym_str);
         let var_dst = ctx.fresh_var();
         ctx.emit(Inst::LoadVar(var_dst, var_ns, var_name));
 
@@ -2268,7 +2268,7 @@ fn lower_set_bang(ctx: &mut LowerCtx, args: &[Form]) -> R {
             "set! on a local binding (deftype mutable field)".into(),
         ));
     }
-    let (var_ns, var_name) = split_sym(sym_str, ctx.ns());
+    let (var_ns, var_name) = split_sym(ctx, sym_str);
     let var_dst = ctx.fresh_var();
     ctx.emit(Inst::LoadVar(var_dst, var_ns, var_name));
 
@@ -2930,7 +2930,7 @@ fn lower_symbol(ctx: &mut LowerCtx, name: &str) -> R {
         return Ok(local);
     }
     // Global reference.
-    let (ns, sym_name) = split_sym(name, ctx.ns());
+    let (ns, sym_name) = split_sym(ctx, name);
     let dst = ctx.fresh_var();
     ctx.emit(Inst::LoadGlobal(dst, ns, sym_name));
     Ok(dst)
@@ -2939,8 +2939,11 @@ fn lower_symbol(ctx: &mut LowerCtx, name: &str) -> R {
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 /// Split `"ns/name"` into `(Arc<str>, Arc<str>)`. If there is no `/`,
-/// uses the current context namespace as the namespace part.
-fn split_sym(s: &str, current_ns: &Arc<str>) -> (Arc<str>, Arc<str>) {
+/// uses the current context namespace as the namespace part.  A namespace
+/// part that is an alias in the lowering namespace is replaced by the
+/// namespace it stands for.
+fn split_sym(ctx: &LowerCtx, s: &str) -> (Arc<str>, Arc<str>) {
+    let current_ns = ctx.ns();
     // Special case: "/" is the division operator, not a namespace separator.
     if s == "/" {
         return (current_ns.clone(), Arc::from("/"));
@@ -2957,7 +2960,12 @@ fn split_sym(s: &str, current_ns: &Arc<str>) -> (Arc<str>, Arc<str>) {
             {
                 return (current_ns.clone(), Arc::from(&s[pos + 1..]));
             }
-            (Arc::from(ns_part), Arc::from(&s[pos + 1..]))
+            let ns = ctx
+                .core_shadows
+                .resolve_alias(ns_part)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(ns_part));
+            (ns, Arc::from(&s[pos + 1..]))
         }
         None => (current_ns.clone(), Arc::from(s)),
     }

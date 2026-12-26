@@ -4,7 +4,7 @@
 //! that decide whether a symbol names core at all: [`core_name`] (qualifier
 //! check) and [`CoreShadows`] (what the lowering namespace binds).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::KnownFn;
@@ -35,7 +35,12 @@ pub fn core_name(sym: &str) -> Option<&str> {
     }
 }
 
-/// Names the namespace being lowered does *not* resolve to `clojure.core`.
+/// What the lowerer needs to know about the namespace being lowered: the
+/// names it does *not* resolve to `clojure.core`, and its alias table.
+///
+/// Aliases are resolved here, while the defining namespace is known, so the
+/// IR names real namespaces.  Compiled code cannot resolve them later: a
+/// closure runs under whatever namespace its caller is in.
 ///
 /// A `def` in the namespace itself, a `:refer` of the same name from another
 /// namespace, and a `(:refer-clojure :exclude [...])` clause all mean an
@@ -51,6 +56,7 @@ pub fn core_name(sym: &str) -> Option<&str> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoreShadows {
     names: Arc<HashSet<Arc<str>>>,
+    aliases: Arc<HashMap<Arc<str>, Arc<str>>>,
 }
 
 impl CoreShadows {
@@ -62,7 +68,19 @@ impl CoreShadows {
     pub fn new(names: impl IntoIterator<Item = Arc<str>>) -> Self {
         Self {
             names: Arc::new(names.into_iter().collect()),
+            aliases: Arc::default(),
         }
+    }
+
+    /// This set plus the lowering namespace's `alias -> namespace` table.
+    pub fn with_aliases(mut self, aliases: impl IntoIterator<Item = (Arc<str>, Arc<str>)>) -> Self {
+        self.aliases = Arc::new(aliases.into_iter().collect());
+        self
+    }
+
+    /// The namespace `alias` stands for in the lowering namespace, if any.
+    pub fn resolve_alias(&self, alias: &str) -> Option<&Arc<str>> {
+        self.aliases.get(alias)
     }
 
     /// Does the lowering namespace resolve `name` to something other than
@@ -81,6 +99,7 @@ impl CoreShadows {
         names.extend(self.names.iter().cloned());
         Self {
             names: Arc::new(names),
+            aliases: self.aliases.clone(),
         }
     }
 }

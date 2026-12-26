@@ -53,6 +53,9 @@ pub fn load_ns(globals: Arc<GlobalEnv>, spec: &RequireSpec, current_ns: &str) ->
         RequireRefer::None => {}
         RequireRefer::All => globals.refer_all(current_ns, ns_name),
         RequireRefer::Named(names) => globals.refer_named(current_ns, ns_name, names),
+        RequireRefer::Use(filter) => globals
+            .refer_use(current_ns, ns_name, filter)
+            .map_err(EvalError::Runtime)?,
     }
 
     Ok(())
@@ -267,8 +270,7 @@ pub fn load_versioned_ns(
 ) -> EvalResult<()> {
     let versioned_ns_name =
         crate::env::versioned::ensure_versioned_ns_loaded(&globals, &spec.ns, commit)?;
-    apply_alias_refer(&globals, &versioned_ns_name, current_ns, spec);
-    Ok(())
+    apply_alias_refer(&globals, &versioned_ns_name, current_ns, spec)
 }
 
 /// Apply the alias and refer clauses from `spec` into `current_ns`, using
@@ -279,7 +281,7 @@ fn apply_alias_refer(
     effective_ns: &Arc<str>,
     current_ns: &str,
     spec: &RequireSpec,
-) {
+) -> EvalResult<()> {
     if let Some(alias) = &spec.alias {
         globals.add_alias(current_ns, alias, effective_ns);
     }
@@ -287,7 +289,11 @@ fn apply_alias_refer(
         RequireRefer::None => {}
         RequireRefer::All => globals.refer_all(current_ns, effective_ns),
         RequireRefer::Named(names) => globals.refer_named(current_ns, effective_ns, names),
+        RequireRefer::Use(filter) => globals
+            .refer_use(current_ns, effective_ns, filter)
+            .map_err(EvalError::Runtime)?,
     }
+    Ok(())
 }
 
 pub(crate) fn find_source_file(

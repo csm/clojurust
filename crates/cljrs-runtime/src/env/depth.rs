@@ -57,14 +57,26 @@ impl Drop for DepthGuard {
 /// `crate::interp::apply::call_cljrs_fn`.
 #[allow(clippy::result_large_err)]
 pub fn call_cljrs_fn(f: &CljxFn, args: &[Value], env: &mut Env) -> EvalResult {
+    capped(|| crate::interp::apply::call_cljrs_fn(f, args, env))
+}
+
+/// [`call_cljrs_fn`] for arguments in the variadic arity's `(fixed…, rest)`
+/// shape.
+#[allow(clippy::result_large_err)]
+pub fn call_cljrs_fn_packed(f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult {
+    capped(|| crate::interp::apply::call_cljrs_fn_packed(f, args, env))
+}
+
+#[allow(clippy::result_large_err)]
+fn capped(call: impl FnOnce() -> EvalResult) -> EvalResult {
     let Some((limit, depth)) = CALL_DEPTH.with(Cell::get) else {
-        return crate::interp::apply::call_cljrs_fn(f, args, env);
+        return call();
     };
     if depth >= limit {
         return Err(EvalError::Runtime(DEPTH_EXCEEDED_MSG.into()));
     }
     CALL_DEPTH.with(|cell| cell.set(Some((limit, depth + 1))));
-    let result = crate::interp::apply::call_cljrs_fn(f, args, env);
+    let result = call();
     CALL_DEPTH.with(|cell| {
         if let Some((limit, current)) = cell.get() {
             cell.set(Some((limit, current.saturating_sub(1))));

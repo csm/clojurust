@@ -175,6 +175,9 @@ pub enum Op {
     /// `form` evaluates to a function: every arity must have reached this
     /// configuration's [`Reach`].
     AssertPromoted(&'static str),
+    /// `form` evaluates to a function: every arity must have IR (where the
+    /// configuration lowers) and none may have native code.
+    AssertNotNative(&'static str),
 }
 
 /// A named sequence of operations.
@@ -397,6 +400,20 @@ fn replay(
                     return Err(fail(msg));
                 }
                 transcript.push((step, form, got));
+            }
+            Op::AssertNotNative(form) => {
+                let Value::Fn(f) = eval_src(env, form).map_err(fail)? else {
+                    return Err(fail(format!("{form} is not a function")));
+                };
+                for arity in &f.get().arities {
+                    let id = arity.ir_arity_id;
+                    if config.reach != Reach::TreeWalk && globals.ir_cache().get(id).is_none() {
+                        return Err(fail(format!("{form} never reached IR")));
+                    }
+                    if globals.jit().get_native_fn(id).is_some() {
+                        return Err(fail(format!("{form} was compiled natively")));
+                    }
+                }
             }
             Op::AssertPromoted(form) => {
                 let Value::Fn(f) = eval_src(env, form).map_err(fail)? else {

@@ -5,8 +5,10 @@ use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_types::span::Span;
 use cljrs_value::{Symbol, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::env::dynamics;
 use crate::env::env::Env;
 use crate::env::error::{EvalError, EvalResult};
 
@@ -44,11 +46,163 @@ pub fn macroexpand(form: &Form, env: &mut Env) -> EvalResult<Form> {
 }
 /// Expand every eligible subform within a scoped ownership boundary.
 pub fn macroexpand_all(form: &Form, env: &mut Env) -> EvalResult<Form> {
-    with_expansion_reads(|| macroexpand_all_inner(form, env))
+    macroexpand_all_with_bound(form, env, &[])
+}
+
+/// [`macroexpand_all`] for a function body, whose parameters and captured
+/// locals (`bound`) are not in `env`'s frames.
+pub fn macroexpand_all_with_bound(
+    form: &Form,
+    env: &mut Env,
+    bound: &[Arc<str>],
+) -> EvalResult<Form> {
+    let mut shadowed: HashSet<String> = bound
+        .iter()
+        .filter(|name| name.ends_with('.'))
+        .map(|name| name.to_string())
+        .collect();
+    collect_dotted_bindings(form, false, &mut shadowed);
+    with_expansion_reads(|| macroexpand_all_inner(form, env, &shadowed))
+}
+
+// ── Constructor sugar ─────────────────────────────────────────────────────────
+
+/// Rewrite the constructor spellings of a call, shared by every tier:
+///
+/// - `(Name. args…)` becomes `(clojure.core/new Name args…)`, unless `Name.`
+///   is itself a local or a var;
+/// - a class-style type name, `my.ns.Name`, in either spelling becomes the
+///   symbol `my.ns/Name` that resolves to the type.
+///
+/// `shadowed` holds names bound by code the caller has not evaluated yet. With
+/// `known_type_only`, `Name.` is rewritten only when `Name` already names a
+/// type: expansion ahead of evaluation (IR, AOT) cannot see a `Name.` var that
+/// will be defined later. The tree walker passes `false`, so that an unknown
+/// type is reported as one.
+pub fn rewrite_constructor(
+    head: &Form,
+    args: &[Form],
+    env: &Env,
+    shadowed: &HashSet<String>,
+    known_type_only: bool,
+) -> Option<(Form, Vec<Form>)> {
+    let FormKind::Symbol(name) = &head.kind else {
+        return None;
+    };
+    if name == "new" || name == "clojure.core/new" {
+        let first = args.first()?;
+        let FormKind::Symbol(class) = &first.kind else {
+            return None;
+        };
+        let mut args = args.to_vec();
+        args[0].kind = FormKind::Symbol(class_name_var(env, class)?);
+        return Some((head.clone(), args));
+    }
+
+    let class = name.strip_suffix('.')?;
+    if class.is_empty()
+        || class.ends_with('.')
+        || class.starts_with('.')
+        || shadowed.contains(name)
+        || env.lookup_local_frames(name).is_some()
+        || lookup_symbol(env, name).is_some()
+    {
+        return None;
+    }
+    let resolved = class_name_var(env, class);
+    if known_type_only
+        && resolved.is_none()
+        && !crate::interp::eval::is_jvm_class_name(class)
+        && !matches!(lookup_symbol(env, class), Some(Value::Symbol(_)))
+    {
+        return None;
+    }
+    let mut new_args = Vec::with_capacity(args.len() + 1);
+    new_args.push(Form::new(
+        FormKind::Symbol(resolved.unwrap_or_else(|| class.to_string())),
+        head.span.clone(),
+    ));
+    new_args.extend_from_slice(args);
+    let new_head = Form::new(
+        FormKind::Symbol("clojure.core/new".to_string()),
+        head.span.clone(),
+    );
+    Some((new_head, new_args))
+}
+
+fn lookup_symbol(env: &Env, sym: &str) -> Option<Value> {
+    let parsed = Symbol::parse(sym);
+    let ns = env.resolve_ns_or_current(parsed.namespace.as_deref());
+    env.globals.lookup_in_ns(&ns, parsed.name.as_ref())
+}
+
+/// `my.ns/Name` for a class-style type name `my.ns.Name` (with `_` also read
+/// as `-`, the JVM's package spelling) that does not resolve as written.
+fn class_name_var(env: &Env, class: &str) -> Option<String> {
+    if class.contains('/')
+        || env.lookup_local_frames(class).is_some()
+        || lookup_symbol(env, class).is_some()
+    {
+        return None;
+    }
+    let (pkg, name) = class.rsplit_once('.')?;
+    [pkg.to_string(), pkg.replace('_', "-")]
+        .into_iter()
+        .find(|ns| {
+            let tag = format!("{ns}.{name}");
+            matches!(
+                env.globals.lookup_in_ns(ns, name),
+                Some(Value::Symbol(s)) if s.get().full_name() == tag
+            )
+        })
+        .map(|ns| format!("{ns}/{name}"))
+}
+
+/// The expansion of constructor sugar at the head of `form`, if it has any.
+fn expand_constructor(form: &Form, env: &Env, shadowed: &HashSet<String>) -> Option<Form> {
+    let FormKind::List(parts) = &form.kind else {
+        return None;
+    };
+    let (head, args) = parts.split_first()?;
+    let (head, args) = rewrite_constructor(head, args, env, shadowed, true)?;
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(head);
+    parts.extend(args);
+    Some(Form::new(FormKind::List(parts), form.span.clone()))
+}
+
+/// Symbols ending in `.` that appear anywhere but at the head of a list: the
+/// only ones `form` can bind as locals.
+fn collect_dotted_bindings(form: &Form, is_head: bool, out: &mut HashSet<String>) {
+    match &form.kind {
+        FormKind::Symbol(s) if !is_head && s.len() > 1 && s.ends_with('.') => {
+            out.insert(s.clone());
+        }
+        FormKind::List(items) => {
+            for (i, item) in items.iter().enumerate() {
+                collect_dotted_bindings(item, i == 0, out);
+            }
+        }
+        FormKind::Vector(items) | FormKind::Map(items) | FormKind::Set(items) => {
+            for item in items {
+                collect_dotted_bindings(item, false, out);
+            }
+        }
+        FormKind::Meta(_, inner) => collect_dotted_bindings(inner, false, out),
+        _ => {}
+    }
 }
 
 /// Expand a form one step.  Returns the same form if it is not a macro call.
 fn macroexpand_1_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
+    macroexpand_1_shadowed(form, env, &HashSet::new())
+}
+
+fn macroexpand_1_shadowed(
+    form: &Form,
+    env: &mut Env,
+    shadowed: &HashSet<String>,
+) -> EvalResult<Form> {
     // Only expand list forms whose head is a macro symbol.
     if let FormKind::List(parts) = &form.kind
         && let Some(FormKind::Symbol(s)) = parts.first().map(|f| &f.kind)
@@ -109,15 +263,26 @@ fn macroexpand_1_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
         args.push(form_val);
         args.push(env_val);
         args.extend(arg_vals);
-        let expanded = crate::interp::apply::call_cljrs_fn(&macro_fn, &args, env)?;
+        let expanded = {
+            let _ns = bind_use_site_ns(env);
+            crate::interp::apply::call_cljrs_fn(&macro_fn, &args, env)?
+        };
         let dummy = Span::new(Arc::new("<macro>".to_string()), 0, 0, 1, 1);
         return value_to_form(&expanded, dummy);
     }
-    Ok(form.clone())
+    Ok(expand_constructor(form, env, shadowed).unwrap_or_else(|| form.clone()))
 }
 
 /// Fully expand a form until the head is no longer a macro.
 fn macroexpand_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
+    macroexpand_shadowed(form, env, &HashSet::new())
+}
+
+fn macroexpand_shadowed(
+    form: &Form,
+    env: &mut Env,
+    shadowed: &HashSet<String>,
+) -> EvalResult<Form> {
     let mut current = form.clone();
     loop {
         // `macroexpand_1` returns an unchanged clone for non-macro forms.  Do
@@ -129,11 +294,11 @@ fn macroexpand_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
             FormKind::List(parts)
                 if matches!(parts.first().map(|f| &f.kind), Some(FormKind::Symbol(s)) if resolve_macro(s, env).is_some())
         );
-        if !is_macro_call {
+        if !is_macro_call && expand_constructor(&current, env, shadowed).is_none() {
             return Ok(current);
         }
 
-        let expanded = macroexpand_1_inner(&current, env)?;
+        let expanded = macroexpand_1_shadowed(&current, env, shadowed)?;
         if expanded == current {
             return Ok(current);
         }
@@ -145,9 +310,13 @@ fn macroexpand_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
 ///
 /// First expands the top-level form, then walks into sub-forms.
 /// Special forms like `quote` are not walked into.
-fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
+fn macroexpand_all_inner(
+    form: &Form,
+    env: &mut Env,
+    shadowed: &HashSet<String>,
+) -> EvalResult<Form> {
     // First, expand the top level.
-    let expanded = macroexpand_inner(form, env)?;
+    let expanded = macroexpand_shadowed(form, env, shadowed)?;
 
     let span = expanded.span.clone();
     let kind = match &expanded.kind {
@@ -155,7 +324,7 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
         // Recurse into the expansion so macros in its body are expanded too;
         // quote boundaries are preserved by the ordinary walk below.
         FormKind::AnonFn(body) => {
-            return macroexpand_all_inner(&expand_anon_fn(body, span), env);
+            return macroexpand_all_inner(&expand_anon_fn(body, span), env, shadowed);
         }
         FormKind::List(parts) if !parts.is_empty() => {
             // Check if the head is a special form that shouldn't be walked.
@@ -176,7 +345,7 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
                             // Single arity: (fn* [params] body...)
                             new_parts.push(parts[1].clone()); // params
                             for p in &parts[2..] {
-                                new_parts.push(macroexpand_all_inner(p, env)?);
+                                new_parts.push(macroexpand_all_inner(p, env, shadowed)?);
                             }
                         } else {
                             // Multi-arity: (fn* ([params] body) ...)
@@ -187,7 +356,7 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
                                         new_arity.push(params.clone()); // param vector
                                     }
                                     for p in arity_parts.iter().skip(1) {
-                                        new_arity.push(macroexpand_all_inner(p, env)?);
+                                        new_arity.push(macroexpand_all_inner(p, env, shadowed)?);
                                     }
                                     new_parts.push(Form::new(
                                         FormKind::List(new_arity),
@@ -213,7 +382,7 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
                                 if i % 2 == 0 {
                                     new_bindings.push(b.clone()); // binding name
                                 } else {
-                                    new_bindings.push(macroexpand_all_inner(b, env)?);
+                                    new_bindings.push(macroexpand_all_inner(b, env, shadowed)?);
                                 }
                             }
                             new_parts.push(Form::new(
@@ -224,7 +393,7 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
                             new_parts.push(parts[1].clone());
                         }
                         for p in &parts[2..] {
-                            new_parts.push(macroexpand_all_inner(p, env)?);
+                            new_parts.push(macroexpand_all_inner(p, env, shadowed)?);
                         }
                     }
                     FormKind::List(new_parts)
@@ -234,7 +403,7 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
                     // Generic: expand all sub-forms
                     let new_parts = parts
                         .iter()
-                        .map(|p| macroexpand_all_inner(p, env))
+                        .map(|p| macroexpand_all_inner(p, env, shadowed))
                         .collect::<EvalResult<Vec<_>>>()?;
                     FormKind::List(new_parts)
                 }
@@ -243,31 +412,56 @@ fn macroexpand_all_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
         FormKind::Vector(items) => {
             let new_items = items
                 .iter()
-                .map(|i| macroexpand_all_inner(i, env))
+                .map(|i| macroexpand_all_inner(i, env, shadowed))
                 .collect::<EvalResult<Vec<_>>>()?;
             FormKind::Vector(new_items)
         }
         FormKind::Map(items) => {
             let new_items = items
                 .iter()
-                .map(|i| macroexpand_all_inner(i, env))
+                .map(|i| macroexpand_all_inner(i, env, shadowed))
                 .collect::<EvalResult<Vec<_>>>()?;
             FormKind::Map(new_items)
         }
         FormKind::Set(items) => {
             let new_items = items
                 .iter()
-                .map(|i| macroexpand_all_inner(i, env))
+                .map(|i| macroexpand_all_inner(i, env, shadowed))
                 .collect::<EvalResult<Vec<_>>>()?;
             FormKind::Set(new_items)
         }
         // Reader dereference evaluates its operand, so nested macros must
         // expand before IR/AOT lowering just as in an explicit deref call.
-        FormKind::Deref(inner) => FormKind::Deref(Box::new(macroexpand_all_inner(inner, env)?)),
+        FormKind::Deref(inner) => {
+            FormKind::Deref(Box::new(macroexpand_all_inner(inner, env, shadowed)?))
+        }
         // Atoms, keywords, strings, etc. — no sub-forms.
         _ => return Ok(expanded),
     };
     Ok(Form::new(kind, span))
+}
+
+/// Binds `*ns*` to the namespace of the code being expanded, for as long as the
+/// returned guard lives.
+///
+/// The two differ when a function body is expanded while its caller's
+/// namespace is current. A macro that resolves symbols must see the namespace
+/// the call is written in, as at compile time on the JVM. This holds even when
+/// `*ns*` is thread-bound, by an outer expansion or by a `binding` around the
+/// call of the enclosing function: the expansion is cached, so it must not
+/// depend on who ran it first. `eval` under a `binding` is unaffected, since it
+/// takes `env.current_ns` from `*ns*`.
+pub(crate) fn bind_use_site_ns(env: &Env) -> Option<dynamics::BindingGuard> {
+    let var = env.globals.lookup_var("clojure.core", "*ns*")?;
+    match dynamics::deref_var(&var) {
+        Some(Value::Namespace(ns)) if ns.get().name != env.current_ns => {}
+        _ => return None,
+    }
+    let ns = env.globals.get_or_create_ns(&env.current_ns);
+    Some(dynamics::push_frame(HashMap::from([(
+        dynamics::var_key_of(&var),
+        Value::Namespace(ns),
+    )])))
 }
 
 /// If `sym` resolves to a macro in the current env, return its CljxFn.

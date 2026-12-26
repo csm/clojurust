@@ -31,6 +31,11 @@ environment's address.
 
 ---
 
+The core bootstrap includes `lazy-cat`, `reductions`, `while`, `reset-vals!`,
+and `swap-vals!`; the atom operations return the committed old and new values.
+
+Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions.
+
 ## File layout
 
 ```
@@ -48,6 +53,8 @@ src/
     error.rs            — EvalError / EvalResult and conversion helpers
     apply.rs            — apply_value: callee dispatch (fns, keywords, maps, sets,
                           vars, protocols, multimethods) and async dispatch
+    apply_seq.rs        — `(apply f … tail)` for every tier, realizing only as
+                          much of `tail` as choosing an arity needs
     callback.rs         — thread-local eval context for Rust→Clojure callbacks
     dynamics.rs         — dynamic var binding frames (binding, with-bindings*)
     gas.rs              — cooperative execution-credit metering
@@ -201,6 +208,7 @@ tests/
   symbolic_nan.rs, threading_macros.rs, auto_gensym.rs, auto_keyword_macro.rs,
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
+  core_557.rs                     — core semantics regression tests
   auto_resolution_properties.rs   — tree-walker behavior
   gas_meter_ir.rs, versioned_ir.rs, partition_ir.rs, destructure_lowering.rs,
   osr_transfer.rs, region_phi_uaf.rs — tiered behavior
@@ -411,6 +419,8 @@ pub fn call_cljrs_fn(&self, f: &CljxFn, args: &[Value], env: &mut Env) -> EvalRe
 /// `recur`) is collectable. Only the tree walker takes ownership; compiled
 /// tiers borrow it while it is rooted. `Env::call_cljrs_fn_owned` forwards here.
 pub fn call_cljrs_fn_owned(&self, f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult;
+/// Enter the variadic arity with `(fixed…, rest)`; `rest` is bound unrealized.
+pub fn call_cljrs_fn_packed(&self, f: &CljxFn, args: Vec<Value>, env: &mut Env) -> EvalResult;
 pub fn on_fn_defined(&self, f: &CljxFn, env: &mut Env);
 
 /// The namespace a qualified symbol's `ns` part names: a `:require … :as`
@@ -433,6 +443,10 @@ pub fn resolve_ns_part_in(&self, current_ns: &str, ns_part: &str) -> Arc<str>;
 /// names an earlier `refer-clojure` left out.
 pub fn refer_all(&self, dst_ns: &str, src_ns: &str);
 pub fn refer_named(&self, dst_ns: &str, src_ns: &str, names: &[Arc<str>]);
+
+/// `use`: refer `src_ns`'s publics, narrowed by `filter`. A name `dst_ns`
+/// interns is left alone; a missing or private name in `:only` is an error.
+pub fn refer_use(&self, dst_ns: &str, src_ns: &str, filter: &UseFilter) -> Result<(), String>;
 
 /// The automatic `clojure.core` refer every namespace starts with, narrowed
 /// by `dst_ns`'s `ReferClojureFilter`.  This — not `refer_all` — is what
@@ -459,6 +473,8 @@ pub fn set_refer_clojure_filter(
 /// the automatic core refer.  The IR lowerer must not inline these as core
 /// builtins — see `tiered::lower::core_shadows_for` and issue #337.
 pub fn core_shadowed_names(&self, ns_name: &str) -> HashSet<Arc<str>>;
+/// The `alias -> namespace` table of `ns_name` (empty if it does not exist).
+pub fn ns_aliases(&self, ns_name: &str) -> Vec<(Arc<str>, Arc<str>)>;
 ```
 
 `:exclude` stays permissive where `:only`/`:rename` are validated: it is
@@ -719,6 +735,30 @@ namespaces) **and** the values in `GlobalEnv::version_cache`, so versioned
 values that exist only in the cache (native HEAD fallbacks) survive
 collection.
 
+### `apply_seq` submodule
+
+`apply_to_seq(callee, args, env) -> EvalResult` is `(apply callee a b tail)`,
+with `args` = `[a, b, tail]`. The tree walker, the IR interpreter, first-class
+`apply` and compiled code (`callback::invoke_apply`) all use it. `tail` may be
+infinite:
+
+| Callee | Elements realized (prefix included) |
+|---|---|
+| Clojure fn or closure, any tier | at most `n + 1`, where `n` is the larger of the variadic arity's required count and the widest fixed arity; the variadic arity receives the seq itself as its rest parameter |
+| Keyword, map, set, vector | at most 3 (more than 2 is an arity error) |
+| Native fn with `Arity::Fixed(n)` | at most `n + 1` |
+| `clojure.core/concat` with a lazy `tail` | 3, then as the result is consumed |
+| `clojure.core` `=`, `==`, `<`, `>`, `<=`, `>=` with a lazy `tail` | up to the first adjacent pair that fails |
+| Protocol fn | 1 for dispatch, then as for the implementation |
+| Multimethod | as for the dispatch fn and then the method |
+| Other variadic natives, and variadic `^:async` fns | all (they take a flat argument slice) |
+
+A variadic arity is entered with **packed** arguments `(fixed…, rest)`, through
+`GlobalEnv::call_cljrs_fn_packed` (and `tiered::apply::call_cljrs_fn_packed`,
+`interp::apply::call_cljrs_fn_packed`, `env::depth::call_cljrs_fn_packed`), or
+`NativeFn::shape` for a compiled closure. `recur` into a variadic arity supplies
+the same shape, so it does not realize the rest seq either.
+
 ### `apply` submodule
 
 `apply_value` applies an evaluated callee to evaluated args (functions,
@@ -770,6 +810,7 @@ Thread-local eval context for Rust→Clojure callbacks (`invoke`, `with_eval_con
 - `install_eval_context_guard(globals, ns) -> EvalContextGuard` — like `install_eval_context`, but pops on drop (including unwind); used by the JIT-native dispatch seam
 - `current_is_async() -> bool` — whether the innermost context is inside an `^:async` body
 - `invoke(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — call a Clojure-callable value through the innermost context. Honors `^:async` dispatch (via `apply::dispatch_if_async`) so a native/compiled caller of an `^:async` fn gets a `Value::Future`, not a synchronously-run body. The result (or thrown value) is re-rooted in the caller's allocation frame (`cljrs_gc::retain_in_alloc_frame`), so native code may buffer results in Rust storage across later callbacks and collections (e.g. `sort-by` keys)
+- `invoke_apply(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — `invoke` for `apply`: the last of `args` is the seq of remaining arguments (see `apply_seq`)
 - `invoke_owned(f: &Value, args: Vec<Value>) -> ValueResult<Value>` — like `invoke`, but the call runs in its own allocation frame and nothing it allocated stays rooted afterwards; the caller must store the result in rooted storage before its next GC-capable operation. Used by `reduce`'s fold so per-step accumulators are not pinned until the fold returns
 - `with_eval_context(f)` — run a closure with a temporary `Env` built from the innermost context
 - `eval_error_to_value_error(error: EvalError) -> ValueError` — preserve thrown values and resource errors; confirm memory faults for compiled entry points
@@ -793,6 +834,11 @@ The `clojure.core`-equivalent runtime implemented in Rust, registered into a
 name → fn dispatch table by `builtins::register_all(&globals, ns)`.
 `BOOTSTRAP_SOURCE` (`bootstrap.cljrs`) and `CLOJURE_TEST_SOURCE`
 (`clojure_test.cljrs`) are the embedded Clojure sources evaluated on top of it.
+
+`builtins::register_clojure_test_natives(globals: &Arc<GlobalEnv>)` interns
+`clojure.test/-catch-matches?`, which applies `interp::special::catch_type_matches`
+for `thrown?` and `thrown-with-msg?`.  Call it before evaluating either embedded
+`clojure.test` source (the builder and `cljrs-stdlib` both do).
 
 ```rust
 pub const EXPERIMENTAL_NS: &str;                                  // "cljrs.core.experimental"
@@ -1124,6 +1170,9 @@ and user-defined `CljxFn` application with the recur trampoline.  `site` is the
 whole call `Form` when it is a stable AST node; a macro call's expansion is
 memoized on it (`cljrs_reader::ExpansionCache`), keyed by macro identity and
 current namespace, so re-evaluating the site does not re-run the macro.
+While a macro function runs, `*ns*` is the namespace of the code being
+expanded, not that of whoever called the enclosing function, so `resolve` in a
+macro sees the aliases and refers of the call site.
 
 ### `eval_body(forms, env) -> EvalResult`
 
@@ -1233,7 +1282,13 @@ Each handler evaluates its key expressions under the correct allocation context:
 ```rust
 pub fn bind_fn_params(arity: &CljxFnArity, args: &[Value], env: &mut Env) -> EvalResult<()>;
 pub fn bind_fn_params_positional(arity: &CljxFnArity, args: &[Value], env: &mut Env) -> EvalResult<()>;
+/// `bind_fn_params` for `args` already shaped `(fixed…, rest)` when `packed`.
+pub fn bind_fn_params_packed(arity: &CljxFnArity, args: &[Value], packed: bool, env: &mut Env) -> EvalResult<()>;
 ```
+
+Sequential destructuring of a seq (`Cons`, chunked or lazy) takes only the
+positions the pattern names, and `&` binds the seq that remains, so it works on
+infinite input.
 
 Both bind an arity's positional params and its rest list into the current frame.
 `bind_fn_params` additionally expands the arity's destructuring patterns, and is
@@ -1419,6 +1474,33 @@ impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
 
+### `use`
+
+`(ns … (:use …))` and the `clojure.core/use` native both parse each spec with
+`interp::special::parse_use_spec_form(form) -> Result<Vec<RequireSpec>, String>`
+(lib symbols, `[lib :only … :exclude … :rename {…} :as …]`, prefix lists; the
+`:reload`/`:reload-all`/`:verbose` flags are ignored) and load it with the
+ordinary `load_ns`, as `RequireRefer::Use(UseFilter { only, exclude, rename })`.
+`use` is a function, not a special form, so a user `use` shadows it; the
+transaction policy denies it, as it does `require`.
+
+### Constructor syntax (`new`, `Name.`)
+
+`deftype*` records each type's constructor fields in `GlobalEnv`
+(`register_type_fields(tag, TypeFields)` / `type_fields(tag)`, where
+`TypeFields = Arc<[(Arc<str>, bool)]>` of name and mutability). `new`
+(`builtins/new.rs`) builds the instance from them, so it does not go through the
+user-visible `->Name` var; a wrong field count is an `ArityError`.
+
+`interp::macros::rewrite_constructor(head, args, env, shadowed,
+known_type_only)` is the single rewrite every tier uses: `(Name. args…)` →
+`(clojure.core/new Name args…)` unless `Name.` is a local or var, and a
+class-style `my.ns.Name` → `my.ns/Name`. `eval_call` and the async evaluator
+call it directly; IR and AOT reach it through macroexpansion (so the nREPL
+macroexpand ops show the `new` form too).
+`macroexpand_all_with_bound(form, env, bound)` is `macroexpand_all` for a
+function body whose params are not in `env`'s frames.
+
 ---
 
 ## Module `tiered`
@@ -1478,7 +1560,8 @@ pub mod lower {
 
     // Phase 10.7 — the two halves of lowering, split for background use:
     /// Macro-expand a body on the calling thread (macros need the interpreter).
-    pub fn macroexpand_body(body: &[Form], env: &mut Env) -> Vec<Form>;
+    /// `bound` names the arity's params and rest param.
+    pub fn macroexpand_body(body: &[Form], env: &mut Env, bound: &[Arc<str>]) -> Vec<Form>;
     /// Env-free lowering of an already-expanded body; callable off-thread.
     /// `arity_id: Some(id)` uses defn_registry::snapshot_externals (atomic
     /// dependent recording, required off the mutator thread); `None` uses the
@@ -1493,7 +1576,8 @@ pub mod lower {
     /// call-position core check (issue #337).  Reads the namespace tables, so
     /// it must be sampled on the mutator thread — `lower_arity` does it for
     /// its callers, and `tiered::apply` does it before enqueueing a background
-    /// lowering request.
+    /// lowering request.  Also snapshots `ns`'s aliases, which lowering
+    /// resolves to real namespaces (issue #557).
     pub fn core_shadows_for(globals: &GlobalEnv, ns: &str) -> CoreShadows;
 }
 
@@ -1753,8 +1837,14 @@ pub fn deopt_limit() -> u32;                                 // CLJRS_JIT_DEOPT_
 pub fn push_jit_frame(epoch) -> JitFrameGuard;   // mark a native frame live for its call
 pub fn current_jit_epoch() -> Option<u64>;       // innermost native frame's epoch (closure-escape pinning)
 pub fn live_epochs() -> HashSet<u64>;            // epochs with a live frame (call at STW only)
-pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;
+pub use cljrs_ir::MAX_NATIVE_ARITY;              // 64
+pub unsafe fn dispatch_jit_call(fn_ptr, args) -> *const Value;  // panics above MAX_NATIVE_ARITY
 ```
+
+`dispatch_jit_call` is the only entry into compiled code by argument count
+(direct calls, OSR entries, compiled closures).  `record_call` never enqueues
+a function whose `max_dispatch_arity()` exceeds `MAX_NATIVE_ARITY`, so it
+stays at Tier 1.
 
 Frame tracking is per *thread*, not per runtime: one thread can hold native
 frames from several runtimes, and reclamation asks whether any thread is

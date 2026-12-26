@@ -66,18 +66,35 @@
   ([form] `(is ~form nil))
   ([form msg]
    (cond
-     ;; (is (thrown? ExClass expr)) or (is (thrown? expr)) — check that expr throws.
-     (and (seq? form) (= (first form) 'thrown?))
-     (let [expr (if (= 3 (count form))
-                  (nth form 2)
-                  (nth form 1))]
+     ;; (is (thrown? C body...)) and (is (thrown-with-msg? C re body...)).
+     ;; Matched on the symbol's NAME, so an aliased call (`(is (p/thrown? …))`,
+     ;; the shape portable .cljc suites use) is recognised too. C matches what
+     ;; `(catch C e …)` would; any other exception is an :error. Without a class
+     ;; in that position, `(thrown? body...)` accepts any exception.
+     (and (seq? form)
+          (symbol? (first form))
+          (contains? #{"thrown?" "thrown-with-msg?"} (name (first form))))
+     (let [with-msg? (= "thrown-with-msg?" (name (first form)))
+           operands  (rest form)
+           classed?  (or with-msg?
+                         (symbol? (first operands))
+                         (keyword? (first operands)))
+           klass     (if classed? (first operands) :default)
+           re        (when with-msg? (second operands))
+           body      (if classed? (drop (if with-msg? 2 1) operands) operands)]
        `(try
-          ~expr
-          (do (report {:type :fail :expected (quote ~form) :actual nil :message ~msg})
+          ~@body
+          (do (report {:type :fail :expected (quote ~form) :actual "no exception thrown" :message ~msg})
               false)
-          (catch Exception __is-e__
-            (report {:type :pass :expected (quote ~form) :actual __is-e__ :message ~msg})
-            true)))
+          (catch Throwable __is-e__
+            (if (-catch-matches? '~klass __is-e__)
+              (if (or ~(not with-msg?) (re-find ~re (str (ex-message __is-e__))))
+                (do (report {:type :pass :expected (quote ~form) :actual __is-e__ :message ~msg})
+                    __is-e__)
+                (do (report {:type :fail :expected (quote ~form) :actual __is-e__ :message ~msg})
+                    false))
+              (do (report {:type :error :expected (quote ~form) :actual __is-e__ :message ~msg})
+                  false)))))
 
      ;; (is (<cmp> a b ...)) — evaluate each arg once and report the values.
      ;; So a failing (is (= (f) :bar)) reports actual as (not (= :got :bar))

@@ -91,6 +91,7 @@ pub fn check_native(name: &str) -> EvalResult<()> {
         "send",
         "send-off",
         "new",
+        "use",
         "Exception.",
         "push-precision!",
         "pop-precision!",
