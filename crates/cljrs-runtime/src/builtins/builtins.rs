@@ -688,6 +688,14 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
         "Removes the method of a multimethod associated with dispatch-val.",
     ),
     (
+        "remove-all-methods",
+        "Removes all of the methods and preferences of a multimethod.",
+    ),
+    (
+        "get-method",
+        "Returns the method of a multimethod that would be used for dispatch-val, or nil if there is none.",
+    ),
+    (
         "System/currentTimeMillis",
         "Returns the current time in milliseconds since the Unix epoch.",
     ),
@@ -1719,6 +1727,12 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("extenders", Arity::Fixed(1), builtin_extenders),
         ("prefer-method", Arity::Fixed(3), builtin_prefer_method),
         ("remove-method", Arity::Fixed(2), builtin_remove_method),
+        (
+            "remove-all-methods",
+            Arity::Fixed(1),
+            builtin_remove_all_methods,
+        ),
+        ("get-method", Arity::Fixed(2), builtin_get_method),
         ("methods", Arity::Fixed(1), builtin_methods),
         ("prefers", Arity::Fixed(1), builtin_prefers),
         // Protocols
@@ -8353,32 +8367,63 @@ fn builtin_prefer_method(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_remove_method(args: &[Value]) -> ValueResult<Value> {
-    let mf = match &args[0] {
-        Value::MultiFn(m) => m.clone(),
-        v => {
-            return Err(ValueError::WrongType {
-                expected: "multimethod",
-                got: v.type_name().to_string(),
-            });
-        }
-    };
-    let key = format!("{}", args[1]);
-    let removed = mf.get().remove_method(&key);
-    mf.get().dispatch_vals.lock().unwrap().remove(&key);
-    cljrs_value::publish::publish_for_named_slot(
-        Value::Nil,
-        mf.get() as *const _ as usize,
-        format!("method:{key}"),
-    );
-    cljrs_value::publish::publish_for_named_slot(
-        Value::Nil,
-        mf.get() as *const _ as usize,
-        format!("dispatch:{key}"),
-    );
-    if removed {
+    let mf = multimethod_arg(&args[0])?;
+    if drop_method(mf.get(), &format!("{}", args[1])) {
         mf.get().bump_method_generation();
     }
-    Ok(Value::MultiFn(mf.clone()))
+    Ok(args[0].clone())
+}
+
+fn builtin_remove_all_methods(args: &[Value]) -> ValueResult<Value> {
+    let mf = multimethod_arg(&args[0])?.get();
+    let methods: Vec<String> = mf.methods.lock().unwrap().keys().cloned().collect();
+    for key in &methods {
+        drop_method(mf, key);
+    }
+    mf.prefers.lock().unwrap().clear();
+    let preferences = std::mem::take(&mut *mf.preference_vals.lock().unwrap());
+    for key in preferences.keys() {
+        clear_multimethod_slot(mf, "prefer", key);
+    }
+    mf.bump_method_generation();
+    Ok(args[0].clone())
+}
+
+fn builtin_get_method(args: &[Value]) -> ValueResult<Value> {
+    let mf = multimethod_arg(&args[0])?;
+    let (globals, _) = crate::env::callback::capture_eval_context()
+        .ok_or_else(|| ValueError::Other("get-method called outside eval context".into()))?;
+    crate::env::apply::find_method(mf.get(), &args[1], &globals)
+        .map(|method| method.unwrap_or(Value::Nil))
+        .map_err(crate::env::callback::eval_error_to_value_error)
+}
+
+fn multimethod_arg(arg: &Value) -> ValueResult<&GcPtr<cljrs_value::MultiFn>> {
+    match arg {
+        Value::MultiFn(mf) => Ok(mf),
+        v => Err(ValueError::WrongType {
+            expected: "multimethod",
+            got: v.type_name().to_string(),
+        }),
+    }
+}
+
+/// Remove one method, without telling the method cache. Returns whether there
+/// was one.
+fn drop_method(mf: &cljrs_value::MultiFn, key: &str) -> bool {
+    let removed = mf.remove_method(key);
+    mf.dispatch_vals.lock().unwrap().remove(key);
+    clear_multimethod_slot(mf, "method", key);
+    clear_multimethod_slot(mf, "dispatch", key);
+    removed
+}
+
+fn clear_multimethod_slot(mf: &cljrs_value::MultiFn, table: &str, key: &str) {
+    cljrs_value::publish::publish_for_named_slot(
+        Value::Nil,
+        mf as *const _ as usize,
+        format!("{table}:{key}"),
+    );
 }
 
 fn builtin_methods(args: &[Value]) -> ValueResult<Value> {

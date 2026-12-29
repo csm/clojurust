@@ -197,6 +197,8 @@ tests/
                                      docstring beats attr map beats `^` marks
                                      on the name
 
+  get_method.rs                    — `get-method` finds what a call would use;
+                                     `remove-all-methods` empties a multimethod
   defmethod_cross_ns.rs            — `defmethod` on a multimethod owned by
                                      another namespace, named through a
                                      `:require :as` alias, in full, or via
@@ -785,7 +787,8 @@ generation-tagged method cache, the ad-hoc hierarchy, and finally `:default`.
 The cache is tagged with the root-binding generation of
 `clojure.core/global-hierarchy` plus the target `MultiFn`'s own method-table
 generation. `Var::bind` advances the former after `derive`/`underive` replace
-the hierarchy root; `defmethod`, `remove-method`, and `prefer-method` advance
+the hierarchy root; `defmethod`, `remove-method`, `remove-all-methods`, and
+`prefer-method` advance
 the latter. Mutations in unrelated runtimes or multimethods therefore do not
 invalidate this cache.
 
@@ -1409,6 +1412,7 @@ two of the seven primitives actually do:
 | `make-type-instance`, `make-type-instance-mut` | builtin fns | construct a `TypeInstance` (the latter with interior-mutable cells) |
 | `multi-fn` | builtin fn | mints a `MultiFn` with an optional default dispatch value |
 | `add-method` | builtin fn | writes one entry into `MultiFn.methods`, keyed exactly as `remove-method` reads it |
+| `get-method` | builtin fn | the method a call would use, or nil; shares `env::apply::find_method` with the dispatch |
 
 The one place the family is NOT spelled through its macros is the bootstrap's
 own use of it: the three core protocols (`ICounted`, `ILookup`, `ISeqable`)
