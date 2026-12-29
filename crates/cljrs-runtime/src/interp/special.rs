@@ -808,9 +808,10 @@ pub(crate) fn eval_fn_tail(form: &Form, env: &mut Env, param_frame: usize) -> Ev
     let Some(head @ ("loop" | "loop*")) = parts.first().and_then(Form::as_symbol) else {
         return eval(form, env);
     };
-    if parts
-        .iter()
-        .any(|f| matches!(f.kind, FormKind::ReaderCond { .. }))
+    if crate::interp::eval::hidden_by_local(head, env)
+        || parts
+            .iter()
+            .any(|f| matches!(f.kind, FormKind::ReaderCond { .. }))
     {
         return eval(form, env);
     }

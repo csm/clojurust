@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::builtins::form::{expand_pairs, expand_reader_conds, expand_reader_conds_cow};
-use crate::builtins::special::SPECIAL_FORMS;
+use crate::builtins::special::{CLOJURE_SPECIAL_SYMBOLS, SPECIAL_FORMS};
 use crate::env::env::{Env, GlobalEnv};
 use crate::env::error::{EvalError, EvalResult};
 use crate::interp::apply::eval_call;
@@ -321,7 +321,7 @@ fn eval_list(site: &Form, forms: &[Form], env: &mut Env) -> EvalResult {
     // Check for special form, also one qualified with a clojure.core alias.
     if let Some(s) = forms[0].as_symbol() {
         let special = if is_special_form(s) {
-            Some(s)
+            (!hidden_by_local(s, env)).then_some(s)
         } else {
             crate::interp::macros::qualified_special_form(s, env)
         };
@@ -464,6 +464,13 @@ pub fn is_jvm_class_name(s: &str) -> bool {
 
 pub fn is_special_form(s: &str) -> bool {
     SPECIAL_FORMS.contains(&s)
+}
+
+/// Whether the special form `s`, as the head of a list, is a call of the local
+/// `s` instead. `let`, `fn` or `and` give way to a local, as the macros they
+/// are in Clojure; `if` or `def` never do.
+pub(crate) fn hidden_by_local(s: &str, env: &Env) -> bool {
+    !CLOJURE_SPECIAL_SYMBOLS.contains(&s) && env.has_local(s)
 }
 
 // ── eval_body ─────────────────────────────────────────────────────────────────

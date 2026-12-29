@@ -289,11 +289,13 @@ fn request_background_lower(f: &CljxFn, caller_env: &mut Env) {
             expanded_body: crate::tiered::lower::macroexpand_body(
                 &a.body,
                 caller_env,
-                &a.params
-                    .iter()
-                    .chain(a.rest_param.iter())
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                &crate::tiered::lower::arity_locals(
+                    f.name.as_deref(),
+                    &a.params,
+                    a.rest_param.as_ref(),
+                    &a.destructure_params,
+                    a.destructure_rest.as_ref(),
+                ),
             ),
             param_hints: a.param_hints.clone(),
         })

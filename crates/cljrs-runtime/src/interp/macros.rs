@@ -1,16 +1,21 @@
 //! Macro expansion pipeline.
 
-use crate::builtins::form::{expand_anon_fn, form_to_value, resolve_auto_forms};
+use crate::builtins::form::{
+    expand_anon_fn, expand_reader_conds_cow, form_to_value, resolve_auto_forms,
+};
+use crate::builtins::special::CLOJURE_SPECIAL_SYMBOLS;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_types::span::Span;
 use cljrs_value::{Symbol, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::env::dynamics;
 use crate::env::env::Env;
 use crate::env::error::{EvalError, EvalResult};
+use crate::interp::destructure::bind_names;
+use crate::interp::eval::is_special_form;
 
 fn with_expansion_reads(body: impl FnOnce() -> EvalResult<Form>) -> EvalResult<Form> {
     #[cfg(feature = "no-gc")]
@@ -46,23 +51,69 @@ pub fn macroexpand(form: &Form, env: &mut Env) -> EvalResult<Form> {
 }
 /// Expand every eligible subform within a scoped ownership boundary.
 pub fn macroexpand_all(form: &Form, env: &mut Env) -> EvalResult<Form> {
-    macroexpand_all_with_bound(form, env, &[])
+    with_expansion_reads(|| macroexpand_all_inner(form, env, &mut Locals::in_frames()))
 }
 
-/// [`macroexpand_all`] for a function body, whose parameters and captured
-/// locals (`bound`) are not in `env`'s frames.
+/// [`macroexpand_all`] for a function body, given the locals it starts with.
+/// `env`'s frames are those of a caller, and hide nothing in the body.
 pub fn macroexpand_all_with_bound(
     form: &Form,
     env: &mut Env,
     bound: &[Arc<str>],
 ) -> EvalResult<Form> {
-    let mut shadowed: HashSet<String> = bound
-        .iter()
-        .filter(|name| name.ends_with('.'))
-        .map(|name| name.to_string())
-        .collect();
-    collect_dotted_bindings(form, false, &mut shadowed);
-    with_expansion_reads(|| macroexpand_all_inner(form, env, &shadowed))
+    let mut locals = Locals {
+        names: bound.to_vec(),
+        in_frames: false,
+    };
+    with_expansion_reads(|| macroexpand_all_inner(form, env, &mut locals))
+}
+
+// ── Locals ───────────────────────────────────────────────────────────────────
+
+/// The locals in scope where a form is expanded. A local hides the macro, or
+/// the special form that is a macro in Clojure, of the same name.
+pub struct Locals {
+    /// Bound by code that is expanded but not evaluated yet.
+    names: Vec<Arc<str>>,
+    /// Whether the locals in the frames of the [`Env`] are in scope as well.
+    in_frames: bool,
+}
+
+impl Locals {
+    /// The locals in the frames of the [`Env`], and no others.
+    pub const fn in_frames() -> Self {
+        Self {
+            names: Vec::new(),
+            in_frames: true,
+        }
+    }
+
+    fn contains(&self, name: &str, env: &Env) -> bool {
+        self.names.iter().any(|n| n.as_ref() == name) || (self.in_frames && env.has_local(name))
+    }
+
+    /// Whether a list with the head `name` is a call of a local.
+    fn hide(&self, name: &str, env: &Env) -> bool {
+        !CLOJURE_SPECIAL_SYMBOLS.contains(&name) && self.contains(name, env)
+    }
+
+    fn bind(&mut self, pattern: &Form) {
+        bind_names(pattern, &mut self.names);
+    }
+}
+
+/// The local that `head` names, if [`macroexpand`] wrote it as `(do name)`:
+/// the call `(fn 1)` of a local `fn` expands to `((do fn) 1)`, which nothing
+/// takes for the special form.
+pub fn hidden_callee(head: &Form) -> Option<&Form> {
+    match head.as_list()? {
+        [d, name]
+            if d.as_symbol() == Some("do") && name.as_symbol().is_some_and(is_special_form) =>
+        {
+            Some(name)
+        }
+        _ => None,
+    }
 }
 
 // ── Qualified special forms ───────────────────────────────────────────────────
@@ -70,13 +121,14 @@ pub fn macroexpand_all_with_bound(
 /// The special form `head` names through a namespace that resolves to
 /// `clojure.core` (`core/let`, `clojure.core/fn`), shared by every tier.
 ///
-/// A library that defines its own `let` excludes the core one and then binds
-/// with `core/let`, as `clojure.test.check.generators` does.
+/// Syntax-quote and the core macros write them this way. So does a library
+/// that defines its own `let`: it excludes the core one and then binds with
+/// `core/let`, as `clojure.test.check.generators` does.
 pub fn qualified_special_form<'a>(head: &'a str, env: &Env) -> Option<&'a str> {
     let (ns, name) = head.split_once('/')?;
     (!ns.is_empty()
-        && crate::interp::eval::is_special_form(name)
-        && env.resolve_ns_part(ns).as_ref() == "clojure.core")
+        && is_special_form(name)
+        && (ns == "clojure.core" || env.resolve_ns_part(ns).as_ref() == "clojure.core"))
         .then_some(name)
 }
 
@@ -89,8 +141,7 @@ pub fn qualified_special_form<'a>(head: &'a str, env: &Env) -> Option<&'a str> {
 /// - a class-style type name, `my.ns.Name`, in either spelling becomes the
 ///   symbol `my.ns/Name` that resolves to the type.
 ///
-/// `shadowed` holds names bound by code the caller has not evaluated yet. With
-/// `known_type_only`, `Name.` is rewritten only when `Name` already names a
+/// With `known_type_only`, `Name.` is rewritten only when `Name` already names a
 /// type: expansion ahead of evaluation (IR, AOT) cannot see a `Name.` var that
 /// will be defined later. The tree walker passes `false`, so that an unknown
 /// type is reported as one.
@@ -98,7 +149,7 @@ pub fn rewrite_constructor(
     head: &Form,
     args: &[Form],
     env: &Env,
-    shadowed: &HashSet<String>,
+    locals: &Locals,
     known_type_only: bool,
 ) -> Option<(Form, Vec<Form>)> {
     let FormKind::Symbol(name) = &head.kind else {
@@ -110,7 +161,7 @@ pub fn rewrite_constructor(
             return None;
         };
         let mut args = args.to_vec();
-        args[0].kind = FormKind::Symbol(class_name_var(env, class)?);
+        args[0].kind = FormKind::Symbol(class_name_var(env, locals, class)?);
         return Some((head.clone(), args));
     }
 
@@ -118,13 +169,12 @@ pub fn rewrite_constructor(
     if class.is_empty()
         || class.ends_with('.')
         || class.starts_with('.')
-        || shadowed.contains(name)
-        || env.lookup_local_frames(name).is_some()
+        || locals.contains(name, env)
         || lookup_symbol(env, name).is_some()
     {
         return None;
     }
-    let resolved = class_name_var(env, class);
+    let resolved = class_name_var(env, locals, class);
     if known_type_only
         && resolved.is_none()
         && !crate::interp::eval::is_jvm_class_name(class)
@@ -153,11 +203,8 @@ fn lookup_symbol(env: &Env, sym: &str) -> Option<Value> {
 
 /// `my.ns/Name` for a class-style type name `my.ns.Name` (with `_` also read
 /// as `-`, the JVM's package spelling) that does not resolve as written.
-fn class_name_var(env: &Env, class: &str) -> Option<String> {
-    if class.contains('/')
-        || env.lookup_local_frames(class).is_some()
-        || lookup_symbol(env, class).is_some()
-    {
+fn class_name_var(env: &Env, locals: &Locals, class: &str) -> Option<String> {
+    if class.contains('/') || locals.contains(class, env) || lookup_symbol(env, class).is_some() {
         return None;
     }
     let (pkg, name) = class.rsplit_once('.')?;
@@ -173,64 +220,65 @@ fn class_name_var(env: &Env, class: &str) -> Option<String> {
         .map(|ns| format!("{ns}/{name}"))
 }
 
-/// The expansion of the sugar at the head of `form`, if it has any: a
-/// qualified special form or a constructor spelling.
-fn expand_head(form: &Form, env: &Env, shadowed: &HashSet<String>) -> Option<Form> {
-    let FormKind::List(parts) = &form.kind else {
-        return None;
-    };
-    let (head, args) = parts.split_first()?;
-    let special = head
-        .as_symbol()
-        .and_then(|s| qualified_special_form(s, env));
-    let (head, args) = match special {
-        Some(name) => (
-            Form::new(FormKind::Symbol(name.to_string()), head.span.clone()),
-            args.to_vec(),
-        ),
-        None => rewrite_constructor(head, args, env, shadowed, true)?,
-    };
-    let mut parts = Vec::with_capacity(args.len() + 1);
-    parts.push(head);
-    parts.extend(args);
-    Some(Form::new(FormKind::List(parts), form.span.clone()))
+/// What one step of expansion makes of a form.
+enum Step {
+    /// There is nothing to expand at the head.
+    Done,
+    /// The head of the new form may expand further.
+    Expanded(Form),
+    /// The head of the new form is settled: `let` is the special form there,
+    /// even where a local is called `let`.
+    Settled(Form),
 }
 
-/// Symbols ending in `.` that appear anywhere but at the head of a list: the
-/// only ones `form` can bind as locals.
-fn collect_dotted_bindings(form: &Form, is_head: bool, out: &mut HashSet<String>) {
-    match &form.kind {
-        FormKind::Symbol(s) if !is_head && s.len() > 1 && s.ends_with('.') => {
-            out.insert(s.clone());
-        }
-        FormKind::List(items) => {
-            for (i, item) in items.iter().enumerate() {
-                collect_dotted_bindings(item, i == 0, out);
+/// The step for a list that is no macro call: a call of a local, a qualified
+/// special form or a constructor spelling.
+fn expand_head(form: &Form, env: &Env, locals: &Locals) -> Step {
+    let FormKind::List(parts) = &form.kind else {
+        return Step::Done;
+    };
+    let Some((head, args)) = parts.split_first() else {
+        return Step::Done;
+    };
+    let list = |head: Form, args: &[Form]| {
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        parts.push(head);
+        parts.extend_from_slice(args);
+        Form::new(FormKind::List(parts), form.span.clone())
+    };
+    let symbol = |name: &str| Form::new(FormKind::Symbol(name.to_string()), head.span.clone());
+    if let Some(name) = head.as_symbol() {
+        if locals.hide(name, env) {
+            if !is_special_form(name) {
+                return Step::Done;
             }
+            // See `hidden_callee`.
+            let callee = FormKind::List(vec![symbol("do"), symbol(name)]);
+            return Step::Settled(list(Form::new(callee, head.span.clone()), args));
         }
-        FormKind::Vector(items) | FormKind::Map(items) | FormKind::Set(items) => {
-            for item in items {
-                collect_dotted_bindings(item, false, out);
-            }
+        if let Some(name) = qualified_special_form(name, env) {
+            return Step::Settled(list(symbol(name), args));
         }
-        FormKind::Meta(_, inner) => collect_dotted_bindings(inner, false, out),
-        _ => {}
+    }
+    match rewrite_constructor(head, args, env, locals, true) {
+        Some((head, args)) => Step::Expanded(list(head, &args)),
+        None => Step::Done,
     }
 }
 
 /// Expand a form one step.  Returns the same form if it is not a macro call.
 fn macroexpand_1_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
-    macroexpand_1_shadowed(form, env, &HashSet::new())
+    Ok(match expand_step(form, env, &Locals::in_frames())? {
+        Step::Done => form.clone(),
+        Step::Expanded(form) | Step::Settled(form) => form,
+    })
 }
 
-fn macroexpand_1_shadowed(
-    form: &Form,
-    env: &mut Env,
-    shadowed: &HashSet<String>,
-) -> EvalResult<Form> {
+fn expand_step(form: &Form, env: &mut Env, locals: &Locals) -> EvalResult<Step> {
     // Only expand list forms whose head is a macro symbol.
     if let FormKind::List(parts) = &form.kind
         && let Some(FormKind::Symbol(s)) = parts.first().map(|f| &f.kind)
+        && !locals.hide(s, env)
         && let Some(macro_fn) = resolve_macro(s, env)
     {
         // Resolve ::keywords using the caller's namespace before the macro sees
@@ -293,55 +341,38 @@ fn macroexpand_1_shadowed(
             crate::interp::apply::call_cljrs_fn(&macro_fn, &args, env)?
         };
         let dummy = Span::new(Arc::new("<macro>".to_string()), 0, 0, 1, 1);
-        return value_to_form(&expanded, dummy);
+        return value_to_form(&expanded, dummy).map(Step::Expanded);
     }
-    Ok(expand_head(form, env, shadowed).unwrap_or_else(|| form.clone()))
+    Ok(expand_head(form, env, locals))
 }
 
 /// Fully expand a form until the head is no longer a macro.
 fn macroexpand_inner(form: &Form, env: &mut Env) -> EvalResult<Form> {
-    macroexpand_shadowed(form, env, &HashSet::new())
+    macroexpand_in(form, env, &Locals::in_frames())
 }
 
-fn macroexpand_shadowed(
-    form: &Form,
-    env: &mut Env,
-    shadowed: &HashSet<String>,
-) -> EvalResult<Form> {
+fn macroexpand_in(form: &Form, env: &mut Env, locals: &Locals) -> EvalResult<Form> {
     let mut current = form.clone();
     loop {
-        // `macroexpand_1` returns an unchanged clone for non-macro forms.  Do
-        // not use structural equality to discover that case: IEEE NaN is not
-        // equal to itself, so a form containing `##NaN` would otherwise make
-        // this fixed-point loop run forever.
-        let is_macro_call = matches!(
-            &current.kind,
-            FormKind::List(parts)
-                if matches!(parts.first().map(|f| &f.kind), Some(FormKind::Symbol(s)) if resolve_macro(s, env).is_some())
-        );
-        if !is_macro_call && expand_head(&current, env, shadowed).is_none() {
-            return Ok(current);
+        // Structural equality cannot tell that nothing is left to expand:
+        // IEEE NaN is not equal to itself, so a form containing `##NaN` would
+        // make this fixed-point loop run forever.  `Step::Done` does.
+        match expand_step(&current, env, locals)? {
+            Step::Done => return Ok(current),
+            Step::Settled(form) => return Ok(form),
+            Step::Expanded(form) if form == current => return Ok(current),
+            Step::Expanded(form) => current = form,
         }
-
-        let expanded = macroexpand_1_shadowed(&current, env, shadowed)?;
-        if expanded == current {
-            return Ok(current);
-        }
-        current = expanded;
     }
 }
 
 /// Recursively macro-expand all forms in a tree.
 ///
 /// First expands the top-level form, then walks into sub-forms.
-/// Special forms like `quote` are not walked into.
-fn macroexpand_all_inner(
-    form: &Form,
-    env: &mut Env,
-    shadowed: &HashSet<String>,
-) -> EvalResult<Form> {
+/// Special forms like `quote` are not walked into.  `locals` is left as it was.
+fn macroexpand_all_inner(form: &Form, env: &mut Env, locals: &mut Locals) -> EvalResult<Form> {
     // First, expand the top level.
-    let expanded = macroexpand_shadowed(form, env, shadowed)?;
+    let expanded = macroexpand_in(form, env, locals)?;
 
     let span = expanded.span.clone();
     let kind = match &expanded.kind {
@@ -349,121 +380,138 @@ fn macroexpand_all_inner(
         // Recurse into the expansion so macros in its body are expanded too;
         // quote boundaries are preserved by the ordinary walk below.
         FormKind::AnonFn(body) => {
-            return macroexpand_all_inner(&expand_anon_fn(body, span), env, shadowed);
+            return macroexpand_all_inner(&expand_anon_fn(body, span), env, locals);
         }
         FormKind::List(parts) if !parts.is_empty() => {
-            // Check if the head is a special form that shouldn't be walked.
-            let head_name = match &parts[0].kind {
-                FormKind::Symbol(s) => Some(s.as_str()),
-                _ => None,
-            };
-            match head_name {
+            let depth = locals.names.len();
+            let new_parts = match parts[0].as_symbol() {
                 // quote: don't expand inside quoted forms
                 Some("quote") => return Ok(expanded),
-                // fn*: expand body forms but not the param vector
-                Some("fn*") => {
-                    let mut new_parts = vec![parts[0].clone()];
-                    // fn* can have multiple arities: (fn* ([x] body) ([x y] body2))
-                    // or single arity: (fn* [x] body)
-                    if parts.len() > 1 {
-                        if let FormKind::Vector(_) = &parts[1].kind {
-                            // Single arity: (fn* [params] body...)
-                            new_parts.push(parts[1].clone()); // params
-                            for p in &parts[2..] {
-                                new_parts.push(macroexpand_all_inner(p, env, shadowed)?);
-                            }
-                        } else {
-                            // Multi-arity: (fn* ([params] body) ...)
-                            for arity in &parts[1..] {
-                                if let FormKind::List(arity_parts) = &arity.kind {
-                                    let mut new_arity = Vec::new();
-                                    if let Some(params) = arity_parts.first() {
-                                        new_arity.push(params.clone()); // param vector
-                                    }
-                                    for p in arity_parts.iter().skip(1) {
-                                        new_arity.push(macroexpand_all_inner(p, env, shadowed)?);
-                                    }
-                                    new_parts.push(Form::new(
-                                        FormKind::List(new_arity),
-                                        arity.span.clone(),
-                                    ));
-                                } else {
-                                    // Name or other token before arities
-                                    new_parts.push(arity.clone());
-                                }
-                            }
-                        }
+                Some("fn" | "fn*" | "defn" | "defn-" | "defmacro") => {
+                    expand_fn(parts, env, locals)?
+                }
+                Some("let" | "let*" | "loop" | "loop*") => expand_let(parts, env, locals)?,
+                Some("letfn") => expand_letfn(parts, env, locals)?,
+                Some("catch") => {
+                    if let Some(name) = parts.get(2) {
+                        locals.bind(name);
                     }
-                    FormKind::List(new_parts)
+                    expand_each(parts, env, locals)?
                 }
-                // let*, loop*: expand bindings values and body, but not binding names
-                Some("let*") | Some("loop*") => {
-                    let mut new_parts = vec![parts[0].clone()];
-                    if parts.len() > 1 {
-                        // Expand binding values (every other form in the vector)
-                        if let FormKind::Vector(bindings) = &parts[1].kind {
-                            let mut new_bindings = Vec::new();
-                            for (i, b) in bindings.iter().enumerate() {
-                                if i % 2 == 0 {
-                                    new_bindings.push(b.clone()); // binding name
-                                } else {
-                                    new_bindings.push(macroexpand_all_inner(b, env, shadowed)?);
-                                }
-                            }
-                            new_parts.push(Form::new(
-                                FormKind::Vector(new_bindings),
-                                parts[1].span.clone(),
-                            ));
-                        } else {
-                            new_parts.push(parts[1].clone());
-                        }
-                        for p in &parts[2..] {
-                            new_parts.push(macroexpand_all_inner(p, env, shadowed)?);
-                        }
-                    }
-                    FormKind::List(new_parts)
-                }
-                // catch/finally inside try: handled naturally by walking
-                _ => {
-                    // Generic: expand all sub-forms
-                    let new_parts = parts
-                        .iter()
-                        .map(|p| macroexpand_all_inner(p, env, shadowed))
-                        .collect::<EvalResult<Vec<_>>>()?;
-                    FormKind::List(new_parts)
-                }
-            }
+                _ => expand_each(parts, env, locals)?,
+            };
+            locals.names.truncate(depth);
+            FormKind::List(new_parts)
         }
-        FormKind::Vector(items) => {
-            let new_items = items
-                .iter()
-                .map(|i| macroexpand_all_inner(i, env, shadowed))
-                .collect::<EvalResult<Vec<_>>>()?;
-            FormKind::Vector(new_items)
-        }
-        FormKind::Map(items) => {
-            let new_items = items
-                .iter()
-                .map(|i| macroexpand_all_inner(i, env, shadowed))
-                .collect::<EvalResult<Vec<_>>>()?;
-            FormKind::Map(new_items)
-        }
-        FormKind::Set(items) => {
-            let new_items = items
-                .iter()
-                .map(|i| macroexpand_all_inner(i, env, shadowed))
-                .collect::<EvalResult<Vec<_>>>()?;
-            FormKind::Set(new_items)
-        }
+        FormKind::Vector(items) => FormKind::Vector(expand_each(items, env, locals)?),
+        FormKind::Map(items) => FormKind::Map(expand_each(items, env, locals)?),
+        FormKind::Set(items) => FormKind::Set(expand_each(items, env, locals)?),
         // Reader dereference evaluates its operand, so nested macros must
         // expand before IR/AOT lowering just as in an explicit deref call.
         FormKind::Deref(inner) => {
-            FormKind::Deref(Box::new(macroexpand_all_inner(inner, env, shadowed)?))
+            FormKind::Deref(Box::new(macroexpand_all_inner(inner, env, locals)?))
+        }
+        FormKind::Meta(meta, inner) => {
+            let value = macroexpand_all_inner(inner, env, locals)?;
+            let meta = if inner.takes_runtime_meta() {
+                macroexpand_all_inner(meta, env, locals)?
+            } else if value.takes_runtime_meta() {
+                // A hint on a macro call is none on what the call expands to.
+                return Ok(value);
+            } else {
+                meta.as_ref().clone()
+            };
+            FormKind::Meta(Box::new(meta), Box::new(value))
         }
         // Atoms, keywords, strings, etc. — no sub-forms.
         _ => return Ok(expanded),
     };
     Ok(Form::new(kind, span))
+}
+
+fn expand_each(forms: &[Form], env: &mut Env, locals: &mut Locals) -> EvalResult<Vec<Form>> {
+    forms
+        .iter()
+        .map(|form| macroexpand_all_inner(form, env, locals))
+        .collect()
+}
+
+/// `(head name? … [params] body…)` or `(head name? … ([params] body…)…)`,
+/// which is `fn`, `defn` and the like, and also a function of `letfn`. The name
+/// stays in `locals`.
+fn expand_fn(parts: &[Form], env: &mut Env, locals: &mut Locals) -> EvalResult<Vec<Form>> {
+    let mut out = vec![parts[0].clone()];
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        if part.as_vector().is_some() {
+            out.extend(expand_arity(&parts[i..], env, locals)?);
+            break;
+        }
+        if let FormKind::List(arity) = &part.kind {
+            let arity = expand_arity(arity, env, locals)?;
+            out.push(Form::new(FormKind::List(arity), part.span.clone()));
+            continue;
+        }
+        if part.as_symbol().is_some() {
+            locals.bind(part);
+        }
+        out.push(macroexpand_all_inner(part, env, locals)?);
+    }
+    Ok(out)
+}
+
+/// `[params] body…`
+fn expand_arity(parts: &[Form], env: &mut Env, locals: &mut Locals) -> EvalResult<Vec<Form>> {
+    let Some((params, body)) = parts.split_first() else {
+        return Ok(Vec::new());
+    };
+    let depth = locals.names.len();
+    let mut out = vec![macroexpand_all_inner(params, env, locals)?];
+    locals.bind(params);
+    out.extend(expand_each(body, env, locals)?);
+    locals.names.truncate(depth);
+    Ok(out)
+}
+
+/// `(let [pattern init …] body…)` or a `loop`. An initializer sees the bindings
+/// before it. The names stay in `locals`.
+fn expand_let(parts: &[Form], env: &mut Env, locals: &mut Locals) -> EvalResult<Vec<Form>> {
+    let Some(bindings) = parts.get(1).and_then(Form::as_vector) else {
+        return expand_each(parts, env, locals);
+    };
+    let mut pairs = Vec::with_capacity(bindings.len());
+    for pair in expand_reader_conds_cow(bindings).chunks(2) {
+        pairs.extend(expand_each(pair, env, locals)?);
+        locals.bind(&pair[0]);
+    }
+    let pairs = Form::new(FormKind::Vector(pairs), parts[1].span.clone());
+    let mut out = vec![parts[0].clone(), pairs];
+    out.extend(expand_each(&parts[2..], env, locals)?);
+    Ok(out)
+}
+
+/// `(letfn [(name [params] body…) …] body…)`. Every function sees all names,
+/// which stay in `locals`.
+fn expand_letfn(parts: &[Form], env: &mut Env, locals: &mut Locals) -> EvalResult<Vec<Form>> {
+    let Some(fns) = parts.get(1).and_then(Form::as_vector) else {
+        return expand_each(parts, env, locals);
+    };
+    for name in fns.iter().filter_map(|f| f.as_list()?.first()) {
+        locals.bind(name);
+    }
+    let mut expanded = Vec::with_capacity(fns.len());
+    for f in fns {
+        expanded.push(match &f.kind {
+            FormKind::List(parts) if !parts.is_empty() => {
+                let parts = expand_fn(parts, env, locals)?;
+                Form::new(FormKind::List(parts), f.span.clone())
+            }
+            _ => f.clone(),
+        });
+    }
+    let fns = Form::new(FormKind::Vector(expanded), parts[1].span.clone());
+    let mut out = vec![parts[0].clone(), fns];
+    out.extend(expand_each(&parts[2..], env, locals)?);
+    Ok(out)
 }
 
 /// Binds `*ns*` to the namespace of the code being expanded, for as long as the
@@ -492,11 +540,10 @@ pub(crate) fn bind_use_site_ns(env: &Env) -> Option<dynamics::BindingGuard> {
 /// If `sym` resolves to a macro in the current env, return its CljxFn.
 ///
 /// The bare name of a special form never names a macro of the current
-/// namespace: the tree walker dispatches special forms first, and the core
-/// macros expand into bare `let`, `fn` and `loop`.
+/// namespace: the tree walker dispatches special forms first.
 fn resolve_macro(sym: &str, env: &Env) -> Option<cljrs_value::CljxFn> {
     let parsed = Symbol::parse(sym);
-    let ns: Arc<str> = if crate::interp::eval::is_special_form(sym) {
+    let ns: Arc<str> = if is_special_form(sym) {
         Arc::from("clojure.core")
     } else {
         env.resolve_ns_or_current(parsed.namespace.as_deref())
