@@ -1750,6 +1750,12 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("meta", Arity::Fixed(1), builtin_meta),
         ("doc-data", Arity::Fixed(1), builtin_doc_data),
         ("with-meta", Arity::Fixed(2), builtin_with_meta),
+        ("reset-meta!", Arity::Fixed(2), builtin_reset_meta_bang),
+        (
+            "alter-meta!",
+            Arity::Variadic { min: 2 },
+            builtin_alter_meta_bang,
+        ),
         (
             "vary-meta",
             Arity::Variadic { min: 2 },
@@ -1773,11 +1779,6 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("ns-aliases", Arity::Fixed(1), namespaces::ns_aliases),
         ("remove-ns", Arity::Fixed(1), namespaces::remove_ns),
         ("the-ns", Arity::Fixed(1), namespaces::find_ns), // same behaviour as find-ns for now
-        (
-            "alter-meta!",
-            Arity::Variadic { min: 2 },
-            builtin_alter_meta_bang_sentinel,
-        ),
         ("ns-resolve", Arity::Fixed(2), namespaces::ns_resolve),
         ("resolve", Arity::Fixed(1), namespaces::resolve),
         // uuids
@@ -9129,6 +9130,32 @@ fn builtin_with_meta(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
+/// `(reset-meta! ref m)` — replace the metadata of a var, atom or namespace.
+fn builtin_reset_meta_bang(args: &[Value]) -> ValueResult<Value> {
+    let meta = args[1].clone();
+    match &args[0] {
+        Value::Var(vp) => vp.get().set_meta(meta.clone()),
+        Value::Atom(a) => a.get().set_meta(Some(meta.clone())),
+        Value::Namespace(ns) => ns.get().set_meta(meta.clone()),
+        other => {
+            return Err(ValueError::WrongType {
+                expected: "var, atom, or namespace",
+                got: other.type_name().to_string(),
+            });
+        }
+    }
+    Ok(meta)
+}
+
+/// `(alter-meta! ref f & args)` — replace the metadata of `ref` with
+/// `(apply f (meta ref) args)`.
+fn builtin_alter_meta_bang(args: &[Value]) -> ValueResult<Value> {
+    let mut call_args = vec![builtin_meta(&args[..1])?];
+    call_args.extend_from_slice(&args[2..]);
+    let meta = crate::env::callback::invoke(&args[1], call_args)?;
+    builtin_reset_meta_bang(&[args[0].clone(), meta])
+}
+
 // ── futures ──────────────────────────────────────────────────────────────────
 
 /// `(future-call thunk)` — run a zero-arg fn as a task, returning a future.
@@ -9238,14 +9265,6 @@ fn builtin_ns_name(args: &[Value]) -> ValueResult<Value> {
     let ns = ns_from_arg(&args[0])?;
     let name = ns.get().name.clone();
     Ok(Value::symbol(Symbol::simple(name)))
-}
-
-/// Sentinel — `alter-meta!` needs apply_value; intercepted in `eval_call`.
-fn builtin_alter_meta_bang_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "alter-meta! sentinel should not be called directly".to_string(),
-    })
 }
 
 /// Run a zero-argument callback while this computation owns an object monitor.

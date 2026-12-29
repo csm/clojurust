@@ -209,7 +209,6 @@ pub fn is_form_intercepted(name: &str) -> bool {
             | "alter-var-root"
             | "vary-meta"
             | "eval"
-            | "alter-meta!"
             | "bound-fn*"
     )
 }
@@ -289,7 +288,6 @@ pub fn eval_call(
             "alter-var-root" => return handle_alter_var_root(arg_forms, env),
             "vary-meta" => return handle_vary_meta(arg_forms, env),
             "eval" => return handle_eval(arg_forms, env),
-            "alter-meta!" => return handle_alter_meta(arg_forms, env),
             "bound-fn*" => return handle_bound_fn_star(arg_forms, env),
             _ => {}
         }
@@ -1773,39 +1771,6 @@ pub fn eval_send_to_agent(_args: Vec<Value>, _env: &mut Env) -> EvalResult {
     Err(EvalError::Runtime(
         "send/send-off: agents are not yet implemented".into(),
     ))
-}
-
-// ── alter-meta! ──────────────────────────────────────────────────────────────
-
-/// `(alter-meta! ref f & args)` — apply f to ref's current meta + args, store and return new meta.
-fn handle_alter_meta(arg_forms: &[Form], env: &mut Env) -> EvalResult {
-    if arg_forms.len() < 2 {
-        return Err(EvalError::Arity {
-            name: "alter-meta!".into(),
-            expected: "2+".into(),
-            got: arg_forms.len(),
-        });
-    }
-    let obj = eval(&arg_forms[0], env)?;
-    let _obj_root = crate::env::gc_roots::root_value(&obj);
-    let f = eval(&arg_forms[1], env)?;
-    let _f_root = crate::env::gc_roots::root_value(&f);
-    let extra = crate::interp::eval::eval_rooted(&arg_forms[2..], env)?;
-
-    let current_meta = match &obj {
-        Value::Var(vp) => vp
-            .get()
-            .get_meta()
-            .unwrap_or(Value::Map(cljrs_value::MapValue::empty())),
-        _ => Value::Map(cljrs_value::MapValue::empty()),
-    };
-    let mut call_args = vec![current_meta];
-    call_args.extend(extra);
-    let new_meta = crate::env::apply::apply_value(&f, call_args, env)?;
-    if let Value::Var(vp) = &obj {
-        vp.get().set_meta(new_meta.clone());
-    }
-    Ok(new_meta)
 }
 
 // ── bound-fn* ────────────────────────────────────────────────────────────────

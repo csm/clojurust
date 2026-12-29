@@ -137,3 +137,24 @@ fn a_missing_namespace_is_an_error() {
         "(\"No namespace: nowhere found\")",
     );
 }
+
+// ── Metadata of a reference ──────────────────────────────────────────────────
+
+#[test]
+fn alter_meta_and_reset_meta_work_on_every_reference() {
+    assert_both_tiers(
+        "(def v 1)
+         (def a (atom 1 :meta {:k 0}))
+         (create-ns 'fresh)
+         (defn f []
+           (let [refs [#'v a (find-ns 'fresh)]]
+             (run! (fn [r] (reset-meta! r {:n 1})) refs)
+             [(mapv alter-meta! refs (repeat update) (repeat :n) (repeat inc))
+              (mapv meta refs)
+              (apply alter-meta! a assoc [:m 3])
+              (meta a)
+              (try (alter-meta! [1] assoc :k 1) (catch :default e :error))]))
+         (pr-str (f))",
+        "[[{:n 2} {:n 2} {:n 2}] [{:n 2} {:n 2} {:n 2}] {:n 2, :m 3} {:n 2, :m 3} :error]",
+    );
+}
