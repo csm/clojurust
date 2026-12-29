@@ -69,3 +69,38 @@ fn vary_meta_is_a_function_value() {
         "[[{:a 1} nil] {:k 1}]",
     );
 }
+
+// ── The name of a definition ─────────────────────────────────────────────────
+
+const PICK: &str = "(defn pick [v] (select-keys (meta v) [:k :doc :private :tag]))";
+
+#[test]
+fn defn_keeps_the_metadata_of_its_name() {
+    assert_both_tiers(
+        &format!(
+            "{PICK}
+             (defn ^:private ^{{:k (+ 1 1)}} f [x] x)
+             (defn- ^{{:k 3}} g [x] x)
+             (defn ^String h [x] x)
+             (pr-str [(pick #'f) (pick #'g) (pick #'h)])"
+        ),
+        "[{:k 2, :private true} {:k 3, :private true} {:tag String}]",
+    );
+}
+
+#[test]
+fn the_attribute_map_wins_over_the_docstring_and_the_name() {
+    assert_both_tiers(
+        &format!(
+            "{PICK}
+             (defn ^{{:k :name :doc \"name\"}} f \"docstring\" {{:k :attributes}} [x] x)
+             (defn ^{{:k :name}} g \"docstring\" {{:doc \"attributes\"}} [x] x)
+             (defn h {{:arglists '([a] [a b])}} [& args] args)
+             (defmacro ^{{:k :name}} m {{:arglists '([form]) :k :attributes}} [& body] body)
+             (pr-str [(pick #'f) (pick #'g) (:arglists (meta #'h))
+                      (:k (meta #'m)) (:arglists (meta #'m))])"
+        ),
+        "[{:k :attributes, :doc \"docstring\"} {:k :name, :doc \"attributes\"} ([a] [a b]) \
+         :attributes ([form])]",
+    );
+}

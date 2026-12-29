@@ -1224,7 +1224,9 @@ resulting Var's metadata, merged with any reader/attr-map metadata via
 `merge_meta`.  `defn`/`defmacro` additionally derive `{:arglists (...)}` from
 the evaluated `CljxFn`'s parsed arities (`arglists_meta`, in `special.rs`);
 for `defmacro` the implicit `&form`/`&env` params are elided from the shown
-signature.  This is what `clojure.core/doc` and `doc-data` (in the `builtins`
+signature.  `definition_meta` merges the parts in the JVM's order: the attr-map
+wins over the docstring, both win over the derived `:arglists`, and all of them
+win over the metadata on the name.  This is what `clojure.core/doc` and `doc-data` (in the `builtins`
 module) read back, and what `cljrs-nrepl`'s `op_lookup` surfaces to editors.
 
 ### Recognising `:async`
