@@ -216,3 +216,44 @@ fn an_alias_of_another_namespace_is_an_ordinary_call() {
         "[:gen 2 2]",
     );
 }
+
+// ── Destructuring and count ──────────────────────────────────────────────────
+
+#[test]
+fn map_destructuring_reads_a_record() {
+    assert_both_tiers(
+        "(defrecord Point [x y])
+         (defn f [{:keys [x z] :or {z 3} b :y :as p}] [x b z (:x p)])
+         (pr-str (mapv f [(->Point 1 2) (assoc (->Point 4 5) :z 6)]))",
+        "[[1 2 3 1] [4 5 6 4]]",
+    );
+}
+
+#[test]
+fn map_destructuring_asks_get() {
+    assert_both_tiers(
+        "(defn f [{a 0 b :k}] [a b])
+         (pr-str (mapv f [[10 20] \"xy\" #{0 :k} nil 7]))",
+        "[[10 nil] [\\x nil] [0 :k] [nil nil] [nil nil]]",
+    );
+}
+
+#[test]
+fn sequential_destructuring_of_strings_and_arrays() {
+    assert_both_tiers(
+        "(defn f [[a & more]] [a more])
+         (pr-str (mapv f [\"xyz\" (object-array [1 nil 3]) (long-array [1 2])
+                          (int-array [1 2]) (double-array [1.5]) (object-array 0)]))",
+        "[[\\x (\\y \\z)] [1 (nil 3)] [1 (2)] [1 (2)] [1.5 nil] [nil nil]]",
+    );
+}
+
+#[test]
+fn count_of_an_array() {
+    assert_both_tiers(
+        "(defn f [a] (count a))
+         (pr-str (mapv f [(object-array 3) (long-array 2) (int-array 0) (byte-array 4)
+                          (char-array 5) (boolean-array 6) (double-array 7)]))",
+        "[3 2 0 4 5 6 7]",
+    );
+}

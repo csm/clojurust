@@ -3948,7 +3948,7 @@ fn builtin_dissoc(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_get(args: &[Value]) -> ValueResult<Value> {
+pub(crate) fn builtin_get(args: &[Value]) -> ValueResult<Value> {
     let default = args.get(2).cloned().unwrap_or(Value::Nil);
     match args[0].unwrap_meta() {
         Value::Nil => Ok(default),
@@ -4167,6 +4167,15 @@ fn builtin_count(args: &[Value]) -> ValueResult<Value> {
         Value::TransientVector(v) => v.get().count(),
         Value::TransientMap(m) => m.get().count(),
         Value::TransientSet(s) => s.get().count(),
+        Value::ObjectArray(_)
+        | Value::BooleanArray(_)
+        | Value::ByteArray(_)
+        | Value::ShortArray(_)
+        | Value::IntArray(_)
+        | Value::LongArray(_)
+        | Value::CharArray(_)
+        | Value::FloatArray(_)
+        | Value::DoubleArray(_) => return builtin_alength(std::slice::from_ref(v)),
         _ => {
             return Err(ValueError::WrongType {
                 expected: "collection",

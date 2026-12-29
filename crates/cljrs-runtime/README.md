@@ -1310,8 +1310,12 @@ are eager, so a side-effecting one would fire once here and once in the prologue
 `interp::destructure::value_to_seq_vec(&Value) -> ValueResult<Vec<Value>>`
 converts a seqable value to its elements. It roots the source during realization
 and propagates lazy thunk errors, including rejected carrier waits on parked fibers.
-Non-seqable values return an empty vector. Destructuring and sequence consumers
-propagate these errors to their evaluator.
+Strings, queues and arrays are walked too. Records and non-seqable values return
+an empty vector. Destructuring and sequence consumers propagate these errors to
+their evaluator.
+
+Map destructuring looks each key up with `get`, so it also reads records, vectors
+and sets.
 
 `builtins::builtins::value_to_seq(&Value) -> ValueResult<Vec<Value>>` is the
 strict form `apply` uses in every tier: it walks strings, arrays and records

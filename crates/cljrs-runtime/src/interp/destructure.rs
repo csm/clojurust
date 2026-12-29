@@ -1,6 +1,8 @@
 //! Sequential and associative destructuring for `let*`, `fn*`, and `loop*`.
 
-use crate::builtins::builtins::{builtin_first, builtin_rest, builtin_seq};
+use crate::builtins::builtins::{
+    builtin_first, builtin_get, builtin_rest, builtin_seq, value_to_seq,
+};
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -192,6 +194,20 @@ pub fn value_to_seq_vec(val: &Value) -> ValueResult<Vec<Value>> {
                 m.for_each(|k, v| result.push(Value::map_entry(k.clone(), v.clone())));
                 break;
             }
+            other @ (Value::Str(_)
+            | Value::Queue(_)
+            | Value::ObjectArray(_)
+            | Value::BooleanArray(_)
+            | Value::ByteArray(_)
+            | Value::ShortArray(_)
+            | Value::IntArray(_)
+            | Value::LongArray(_)
+            | Value::CharArray(_)
+            | Value::FloatArray(_)
+            | Value::DoubleArray(_)) => {
+                result.extend(value_to_seq(other)?);
+                break;
+            }
             _ => break,
         }
     }
@@ -243,7 +259,9 @@ pub fn bind_associative(pattern: &[Form], val: &Value, env: &mut Env) -> EvalRes
     let get_val = |key: &Value| -> Value {
         match val.unwrap_meta() {
             Value::Map(m) => m.get(key).unwrap_or(Value::Nil),
-            _ => Value::Nil,
+            // Destructuring is defined as `get`, which also answers for
+            // records, vectors and sets, and is nil for everything else.
+            other => builtin_get(&[other.clone(), key.clone()]).unwrap_or(Value::Nil),
         }
     };
 
