@@ -751,15 +751,9 @@ fn execute_inst(
         }
 
         Inst::DefVar(dst, def_ns, name, val_var) => {
-            // Always create a fresh, call-local Var (not registered in globals).
-            // The ANF compiler uses DefVar as a mutable cell for letfn / named-fn
-            // self-recursion; the cell is accessed only via the register returned
-            // here, never via LoadGlobal, so name collisions with real globals are
-            // harmless and we never need to touch the global namespace.
             let val = regs.get_cloned(*val_var);
-            let fresh = cljrs_value::Var::new(def_ns.clone(), name.clone());
-            fresh.bind(val);
-            regs.set(*dst, Value::Var(GcPtr::new(fresh)));
+            let var = super::def_var(globals, def_ns, name.clone(), val);
+            regs.set(*dst, Value::Var(var));
         }
 
         Inst::SetBang(var_id, val_id) => {
