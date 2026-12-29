@@ -21,7 +21,7 @@ src/
                       (runtime + stdlib + `cljrs.edn` wiring + JIT policy +
                       the isolate factory behind `spawn-isolate`),
                       source-path helpers, `eval_in` / `eval_form`, the async
-                      driver, and error formatting
+                      driver, and result (`printed`) and error formatting
   native/           — loading native (Rust) code into a running environment
     mod.rs          — the trust gate (`NativePolicy`, `check`), the project's
                       own `:rust` cdylib, and the cargo/path helpers
@@ -695,6 +695,8 @@ The wasm32 path retains `eval_async`.
 
 `tests/fiber_entrypoints.rs` covers nested future waits through `eval`, `run`, REPL,
 and `clojure.test`.
+
+`tests/print_result.rs` covers a result whose printing raises an error, in `eval` and the REPL.
 
 Root evaluation borrows the caller's Env and Form directly. It preserves lexical
 state on executor unwind and avoids deep Form copies between top-level evaluations.

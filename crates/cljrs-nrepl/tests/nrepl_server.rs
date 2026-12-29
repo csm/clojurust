@@ -237,6 +237,23 @@ fn client_scenario(port: u16) {
     let resp = eval(&mut c, &session_a, "(nil? *e)");
     assert_eq!(field(&resp, "value"), Some("false"));
 
+    // An error raised while the result prints is reported like any other, and
+    // the server goes on.
+    let resp = eval(&mut c, &session_a, "(map #(/ 1 %) [1 0])");
+    assert!(field(&resp, "err").unwrap_or_default().contains("zero"));
+    assert_eq!(field(&resp, "value"), None);
+    let resp = eval(
+        &mut c,
+        &session_a,
+        "(throw (ex-info \"bad data\" {:xs (map #(/ 1 %) [0])}))",
+    );
+    assert!(field(&resp, "err").unwrap_or_default().contains("bad data"));
+
+    // Output made while a lazy result prints reaches the client.
+    let resp = eval(&mut c, &session_a, "(map println [\"lazily\"])");
+    assert_eq!(field(&resp, "out"), Some("lazily\n"));
+    assert_eq!(field(&resp, "value"), Some("(nil)"));
+
     // Sessions keep independent namespaces.
     let resp = eval(&mut c, &session_a, "(ns foo.bar)");
     assert_eq!(field(&resp, "ns"), Some("foo.bar"));

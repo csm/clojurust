@@ -17,6 +17,7 @@ pub mod gc_roots;
 pub mod loader;
 pub mod monitor;
 pub mod policy;
+pub mod print;
 pub mod taps;
 pub mod vcs;
 #[cfg(not(target_arch = "wasm32"))]

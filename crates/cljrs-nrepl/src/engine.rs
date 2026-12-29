@@ -14,6 +14,7 @@ use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_runtime::env::dynamics;
+use cljrs_runtime::env::print::{describe_thrown, pr_str};
 use cljrs_runtime::tiered::{EvalError, GlobalEnv};
 use cljrs_value::{Keyword, Value, Var};
 
@@ -370,13 +371,16 @@ impl Engine {
                     );
                 },
             ));
-            let result = eval_form(form, &mut session.env);
+            // Printing realizes a lazy result: its output and its errors
+            // belong to this form.
+            let result = eval_form(form, &mut session.env)
+                .and_then(|value| pr_str(&value).map(|printed| (value, printed)));
             let _ = cljrs_runtime::builtins::builtins::pop_output_capture();
             match result {
-                Ok(value) => {
+                Ok((value, printed)) => {
                     let _ = replies.send(
                         Response::for_request(req, &sid)
-                            .str_field("value", format!("{value}"))
+                            .str_field("value", printed)
                             .str_field("ns", session.env.current_ns.as_ref())
                             .build(),
                     );
@@ -606,7 +610,9 @@ impl Engine {
                 let mut cur = Some(e.clone());
                 while let Some(ex) = cur {
                     let info = ex.get();
-                    let data = info.data().map(|d| format!("{}", Value::Map(d)));
+                    let data = info
+                        .data()
+                        .map(|d| pr_str(&Value::Map(d)).unwrap_or_else(|e| eval_error_message(&e)));
                     // An exception carrying ex-data is what Clojure calls an
                     // ExceptionInfo (CIDER keys its data display off that
                     // class); anything else keeps cljrs's own kind name.
@@ -621,7 +627,7 @@ impl Engine {
                 out
             }
             // A thrown non-exception value (`(throw 42)`).
-            other => vec![(other.type_name().to_string(), format!("{other}"), None)],
+            other => vec![(other.type_name().to_string(), describe_thrown(other), None)],
         };
         if causes.is_empty() {
             let _ = replies.send(
@@ -804,7 +810,7 @@ fn meta_get(meta: &Value, key: &str) -> Option<Value> {
 /// `format_eval_error` in `crates/cljrs/src/main.rs`).
 fn eval_error_message(e: &EvalError) -> String {
     match e {
-        EvalError::Thrown(val) => format!("Unhandled exception: {val}"),
+        EvalError::Thrown(val) => format!("Unhandled exception: {}", describe_thrown(val)),
         EvalError::UnboundSymbol(s) => format!("Unable to resolve symbol: {s}"),
         EvalError::Arity {
             name,

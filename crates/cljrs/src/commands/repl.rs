@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cljrs_runtime::tiered::{Env, GlobalEnv};
-use cljrs_value::Value;
 
 use crate::session::{self, VersioningFlags};
 
@@ -55,9 +54,10 @@ fn run_repl(globals: Arc<GlobalEnv>) {
                 } else {
                     #[cfg(feature = "no-gc")]
                     let _reads = cljrs_gc::region::ReadScope::enter();
-                    match session::eval_in(&mut env, &line, "<repl>") {
-                        Ok(Value::Nil) => println!("nil"),
-                        Ok(v) => println!("{}", v),
+                    match session::eval_in(&mut env, &line, "<repl>")
+                        .and_then(|v| session::printed(&v))
+                    {
+                        Ok(text) => println!("{text}"),
                         Err(e) => println!("error: {}", e),
                     }
                 }
@@ -114,8 +114,11 @@ fn run_repl(globals: Arc<GlobalEnv>) {
             #[cfg(feature = "no-gc")]
             let _reads = cljrs_gc::region::ReadScope::enter();
             match session::eval_in(&mut env, &src, "<repl>") {
-                Ok(Value::Nil) => {}
-                Ok(v) => println!("{}", v),
+                Ok(cljrs_value::Value::Nil) => {}
+                Ok(v) => match session::printed(&v) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => eprintln!("Error: {e}"),
+                },
                 Err(e) => eprintln!("Error: {e}"),
             }
         }
