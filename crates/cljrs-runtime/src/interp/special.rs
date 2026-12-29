@@ -9,7 +9,7 @@ use crate::builtins::form::{
 };
 use crate::env::env::{Env, RequireRefer, RequireSpec, UseFilter};
 use crate::env::error::{EvalError, EvalResult};
-use crate::env::loader::load_ns;
+use crate::env::loader::{load_ns, reload_ns};
 use crate::interp::destructure::bind_pattern;
 use crate::interp::eval::{eval_body, eval_unscoped as eval, is_special_form};
 use cljrs_gc::GcPtr;
@@ -1531,12 +1531,36 @@ fn eval_or(args: &[Form], env: &mut Env) -> EvalResult {
 // ── require ───────────────────────────────────────────────────────────────────
 
 fn eval_require(args: &[Form], env: &mut Env) -> EvalResult {
+    let mut specs = Vec::with_capacity(args.len());
+    let mut reload = false;
     for arg in args {
-        let val = eval(arg, env)?;
-        let spec = parse_require_spec_val(val).map_err(EvalError::Runtime)?;
-        load_ns(env.globals.clone(), &spec, &env.current_ns)?;
+        match eval(arg, env)? {
+            Value::Keyword(k) => reload |= require_flag(&k.get().name)?,
+            val => specs.push(parse_require_spec_val(val).map_err(EvalError::Runtime)?),
+        }
     }
+    load_required(&specs, reload, env, &env.current_ns)?;
     Ok(Value::Nil)
+}
+
+/// Whether a flag among the arguments of `require` asks to load every lib of
+/// the call again. A flag applies to the whole call, wherever it stands.
+fn require_flag(flag: &str) -> EvalResult<bool> {
+    match flag {
+        "reload" => Ok(true),
+        "verbose" => Ok(false),
+        _ => Err(EvalError::Runtime(format!(
+            "require: unsupported option :{flag}"
+        ))),
+    }
+}
+
+fn load_required(specs: &[RequireSpec], reload: bool, env: &Env, ns: &str) -> EvalResult<()> {
+    let load = if reload { reload_ns } else { load_ns };
+    for spec in specs {
+        load(env.globals.clone(), spec, ns)?;
+    }
+    Ok(())
 }
 
 /// Parse a `RequireSpec` from an already-evaluated `Value`.
@@ -2005,11 +2029,16 @@ fn eval_ns(args: &[Form], env: &mut Env) -> EvalResult {
                 Some(FormKind::Keyword(k)) if k == "require" => {
                     // Expand reader conditionals among require specs
                     let expanded = expand_reader_conds(&items[1..]);
-                    for spec_form in &expanded {
-                        let spec =
-                            parse_require_spec_form(spec_form).map_err(EvalError::Runtime)?;
-                        load_ns(env.globals.clone(), &spec, &name)?;
+                    let mut specs = Vec::with_capacity(expanded.len());
+                    let mut reload = false;
+                    for form in &expanded {
+                        match &form.kind {
+                            FormKind::Keyword(k) => reload |= require_flag(k)?,
+                            _ => specs
+                                .push(parse_require_spec_form(form).map_err(EvalError::Runtime)?),
+                        }
                     }
+                    load_required(&specs, reload, env, &name)?;
                 }
                 Some(FormKind::Keyword(k)) if k == "use" => {
                     for spec_form in &expand_reader_conds(&items[1..]) {
@@ -2099,16 +2128,40 @@ fn eval_load_file(args: &[Form], env: &mut Env) -> EvalResult {
     };
     let src = std::fs::read_to_string(&path)
         .map_err(|e| EvalError::Runtime(format!("load-file: {e}")))?;
-    let mut parser = cljrs_reader::Parser::new(src, path.clone());
-    let forms = parser
-        .parse_all()
-        .map_err(|e| EvalError::Runtime(format!("load-file parse error: {e}")))?;
-    let mut result = Value::Nil;
-    for form in forms {
-        let _alloc_frame = cljrs_gc::push_alloc_frame();
-        result = eval(&form, env)?;
+    load_source(src, path, env)
+}
+
+/// Execute `load-string` with an already-evaluated arg: `[source]`.
+pub fn eval_load_string(args: Vec<Value>, env: &mut Env) -> EvalResult {
+    match args.first().map(Value::unwrap_meta) {
+        Some(Value::Str(s)) => load_source(s.get().clone(), "<load-string>".to_string(), env),
+        other => Err(EvalError::Runtime(format!(
+            "load-string: expected string, got {}",
+            other.map_or("nothing", Value::type_name)
+        ))),
     }
-    Ok(result)
+}
+
+/// Evaluate the forms of `src` and return the value of the last one.
+///
+/// As on the JVM, they are top-level forms of the namespace `*ns*`: they do not
+/// see the locals of the caller, and an `(ns ...)` form in `src` does not move
+/// the caller.
+fn load_source(src: String, file: String, env: &Env) -> EvalResult {
+    let globals = &env.globals;
+    let ns = crate::builtins::namespaces::current_ns_name(globals, &env.current_ns);
+    crate::env::loader::keeping_current_ns(globals, || {
+        let mut top = Env::new(globals.clone(), &ns);
+        let forms = cljrs_reader::Parser::new(src, file)
+            .parse_all()
+            .map_err(EvalError::Read)?;
+        let mut result = Value::Nil;
+        for form in forms {
+            let _alloc_frame = cljrs_gc::push_alloc_frame();
+            result = eval(&form, &mut top)?;
+        }
+        Ok(result)
+    })
 }
 
 // ── letfn ─────────────────────────────────────────────────────────────────────

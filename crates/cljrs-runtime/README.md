@@ -80,6 +80,9 @@ src/
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
     new.rs              — (new Type ...) construction dispatch
+    namespaces.rs       — find-ns, ns-publics, resolve, intern and the other
+                          namespace functions, as ordinary natives that take the
+                          namespace table from the eval context of the call
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins
@@ -172,9 +175,16 @@ tests/
                                      decides against `:default`; deftype field
                                      vector from a conditional (malli shape)
   refer_clojure.rs                 — `(:refer-clojure ...)` narrowing of the core refer
+  require_reload.rs                — `require` with `:reload`; a failed load keeps `*ns*`
   sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
                                      incomparable keys error on build and update,
                                      the old collection survives (issue #514)
+  quoted_symbol_tiers.rs           — a quoted qualified symbol is the same value in
+                                     the tree walker and in IR
+  load_string.rs                   — `load-string` and `load-file` evaluate top-level
+                                     forms and keep the namespace of the caller
+  environment_builtins.rs          — builtins that need the environment, called
+                                     directly, as function values and from IR
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
@@ -1069,12 +1079,19 @@ argument, and it can change under it between retries.
 
 ### `eval`
 
-`eval` is registered as a sentinel and intercepted where the environment is
-available (`interp::apply::eval_call`, and by name in the IR interpreter and
-the async tree-walker). It converts the form *value* back into a `Form`
+`eval` converts the form *value* back into a `Form`
 (`interp::macros::value_to_form`) and evaluates it in a fresh top-level
 environment of the current namespace, so it sees vars but not the caller's
-locals.
+locals. A direct call is intercepted where the environment is available
+(`interp::apply::eval_call`, and by name in the IR interpreter and the async
+tree-walker), which keeps the kind of an error. As a function value `eval`
+reaches the same code through the eval context, and so do `alter-var-root`,
+`vswap!` and `with-bindings*`.
+
+`load-string` and `load-file` share `interp::special::load_source`. It evaluates
+the source as top-level forms of the namespace `*ns*`, so they do not see the
+locals of the caller, and it gives `*ns*` back its value at the end. An
+`(ns ...)` form in the source does not move the caller.
 
 ### Futures on an isolate
 
@@ -1275,7 +1292,6 @@ Each handler evaluates its key expressions under the correct allocation context:
 | `handle_vswap` | function return value |
 | `handle_agent_call` | initial value |
 | `handle_alter_var_root` | function return value |
-| `handle_intern` | value expression (3-arg form) |
 
 ### Parameter binding: `bind_fn_params` vs `bind_fn_params_positional`
 
@@ -1473,6 +1489,17 @@ mutable, which is how `eval_set_bang` finds the instance whose cell a bare
 impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
+
+### `require`
+
+The `require` form and `(ns … (:require …))` accept the flags `:reload` and
+`:verbose` next to the libs. `:reload` loads every lib of the call through
+`env::loader::reload_ns`, which evaluates the source again; `:verbose` changes
+nothing. Any other flag, `:reload-all` included, is an error. A namespace that
+was registered from Rust has no source and stays as it is.
+
+While a lib is loaded, its `(ns …)` form changes `*ns*`. The loader gives `*ns*`
+back its earlier value when the load ends, and also when it fails.
 
 ### `use`
 
@@ -1908,10 +1935,10 @@ unwind with the interpreter frame.
 
 ### Special-form coverage in the IR interpreter
 
-Several `clojure.core` entries are sentinel stubs that error unconditionally
-when called through the normal function-call path — the real logic lives in
-`eval_call`'s special-form dispatch.  `ir_interp.rs` handles all of them
-without going through the stubs:
+The real logic of several `clojure.core` entries lives in `eval_call`'s
+special-form dispatch; some of their registered functions are sentinel stubs
+that error when called through the normal function-call path.  `ir_interp.rs`
+handles all of them without that path:
 
 | Operation | How handled in IR |
 |---|---|
