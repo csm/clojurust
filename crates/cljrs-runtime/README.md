@@ -1076,12 +1076,14 @@ argument, and it can change under it between retries.
 
 ### `eval`
 
-`eval` is registered as a sentinel and intercepted where the environment is
-available (`interp::apply::eval_call`, and by name in the IR interpreter and
-the async tree-walker). It converts the form *value* back into a `Form`
+`eval` converts the form *value* back into a `Form`
 (`interp::macros::value_to_form`) and evaluates it in a fresh top-level
 environment of the current namespace, so it sees vars but not the caller's
-locals.
+locals. A direct call is intercepted where the environment is available
+(`interp::apply::eval_call`, and by name in the IR interpreter and the async
+tree-walker), which keeps the kind of an error. As a function value `eval`
+reaches the same code through the eval context, and so do `alter-var-root`,
+`vswap!` and `with-bindings*`.
 
 ### Futures on an isolate
 
@@ -1914,10 +1916,10 @@ unwind with the interpreter frame.
 
 ### Special-form coverage in the IR interpreter
 
-Several `clojure.core` entries are sentinel stubs that error unconditionally
-when called through the normal function-call path — the real logic lives in
-`eval_call`'s special-form dispatch.  `ir_interp.rs` handles all of them
-without going through the stubs:
+The real logic of several `clojure.core` entries lives in `eval_call`'s
+special-form dispatch; some of their registered functions are sentinel stubs
+that error when called through the normal function-call path.  `ir_interp.rs`
+handles all of them without that path:
 
 | Operation | How handled in IR |
 |---|---|

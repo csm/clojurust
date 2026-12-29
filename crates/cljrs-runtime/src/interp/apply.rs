@@ -209,7 +209,6 @@ pub fn is_form_intercepted(name: &str) -> bool {
             | "alter-var-root"
             | "vary-meta"
             | "eval"
-            | "bound-fn*"
     )
 }
 
@@ -288,7 +287,6 @@ pub fn eval_call(
             "alter-var-root" => return handle_alter_var_root(arg_forms, env),
             "vary-meta" => return handle_vary_meta(arg_forms, env),
             "eval" => return handle_eval(arg_forms, env),
-            "bound-fn*" => return handle_bound_fn_star(arg_forms, env),
             _ => {}
         }
     }
@@ -1771,31 +1769,6 @@ pub fn eval_send_to_agent(_args: Vec<Value>, _env: &mut Env) -> EvalResult {
     Err(EvalError::Runtime(
         "send/send-off: agents are not yet implemented".into(),
     ))
-}
-
-// ── bound-fn* ────────────────────────────────────────────────────────────────
-
-/// `(bound-fn* f)` — capture current dynamic bindings and wrap `f` so that
-/// when the wrapper is called, those bindings are installed.
-fn handle_bound_fn_star(arg_forms: &[Form], env: &mut Env) -> EvalResult {
-    if arg_forms.len() != 1 {
-        return Err(EvalError::Arity {
-            name: "bound-fn*".into(),
-            expected: "1".into(),
-            got: arg_forms.len(),
-        });
-    }
-    let f = eval(&arg_forms[0], env)?;
-    // Merge all binding frames into a single flat frame (bottom-up so inner wins)
-    let frames = crate::env::dynamics::capture_current();
-    let mut merged = std::collections::HashMap::new();
-    for frame in &frames {
-        merged.extend(frame.iter().map(|(k, v)| (*k, v.clone())));
-    }
-    Ok(Value::BoundFn(cljrs_gc::GcPtr::new(cljrs_value::BoundFn {
-        wrapped: f,
-        captured_bindings: merged,
-    })))
 }
 
 fn trace_saved_watch_error(error: &Option<EvalError>, visitor: &mut cljrs_gc::MarkVisitor) {

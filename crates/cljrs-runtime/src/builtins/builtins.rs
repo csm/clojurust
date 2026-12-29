@@ -1495,7 +1495,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("compare-and-set!", Arity::Fixed(3), builtin_compare_and_set),
         ("volatile!", Arity::Fixed(1), builtin_volatile),
         ("vreset!", Arity::Fixed(2), builtin_vreset),
-        ("vswap!", Arity::Variadic { min: 2 }, builtin_vswap_sentinel),
+        ("vswap!", Arity::Variadic { min: 2 }, builtin_vswap),
         ("volatile?", Arity::Fixed(1), builtin_volatile_q),
         ("force", Arity::Fixed(1), builtin_force),
         ("realized?", Arity::Fixed(1), builtin_realized_q),
@@ -1743,7 +1743,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         (
             "alter-var-root",
             Arity::Variadic { min: 2 },
-            builtin_alter_var_root_sentinel,
+            builtin_alter_var_root,
         ),
         ("bound?", Arity::Fixed(1), builtin_bound_q),
         ("thread-bound?", Arity::Fixed(1), builtin_thread_bound_q),
@@ -1764,7 +1764,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         (
             "with-bindings*",
             Arity::Variadic { min: 2 },
-            builtin_with_bindings_star_sentinel,
+            builtin_with_bindings_star,
         ),
         // Namespace reflection
         ("namespace?", Arity::Fixed(1), builtin_namespace_q),
@@ -1853,8 +1853,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ),
         ("System/nanoTime", Arity::Fixed(0), builtin_system_nano_time),
         ("Thread/sleep", Arity::Fixed(1), builtin_sleep),
-        // eval — intercepted where the environment is available
-        ("eval", Arity::Fixed(1), builtin_eval_sentinel),
+        ("eval", Arity::Fixed(1), builtin_eval),
     ];
 
     let docs = [BUILTIN_DOCS, EXPERIMENTAL_DOCS].concat();
@@ -7620,11 +7619,17 @@ fn builtin_make_hierarchy(_args: &[Value]) -> ValueResult<Value> {
 
 // ── bound-fn* ────────────────────────────────────────────────────────────────
 
+/// `(bound-fn* f)` — a function that calls `f` with the bindings in effect now.
 fn builtin_bound_fn_star(args: &[Value]) -> ValueResult<Value> {
-    // bound-fn* wraps a fn so that when called, the current thread bindings
-    // are installed. For now, just return the fn as-is (bindings are already
-    // conveyed in most contexts).
-    Ok(args[0].clone())
+    // One flat frame; an inner binding of a var replaces an outer one.
+    let captured_bindings = crate::env::dynamics::capture_current()
+        .into_iter()
+        .flatten()
+        .collect();
+    Ok(Value::BoundFn(GcPtr::new(cljrs_value::BoundFn {
+        wrapped: args[0].clone(),
+        captured_bindings,
+    })))
 }
 
 // ── not-empty ────────────────────────────────────────────────────────────────
@@ -8468,10 +8473,9 @@ fn builtin_vreset(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_vswap_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::Other(
-        "vswap! must be invoked through the evaluator".into(),
-    ))
+/// `(vswap! vol f & args)` — set `vol` to `(f value args…)`.
+fn builtin_vswap(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, crate::interp::apply::eval_vswap_bang)
 }
 
 fn builtin_volatile_q(args: &[Value]) -> ValueResult<Value> {
@@ -8985,12 +8989,9 @@ fn builtin_var_set_bang(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-/// Sentinel — `alter-var-root` is intercepted in `eval_call` because it needs env.
-fn builtin_alter_var_root_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "alter-var-root sentinel should not be called directly".to_string(),
-    })
+/// `(alter-var-root var f & args)` — set the root of `var` to `(f root args…)`.
+fn builtin_alter_var_root(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, crate::interp::apply::eval_alter_var_root)
 }
 
 /// `(bound? v)` — true if var has any binding (thread-local or root).
@@ -9219,11 +9220,23 @@ fn builtin_future_cancel(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(as_future(args)?.get().cancel()))
 }
 
-/// Sentinel — `eval` is intercepted in `eval_call` because it needs env.
-fn builtin_eval_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "eval sentinel should not be called directly".to_string(),
+/// Run an evaluator operation for a builtin that is called as a function value.
+/// In call position the evaluators reach the operation without this detour.
+fn in_evaluator(
+    args: &[Value],
+    operation: fn(Vec<Value>, &mut crate::env::env::Env) -> crate::env::error::EvalResult,
+) -> ValueResult<Value> {
+    use crate::env::callback::{eval_error_to_value_error, with_eval_context};
+    with_eval_context(|env| operation(args.to_vec(), env)).map_err(eval_error_to_value_error)
+}
+
+/// `(eval form)` — evaluate a form value in the current namespace.
+fn builtin_eval(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, |args, env| {
+        // The caller can be a function of another namespace, such as `mapv`.
+        let ns = namespaces::current_ns_name(&env.globals, &env.current_ns);
+        env.current_ns = ns;
+        crate::interp::apply::eval_eval(args, env)
     })
 }
 
@@ -9235,12 +9248,9 @@ fn builtin_vary_meta_sentinel(_args: &[Value]) -> ValueResult<Value> {
     })
 }
 
-/// Sentinel — `with-bindings*` is intercepted in `eval_call` (needs env).
-fn builtin_with_bindings_star_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "with-bindings* sentinel should not be called directly".to_string(),
-    })
+/// `(with-bindings* bindings f)` — call `f` with the vars in `bindings` bound.
+fn builtin_with_bindings_star(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, crate::interp::apply::eval_with_bindings_star)
 }
 
 // ── Namespace reflection ──────────────────────────────────────────────────────

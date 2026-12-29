@@ -158,3 +158,37 @@ fn alter_meta_and_reset_meta_work_on_every_reference() {
         "[[{:n 2} {:n 2} {:n 2}] [{:n 2} {:n 2} {:n 2}] {:n 2, :m 3} {:n 2, :m 3} :error]",
     );
 }
+
+// ── Builtins that call back into the evaluator ───────────────────────────────
+
+#[test]
+fn evaluator_builtins_are_function_values() {
+    assert_both_tiers(
+        "(def ^:dynamic *d* 0)
+         (def root 1)
+         (defn f []
+           (let [v (volatile! 1)]
+             [(mapv eval ['(+ 1 2) 'root :k])
+              (apply alter-var-root [#'root + 10])
+              root
+              (apply vswap! [v + 1 1])
+              @v
+              (apply with-bindings* [{#'*d* 5} (fn [] *d*)])]))
+         (pr-str (f))",
+        "[[3 1 :k] 11 11 3 3 5]",
+    );
+}
+
+#[test]
+fn bound_fn_keeps_the_bindings_of_its_creation() {
+    assert_both_tiers(
+        "(def ^:dynamic *a* 0)
+         (def ^:dynamic *b* 0)
+         (defn both [] [*a* *b*])
+         (defn f [make]
+           (let [g (binding [*a* 1 *b* 1] (binding [*b* 2] (make both)))]
+             (binding [*a* 9] [(g) (both)])))
+         (pr-str [(f bound-fn*) (f (fn [h] (bound-fn* h))) (f (fn [h] (bound-fn [] (h))))])",
+        "[[[1 2] [9 0]] [[1 2] [9 0]] [[1 2] [9 0]]]",
+    );
+}
