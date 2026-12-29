@@ -99,11 +99,19 @@ pub struct DefTarget<'a> {
 
 /// Parse the name, metadata and docstring of a `def` without evaluating its
 /// value expression. `^{...}` metadata on the name *is* evaluated here.
+///
+/// Creates the var, unbound, if the namespace cannot name one yet: the value
+/// expression may refer to it, as in `(def node [:ref #'node])`. A name that
+/// refers to a var of another namespace keeps that meaning in the value.
 pub fn parse_def<'a>(args: &'a [Form], env: &mut Env) -> EvalResult<DefTarget<'a>> {
     if args.is_empty() {
         return Err(EvalError::Runtime("def requires a name".into()));
     }
     let (name, meta_opt) = extract_def_name(&args[0], env)?;
+    let ns = &env.current_ns;
+    if env.globals.lookup_var_in_ns(ns, &name).is_none() {
+        env.globals.declare(ns, Arc::from(name.as_str()));
+    }
     // Optional docstring: (def name "docstring" value)
     let (docstring, val_idx) = if args.len() > 2
         && let FormKind::Str(s) = &args[1].kind
@@ -120,10 +128,15 @@ pub fn parse_def<'a>(args: &'a [Form], env: &mut Env) -> EvalResult<DefTarget<'a
 }
 
 /// Intern `val` under a parsed `def` target in the current namespace.
+///
+/// `(def name)`, and with it `declare`, leaves the value of a bound var alone.
 pub fn intern_def(target: DefTarget<'_>, val: Value, env: &mut Env) -> EvalResult {
     let var = env
         .globals
-        .intern(&env.current_ns, Arc::from(target.name.as_str()), val);
+        .declare(&env.current_ns, Arc::from(target.name.as_str()));
+    if target.value_form.is_some() || !var.get().is_bound() {
+        var.get().bind(val);
+    }
     if let Some(meta_val) = target.meta {
         var.get().set_meta(meta_val);
     }

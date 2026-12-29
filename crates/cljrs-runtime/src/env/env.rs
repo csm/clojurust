@@ -435,21 +435,22 @@ impl GlobalEnv {
 
     /// Intern `name` with `val` in the given namespace, returning the Var.
     pub fn intern(&self, ns_name: &str, name: Arc<str>, val: Value) -> GcPtr<Var> {
+        let var = self.declare(ns_name, name);
+        var.get().bind(val);
+        var
+    }
+
+    /// The Var `name` of the given namespace, created unbound when there is
+    /// none.
+    pub fn declare(&self, ns_name: &str, name: Arc<str>) -> GcPtr<Var> {
         let ns = self.get_or_create_ns(ns_name);
         let mut interns = ns.get().interns.lock().unwrap();
-        if let Some(var) = interns.get(&name) {
-            // Update existing var.
-            var.get().bind(val);
-            return var.clone();
-        }
-        let var = {
+        let var = interns.entry(name).or_insert_with_key(|name| {
             #[cfg(feature = "no-gc")]
             let _static = cljrs_gc::alloc_ctx::StaticCtxGuard::new();
             GcPtr::new(Var::new(ns_name, name.as_ref()))
-        };
-        var.get().bind(val);
-        interns.insert(name, var.clone());
-        var
+        });
+        var.clone()
     }
 
     /// Look up a Var in the named namespace (interns only).
