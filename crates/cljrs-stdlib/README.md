@@ -123,7 +123,35 @@ replaces all occurrences and `replace-first` replaces only the first.
 `union`, `intersection`, `difference`, `subset?`, `superset?`,
 `select`, `map-invert`
 
-### clojure.test exception assertions
+### clojure.test
+
+The namespace has the public API of the JVM's `clojure.test`:
+
+- assertions: `is`, `are`, `testing`, `try-expr`, `assert-expr`, `assert-any`,
+  `assert-predicate`, `function?`, `get-possibly-unbound-var`
+- definitions: `deftest`, `deftest-`, `with-test`, `set-test`
+- fixtures: `use-fixtures`, `compose-fixtures`, `join-fixtures`
+- runs: `run-tests`, `run-all-tests`, `run-test`, `run-test-var`, `test-ns`,
+  `test-all-vars`, `test-vars`, `test-var`, `successful?`
+- reports: `report`, `do-report`, `inc-report-counter`, `testing-vars-str`,
+  `testing-contexts-str`, `with-test-out`
+- state: `*load-tests*`, `*testing-vars*`, `*testing-contexts*`,
+  `*initial-report-counters*`, `*report-counters*`, `*test-out*`
+
+A library adds its own kind of assertion with a method of `assert-expr` on the
+symbol at the head of the form, and handles reports with a method of `report` or
+a `binding` of it.
+
+What differs from the JVM:
+
+- `*report-counters*` holds an atom, not a ref, because there are no refs.
+- A report has no `:file` and `:line`, because values carry no source position.
+  `file-position` and `*stack-trace-depth*` are absent for the same reason.
+- `*test-out*` is nil by default, which stands for the current output.
+- `*verbose*` is an addition: when true, passing assertions are printed too.
+- `is` returns `false` for an exception and for a `thrown?` that fails.
+
+#### Exception assertions
 
 `(is (thrown? C body...))` and `(is (thrown-with-msg? C re body...))` pass when
 the body throws something that `(catch C e ...)` would handle, and `is` returns

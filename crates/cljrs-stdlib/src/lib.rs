@@ -443,9 +443,9 @@ mod tests {
     /// `r` is bound to the result of the assertion.
     fn assertion_outcome(env: &mut Env, assertion: &str, value_expr: &str) -> String {
         let src = format!(
-            "(binding [t/*report-counters* {{:pass 0 :fail 0 :error 0}}]
+            "(binding [t/*report-counters* (atom {{:pass 0 :fail 0 :error 0}})]
                (let [r {assertion}]
-                 (pr-str (mapv t/*report-counters* [:pass :fail :error]) {value_expr})))"
+                 (pr-str (mapv @t/*report-counters* [:pass :fail :error]) {value_expr})))"
         );
         match run(&src, env).unwrap() {
             Value::Str(s) => s.get().clone(),
