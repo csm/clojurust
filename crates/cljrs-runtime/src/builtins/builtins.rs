@@ -4101,45 +4101,26 @@ fn builtin_get(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
+/// `get` along a path, through everything that `get` looks into.
 fn builtin_get_in(args: &[Value]) -> ValueResult<Value> {
-    if matches!(&args[0], Value::Nil) {
-        return Ok(Value::Nil);
-    }
+    let path = value_to_seq(&args[1])?;
     let mut current = args[0].clone();
-    let default = args.get(2).cloned().unwrap_or(Value::Nil);
-    for k in ValueIter::new(args[1].clone()) {
-        current = match current {
-            Value::Map(m) => m.get(&k).unwrap_or(Value::Nil),
-            Value::Vector(v) => {
-                if let Value::Long(idx) = &k {
-                    v.get().nth(*idx as usize).cloned().unwrap_or(Value::Nil)
-                } else {
-                    Value::Nil
-                }
-            }
-            Value::Str(s) => {
-                if let Value::Long(idx) = &k {
-                    match s.get().chars().nth(*idx as usize) {
-                        Some(c) => Value::Char(c),
-                        None => return Ok(default),
-                    }
-                } else {
-                    return Ok(default);
-                }
-            }
-            Value::Nil => {
-                return Ok(default);
-            }
-            _ => {
-                return Ok(default);
-            }
-        };
+    let Some(default) = args.get(2) else {
+        for k in path {
+            current = builtin_get(&[current, k])?;
+        }
+        return Ok(current);
+    };
+    // A key whose value is nil is no miss, so a miss is told by a string that
+    // no collection can hold.
+    let missing = GcPtr::new(String::new());
+    for k in path {
+        current = builtin_get(&[current, k, Value::Str(missing.clone())])?;
+        if matches!(&current, Value::Str(s) if GcPtr::ptr_eq(s, &missing)) {
+            return Ok(default.clone());
+        }
     }
-    if current == Value::Nil {
-        Ok(default)
-    } else {
-        Ok(current)
-    }
+    Ok(current)
 }
 
 fn builtin_count(args: &[Value]) -> ValueResult<Value> {
@@ -5967,38 +5948,26 @@ fn builtin_subvec(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_assoc_in(args: &[Value]) -> ValueResult<Value> {
-    let keys = value_to_seq(&args[1])?;
-    let val = args[2].clone();
-    assoc_in_impl(args[0].clone(), &keys, val)
+    let path = value_to_seq(&args[1])?;
+    let (k, rest) = match path.split_first() {
+        Some((k, rest)) => (k.clone(), rest),
+        // As in Clojure, where an empty path destructures to a nil key.
+        None => (Value::Nil, &[][..]),
+    };
+    assoc_in_impl(&args[0], k, rest, args[2].clone())
 }
 
-fn assoc_in_impl(m: Value, keys: &[Value], val: Value) -> ValueResult<Value> {
-    if keys.is_empty() {
-        return Ok(val);
-    }
-    // Unwrap metadata (like `get`/`assoc` do) so a map carrying meta isn't
-    // mistaken for a non-map and blown away to a fresh single-key map.
-    let meta = m.get_meta().cloned();
-    let base = m.unwrap_meta();
-    let k = &keys[0];
-    let inner = match base {
-        Value::Map(map) => map.get(k).unwrap_or(Value::Nil),
-        Value::TypeInstance(ti) => ti.get().fields.get(k).unwrap_or(Value::Nil),
-        _ => Value::Nil,
-    };
-    let updated = assoc_in_impl(inner, &keys[1..], val)?;
-    let result = match base {
-        Value::Map(map) => Value::Map(map.try_assoc(k.clone(), updated)?),
-        Value::TypeInstance(ti) => {
-            let fields = ti.get().fields.assoc(k.clone(), updated);
-            Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)))
+/// `assoc` at the end of the path `k` + `rest`, and on the way back up. A level
+/// that is missing becomes a map; one that `assoc` does not take is an error.
+fn assoc_in_impl(m: &Value, k: Value, rest: &[Value], val: Value) -> ValueResult<Value> {
+    let val = match rest.split_first() {
+        None => val,
+        Some((next, rest)) => {
+            let inner = builtin_get(&[m.clone(), k.clone()])?;
+            assoc_in_impl(&inner, next.clone(), rest, val)?
         }
-        _ => Value::Map(MapValue::empty().assoc(k.clone(), updated)),
     };
-    Ok(match meta {
-        Some(meta) => result.with_meta(meta),
-        None => result,
-    })
+    builtin_assoc(&[m.clone(), k, val])
 }
 
 fn builtin_update_in_stub(_args: &[Value]) -> ValueResult<Value> {
