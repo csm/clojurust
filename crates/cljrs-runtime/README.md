@@ -79,6 +79,8 @@ src/
     transients.rs       — transient collection builtins
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
+    jvm_statics.rs      — numeric statics portable libraries use (`Long/MAX_VALUE`,
+                          `Long/bitCount`, `Math/scalb`, …), interned like `Math/PI`
     new.rs              — (new Type ...) construction dispatch
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
@@ -242,6 +244,11 @@ tests/
                                      lowering sees the EXPANDED body, so the
                                      name it must decline on is `deftype*` (own
                                      binary — forced eager lowering)
+  portable_library_support.rs      — what portable libraries expect of
+                                     `clojure.core`, found by loading
+                                     `clojure.test.check`, in the tree-walker and
+                                     the IR tier (own binary — forced eager
+                                     lowering)
   destructure_or_default_eager.rs  — `:or` destructuring defaults are evaluated
                                      eagerly (`(get m :k default)`), identically
                                      in the tree-walker and the IR tier (own
