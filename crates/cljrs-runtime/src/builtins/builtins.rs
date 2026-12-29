@@ -1754,11 +1754,6 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("doc-data", Arity::Fixed(1), builtin_doc_data),
         ("with-meta", Arity::Fixed(2), builtin_with_meta),
         (
-            "vary-meta",
-            Arity::Variadic { min: 2 },
-            builtin_vary_meta_sentinel,
-        ),
-        (
             "with-bindings*",
             Arity::Variadic { min: 2 },
             builtin_with_bindings_star_sentinel,
@@ -9210,14 +9205,6 @@ fn builtin_eval_sentinel(_args: &[Value]) -> ValueResult<Value> {
     Err(ValueError::WrongType {
         expected: "intercepted",
         got: "eval sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `vary-meta` is intercepted in `eval_call` because it needs env.
-fn builtin_vary_meta_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "vary-meta sentinel should not be called directly".to_string(),
     })
 }
 

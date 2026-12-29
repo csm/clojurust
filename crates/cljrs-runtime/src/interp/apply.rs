@@ -207,7 +207,6 @@ pub fn is_form_intercepted(name: &str) -> bool {
             | "send-off"
             | "with-bindings*"
             | "alter-var-root"
-            | "vary-meta"
             | "eval"
             | "find-ns"
             | "the-ns"
@@ -300,7 +299,6 @@ pub fn eval_call(
             "send" | "send-off" => return handle_send(arg_forms, env),
             "with-bindings*" => return handle_with_bindings(arg_forms, env),
             "alter-var-root" => return handle_alter_var_root(arg_forms, env),
-            "vary-meta" => return handle_vary_meta(arg_forms, env),
             "eval" => return handle_eval(arg_forms, env),
             "find-ns" | "the-ns" => return handle_find_ns(arg_forms, env),
             "ns-interns" | "ns-publics" => return handle_ns_interns(arg_forms, env),
@@ -1413,36 +1411,6 @@ fn handle_alter_var_root(arg_forms: &[Form], env: &mut Env) -> EvalResult {
     Ok(new_val)
 }
 
-// ── vary-meta ────────────────────────────────────────────────────────────────
-
-/// `(vary-meta obj f & args)` — apply `f` to obj's metadata, store result as new meta.
-fn handle_vary_meta(arg_forms: &[Form], env: &mut Env) -> EvalResult {
-    if arg_forms.len() < 2 {
-        return Err(EvalError::Arity {
-            name: "vary-meta".into(),
-            expected: "2+".into(),
-            got: arg_forms.len(),
-        });
-    }
-    let obj = eval(&arg_forms[0], env)?;
-    let _obj_root = crate::env::gc_roots::root_value(&obj);
-    let f = eval(&arg_forms[1], env)?;
-    let _f_root = crate::env::gc_roots::root_value(&f);
-    let extra = crate::interp::eval::eval_rooted(&arg_forms[2..], env)?;
-
-    let current_meta = match &obj {
-        Value::Var(vp) => vp.get().get_meta().unwrap_or(Value::Nil),
-        _ => Value::Nil,
-    };
-    let mut call_args = vec![current_meta];
-    call_args.extend(extra);
-    let new_meta = crate::env::apply::apply_value(&f, call_args, env)?;
-    if let Value::Var(vp) = &obj {
-        vp.get().set_meta(new_meta);
-    }
-    Ok(obj)
-}
-
 // ── eval ─────────────────────────────────────────────────────────────────────
 
 /// `(eval form)` — evaluate a form *value*.
@@ -1739,30 +1707,6 @@ pub fn eval_alter_var_root(mut args: Vec<Value>, env: &mut Env) -> EvalResult {
     fire_watches(&vp.get().watches, &var_val, &old_val, &new_val, env);
     check_watch_error()?;
     Ok(new_val)
-}
-
-/// Execute `vary-meta` with already-evaluated args: `[obj, f, extra...]`.
-pub fn eval_vary_meta(mut args: Vec<Value>, env: &mut Env) -> EvalResult {
-    if args.len() < 2 {
-        return Err(EvalError::Arity {
-            name: "vary-meta".into(),
-            expected: "2+".into(),
-            got: args.len(),
-        });
-    }
-    let obj = args.remove(0);
-    let f = args.remove(0);
-    let current_meta = match &obj {
-        Value::Var(vp) => vp.get().get_meta().unwrap_or(Value::Nil),
-        _ => Value::Nil,
-    };
-    let mut call_args = vec![current_meta];
-    call_args.extend(args);
-    let new_meta = crate::env::apply::apply_value(&f, call_args, env)?;
-    if let Value::Var(vp) = &obj {
-        vp.get().set_meta(new_meta);
-    }
-    Ok(obj)
 }
 
 /// Execute `with-bindings*` with already-evaluated args: `[bindings-map, f]`.
