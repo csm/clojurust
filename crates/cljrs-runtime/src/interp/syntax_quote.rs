@@ -4,7 +4,7 @@
 //! expanded to intermediate AST and then evaluated.
 
 use crate::builtins::form::{expand_reader_conds_cow, form_to_value, select_reader_cond};
-use crate::builtins::special::{CLOJURE_SPECIAL_SYMBOLS, SPECIAL_FORMS};
+use crate::builtins::special::SPECIAL_FORMS;
 use crate::env::env::Env;
 use crate::env::error::{EvalError, EvalResult};
 use cljrs_gc::GcPtr;
@@ -141,6 +141,22 @@ fn sq_form(
             ]))))
         }
 
+        // `@x` and `#'x` are lists that read differently.
+        FormKind::Deref(inner) => {
+            let processed = sq_form(inner, env, gensyms)?;
+            Ok(Value::List(GcPtr::new(PersistentList::from_iter([
+                Value::symbol(Symbol::qualified("clojure.core", "deref")),
+                processed,
+            ]))))
+        }
+        FormKind::Var(inner) => {
+            let processed = sq_form(inner, env, gensyms)?;
+            Ok(Value::List(GcPtr::new(PersistentList::from_iter([
+                Value::symbol(Symbol::simple("var")),
+                processed,
+            ]))))
+        }
+
         // `#?(...)` in a non-sibling position: syntax-quote the selected branch.
         FormKind::ReaderCond {
             splicing: false,
@@ -228,9 +244,10 @@ fn stands_for_itself(s: &str) -> bool {
 ///   ...])`; not just kept as-is, since call sites (e.g. protocol-metadata
 ///   dispatch) key on the *resolved* qualified symbol, not the alias text.
 /// - Special literals (`nil`, `true`, `false`) → kept as-is.
-/// - Special forms (`def`, `if`, `try`, `catch`, `let`, …) → kept as-is, but
-///   see [`own_macro`].
 /// - Symbols that resolve in the current namespace → qualified with resolved ns.
+///   This includes `let`, `fn` or `and`, macros in Clojure and special forms
+///   only here: `clojure.core/let` still means the core one where a local is
+///   called `let`.
 /// - Everything else → `current-ns/name`.
 fn qualify_symbol(
     s: &str,
@@ -259,12 +276,7 @@ fn qualify_symbol(
         });
         return generated.as_ref().to_string();
     }
-    // Special forms and try-related tokens: never qualify, except a name like
-    // `let`, a macro on the JVM, that the namespace has its own macro for.
-    if SPECIAL_FORMS.contains(&s) {
-        return own_macro(s, env).unwrap_or_else(|| s.to_string());
-    }
-    if matches!(s, "catch" | "finally" | "Exception" | "Throwable" | "Error") {
+    if matches!(s, "Exception" | "Throwable" | "Error") {
         return s.to_string();
     }
     // Resolve through current namespace (interns and refers).
@@ -273,22 +285,10 @@ fn qualify_symbol(
         let var_ns = var_ptr.get().namespace.as_ref().to_string();
         return format!("{var_ns}/{s}");
     }
+    // Some special forms have no var, like `fn`.
+    if SPECIAL_FORMS.contains(&s) {
+        return format!("clojure.core/{s}");
+    }
     // Default: qualify with current namespace.
     format!("{}/{}", env.current_ns, s)
-}
-
-/// The qualified name of a macro called `s` that the current namespace defines
-/// or refers in place of core's, when `s` is a special form only here.
-///
-/// `clojure.test.check.generators/let` recurs through `` `(let …) ``, which
-/// must name itself. A special symbol of the JVM, like `def`, is never resolved.
-fn own_macro(s: &str, env: &Env) -> Option<String> {
-    if CLOJURE_SPECIAL_SYMBOLS.contains(&s) {
-        return None;
-    }
-    let var = env.globals.lookup_var_in_ns(&env.current_ns, s)?;
-    let var = var.get();
-    let is_own = var.namespace.as_ref() != "clojure.core";
-    (is_own && matches!(var.deref(), Some(Value::Macro(_))))
-        .then(|| format!("{}/{s}", var.namespace))
 }

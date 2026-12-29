@@ -22,7 +22,7 @@
   >!, alts!, await, and deref park."
   [& body]
   (list 'clojure.core.async/thread-call
-        (cons 'fn (cons [] body))))
+        (cons 'clojure.core/fn (cons [] body))))
 
 ;; (alt future-expr handler-fn  future-expr handler-fn  ...)
 ;;
@@ -34,9 +34,9 @@
         futs     (vec (map first pairs))
         handlers (vec (map second pairs))
         r        (gensym "alt_r__")]
-    (list 'let (vector r (list 'await (list 'clojure.core.async/alts futs)))
-          (list (list 'nth handlers (list 'second r))
-                (list 'first r)))))
+    (list 'clojure.core/let (vector r (list 'await (list 'clojure.core.async/alts futs)))
+          (list (list 'clojure.core/nth handlers (list 'clojure.core/second r))
+                (list 'clojure.core/first r)))))
 
 ;; ── Phase F: higher-level async utilities ─────────────────────────────────────
 
@@ -58,7 +58,7 @@
   Execution is concurrent on one isolate. Use isolates for parallel execution."
   [& body]
   (list 'clojure.core.async/thread-call
-        (cons 'fn (cons [] body))))
+        (cons 'clojure.core/fn (cons [] body))))
 
 (defmacro io-thread
   "Runs body in a fiber and returns a result channel, like thread.
@@ -143,14 +143,14 @@
 (defmacro go-try [& body]
   (let [c (gensym "go_try_c__")
         r (gensym "go_try_r__")]
-    (list 'let (vector c (list 'clojure.core.async/chan 1))
+    (list 'clojure.core/let (vector c (list 'clojure.core.async/chan 1))
           (list 'clojure.core.async/go
-                (list 'let (vector r (concat (list 'try)
+                (list 'clojure.core/let (vector r (concat (list 'try)
                                              body
                                              (list (list 'catch 'Exception 'e 'e))))
                       ;; nil can't ride a channel; a nil result just closes c,
                       ;; so a taker sees nil — matching core.async's go channel.
-                      (list 'when (list 'some? r)
+                      (list 'clojure.core/when (list 'clojure.core/some? r)
                             (list 'await (list 'clojure.core.async/put! c r)))
                       (list 'clojure.core.async/close! c)))
           c)))
