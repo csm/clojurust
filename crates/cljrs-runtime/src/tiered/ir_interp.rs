@@ -949,7 +949,7 @@ fn const_to_value(c: &Const) -> EvalResult {
         Const::Ratio(s) => return crate::builtins::parse_ratio(s),
         Const::BigDecimal(s) => return crate::builtins::parse_bigdecimal(s),
         Const::Keyword(k) => Value::Keyword(GcPtr::new(cljrs_value::keyword::Keyword::parse(k))),
-        Const::Symbol(s) => Value::symbol(cljrs_value::Symbol::simple(s.clone())),
+        Const::Symbol(s) => Value::symbol(cljrs_value::Symbol::parse(s)),
         Const::Char(c) => Value::Char(*c),
     })
 }
