@@ -1116,6 +1116,7 @@ The one crate where the swap cannot pay is the CLI: `cljrs` depends on
 reports lazy realization errors from equality, hashing, and formatting.
 These traits stop immediately on an error through a private unwind payload.
 The boundary catches only that payload. Ordinary panics and fiber cancellation continue unwinding.
+The payload is a string, so a thrown exception arrives as its message, without its data.
 `NativeFn::new` and `NativeFn::with_closure` convert these errors to `ValueError::Other`.
 The evaluator and compiler ABI also install realization boundaries.
 Rust embedders can use `realization::catch(|| format!("{value}"))` for fallible printing.

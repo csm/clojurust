@@ -135,6 +135,10 @@ pub(crate) fn for_trait(sequence: &crate::LazySeq) -> crate::Value {
         Err(crate::ValueError::GasExhausted) => resume_exhausted(),
         #[cfg(panic = "abort")]
         Err(crate::ValueError::GasExhausted) => crate::Value::Nil,
+        // The payload must be `Send`, so a thrown value is reduced to its message.
+        Err(crate::ValueError::Thrown(crate::Value::Error(error))) => {
+            resume_unwind(Box::new(Failure(error.get().message())))
+        }
         Err(error) => resume_unwind(Box::new(Failure(error.to_string()))),
     }
 }
