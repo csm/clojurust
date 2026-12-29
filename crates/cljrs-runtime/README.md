@@ -218,6 +218,7 @@ tests/
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
   core_557.rs                     — core semantics regression tests
+  var_name_and_ns.rs              — every definition gives its var `:name` and `:ns`
   var_metadata.rs                 — metadata on the name of a definition and
                                      `vary-meta`, in the tree-walker and the IR
                                      tier (own binary — forced eager lowering)
@@ -1244,6 +1245,11 @@ signature.  `definition_meta` merges the parts in the JVM's order: the attr-map
 wins over the docstring, both win over the derived `:arglists`, and all of them
 win over the metadata on the name.  This is what `clojure.core/doc` and `doc-data` (in the `builtins`
 module) read back, and what `cljrs-nrepl`'s `op_lookup` surfaces to editors.
+
+The metadata of a var names the var. `GlobalEnv::define_var_meta` stores what a
+definition gives, with the `:name` and `:ns` of the var added, and `meta` on a
+var without stored metadata returns those two keys (`GlobalEnv::var_meta`).
+`reset-meta!` and `alter-meta!` replace the whole map, as on the JVM.
 
 ### Recognising `:async`
 

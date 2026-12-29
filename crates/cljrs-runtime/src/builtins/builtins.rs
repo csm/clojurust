@@ -1898,10 +1898,11 @@ fn intern_natives(
         let name = nf.name.clone();
         let var = globals.intern(ns, name.clone(), Value::NativeFunction(GcPtr::new(nf)));
         if let Some(doc) = docs.get(&*name) {
-            var.get().set_meta(Value::Map(MapValue::empty().assoc(
+            let meta = MapValue::empty().assoc(
                 Value::keyword(Keyword::parse("doc")),
                 Value::string((*doc).to_string()),
-            )));
+            );
+            globals.define_var_meta(var.get(), Value::Map(meta));
         }
     }
 }
@@ -9005,10 +9006,13 @@ fn builtin_thread_bound_q(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-/// `(meta x)` — return the metadata map of a var, or nil.
+/// `(meta x)` — return the metadata map of a value, or nil.
 fn builtin_meta(args: &[Value]) -> ValueResult<Value> {
     match &args[0] {
-        Value::Var(vp) => Ok(vp.get().get_meta().unwrap_or(Value::Nil)),
+        Value::Var(vp) => Ok(match crate::env::callback::capture_eval_context() {
+            Some((globals, _)) => globals.var_meta(vp.get()),
+            None => vp.get().get_meta().unwrap_or(Value::Nil),
+        }),
         Value::Atom(a) => Ok(a.get().get_meta().unwrap_or(Value::Nil)),
         Value::Namespace(ns) => Ok(ns.get().get_meta().unwrap_or(Value::Nil)),
         Value::WithMeta(_, meta) => Ok(meta.as_ref().clone()),

@@ -205,7 +205,8 @@ pub(super) fn intern(args: &[Value]) -> ValueResult<Value> {
         var.clone()
     };
     if let Value::WithMeta(_, meta) = &args[1] {
-        var.get().set_meta(meta.as_ref().clone());
+        let (globals, _) = context()?;
+        globals.define_var_meta(var.get(), meta.as_ref().clone());
     }
     if let Some(value) = args.get(2) {
         var.get().bind(value.clone());

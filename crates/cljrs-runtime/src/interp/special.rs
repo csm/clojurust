@@ -138,7 +138,7 @@ pub fn intern_def(target: DefTarget<'_>, val: Value, env: &mut Env) -> EvalResul
         var.get().bind(val);
     }
     if let Some(meta_val) = target.meta {
-        var.get().set_meta(meta_val);
+        env.globals.define_var_meta(var.get(), meta_val);
     }
     Ok(Value::Var(var))
 }
@@ -1427,7 +1427,7 @@ fn eval_defn_inner(args: &[Form], env: &mut Env, private: bool) -> EvalResult {
     let name_meta = merge_meta(name_meta.clone(), private.then(private_meta));
     let meta = definition_meta(name_meta, &fn_val, 0, docstring.as_deref(), attr_meta);
     if let Some(meta_val) = meta {
-        var.get().set_meta(meta_val);
+        env.globals.define_var_meta(var.get(), meta_val);
     }
     Ok(Value::Var(var))
 }
@@ -1523,7 +1523,7 @@ fn eval_defmacro(args: &[Form], env: &mut Env) -> EvalResult {
         docstring.as_deref(),
         attr_meta,
     ) {
-        var.get().set_meta(m);
+        env.globals.define_var_meta(var.get(), m);
     }
     Ok(Value::Var(var))
 }

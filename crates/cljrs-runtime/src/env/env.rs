@@ -10,7 +10,7 @@ use crate::env::error::EvalResult;
 use crate::mode::{ExecutionMode, TierState};
 use cljrs_gc::{GcConfig, GcPtr};
 use cljrs_reader::Form;
-use cljrs_value::{CljxFn, Keyword, Namespace, ReferClojureFilter, Value, Var};
+use cljrs_value::{CljxFn, Keyword, MapValue, Namespace, ReferClojureFilter, Symbol, Value, Var};
 // ── RequireSpec / RequireRefer ─────────────────────────────────────────────────
 
 /// How symbols should be referred into the requiring namespace.
@@ -451,6 +451,33 @@ impl GlobalEnv {
             GcPtr::new(Var::new(ns_name, name.as_ref()))
         });
         var.clone()
+    }
+
+    /// The metadata of `var`: what was set, else its `:ns` and `:name`.
+    pub fn var_meta(&self, var: &Var) -> Value {
+        var.get_meta()
+            .unwrap_or_else(|| self.with_var_identity(var, MapValue::empty()))
+    }
+
+    /// Set the metadata that a definition gives to `var`. As on the JVM, the
+    /// `:ns` and `:name` of the var win over those keys in `meta`.
+    pub fn define_var_meta(&self, var: &Var, meta: Value) {
+        let meta = match meta {
+            Value::Map(meta) => meta,
+            _ => MapValue::empty(),
+        };
+        var.set_meta(self.with_var_identity(var, meta));
+    }
+
+    fn with_var_identity(&self, var: &Var, meta: MapValue) -> Value {
+        let key = |name| Value::keyword(Keyword::simple(name));
+        let name = Value::symbol(Symbol::simple(var.name.clone()));
+        let meta = meta.assoc(key("name"), name);
+        let ns = self.namespaces.read().unwrap().get(&var.namespace).cloned();
+        Value::Map(match ns {
+            Some(ns) => meta.assoc(key("ns"), Value::Namespace(ns)),
+            None => meta,
+        })
     }
 
     /// Look up a Var in the named namespace (interns only).
