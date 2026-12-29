@@ -1,194 +1,475 @@
-;; clojure.test — minimal compatible implementation for clojurust.
-;; Covers: deftest, is, are, testing, run-tests, test-var.
+;; clojure.test: assertions, contexts, fixtures and a test runner.
+;;
+;; An own implementation of the public API of the JVM's clojure.test. What
+;; differs, and why, is listed in this crate's README.
 
 (ns clojure.test
-  (:require [clojure.template]))
+  (:require [clojure.string :as str]
+            [clojure.template]))
 
 ;; ── Dynamic state ─────────────────────────────────────────────────────────────
 
-(def ^:dynamic *testing-vars* '())
-(def ^:dynamic *testing-contexts* [])
-(def ^:dynamic *report-counters* nil)
-(def ^:dynamic *test-out* nil)
-(def ^:dynamic *verbose* false)
+(def ^:dynamic *load-tests*
+  "When false, `deftest` and `with-test` define no tests."
+  true)
+
+(def ^:dynamic *testing-vars*
+  "The test vars that are running, innermost first."
+  '())
+
+(def ^:dynamic *testing-contexts*
+  "The strings of the enclosing `testing` forms, innermost first."
+  '())
+
+(def ^:dynamic *initial-report-counters*
+  "The value `*report-counters*` starts from in `test-ns`."
+  {:test 0 :pass 0 :fail 0 :error 0})
+
+(def ^:dynamic *report-counters*
+  "An atom that holds the counters of the current run, or nil outside of one."
+  nil)
+
+(def ^:dynamic *test-out*
+  "Where reports are printed. Nil stands for the current output."
+  nil)
+
+(def ^:dynamic *verbose*
+  "When true, passing assertions are printed too."
+  false)
 
 ;; ── Reporting ─────────────────────────────────────────────────────────────────
 
-(defmulti report :type)
+(defn with-test-out*
+  "Calls `f` with the output bound to `*test-out*`."
+  [f]
+  (if *test-out*
+    (binding [*out* *test-out*] (f))
+    (f)))
+
+(defmacro with-test-out
+  "Runs `body` with the output bound to `*test-out*`."
+  [& body]
+  `(with-test-out* (fn [] ~@body)))
+
+(defn inc-report-counter
+  "Adds one to the counter `name` of the current run, if there is a run."
+  [name]
+  (when *report-counters*
+    (swap! *report-counters* update name (fnil inc 0))))
+
+(defn testing-vars-str
+  "The names of the running test vars, outermost first, and the position that
+  the report `m` carries, if it has one."
+  [m]
+  (let [names (map (fn [v] (symbol (name (symbol v)))) (reverse *testing-vars*))
+        {:keys [file line]} m]
+    (if (or file line)
+      (str (apply list names) " (" file ":" line ")")
+      (str (apply list names)))))
+
+(defn testing-contexts-str
+  "The enclosing `testing` strings, outermost first."
+  []
+  (str/join " " (reverse *testing-contexts*)))
+
+(defmulti ^:dynamic report
+  "Handles one event of a test run, a map with a :type. Add methods, or rebind
+  it, to report in another way. Assertions call it through `do-report`."
+  :type)
+
+(defn do-report
+  "Reports `m`. A custom assertion calls this and not `report`."
+  [m]
+  (report m))
+
+(defn- print-result
+  "Prints a report of an assertion under `title`."
+  [title m actual]
+  (println (str "\n" title " in") (testing-vars-str m))
+  (when (seq *testing-contexts*)
+    (println (testing-contexts-str)))
+  (when-let [message (:message m)]
+    (println message))
+  (println "expected:" (pr-str (:expected m)))
+  (when actual
+    (println "  actual:" actual)))
 
 (defmethod report :default [m]
-  (println "Unknown report type:" (:type m)))
+  (with-test-out (prn m)))
 
 (defmethod report :pass [m]
+  (inc-report-counter :pass)
   (when *verbose*
-    (println "\nPASS in" (str (first *testing-vars*)))
-    (doseq [ctx *testing-contexts*]
-      (println "  " ctx))
-    (println "expected:" (pr-str (:expected m))))
-  (when *report-counters*
-    (set! *report-counters* (update *report-counters* :pass inc))))
+    (with-test-out (print-result "PASS" m nil))))
 
 (defmethod report :fail [m]
-  (println "\nFAIL in" (str (first *testing-vars*)))
-  (doseq [ctx *testing-contexts*]
-    (println "  " ctx))
-  (when (:message m)
-    (println "Message:" (:message m)))
-  (println "expected:" (pr-str (:expected m)))
-  (println "  actual:" (pr-str (:actual m)))
-  (when *report-counters*
-    (set! *report-counters* (update *report-counters* :fail inc))))
+  (inc-report-counter :fail)
+  (with-test-out (print-result "FAIL" m (pr-str (:actual m)))))
 
 (defmethod report :error [m]
-  (println "\nERROR in" (str (first *testing-vars*)))
-  (doseq [ctx *testing-contexts*]
-    (println "  " ctx))
-  (when (:message m)
-    (println "Message:" (:message m)))
-  (println "expected:" (pr-str (:expected m)))
-  (println "  actual:" (str (:actual m)))
-  (when *report-counters*
-    (set! *report-counters* (update *report-counters* :error inc))))
+  (inc-report-counter :error)
+  (with-test-out (print-result "ERROR" m (str (:actual m)))))
 
 (defmethod report :begin-test-ns [m]
-  (println "\nTesting" (ns-name (:ns m))))
+  (with-test-out (println "\nTesting" (ns-name (:ns m)))))
 
-(defmethod report :end-test-ns [_m])
+(defmethod report :end-test-ns [_])
+(defmethod report :begin-test-var [_])
+(defmethod report :end-test-var [_])
 
 (defmethod report :summary [m]
-  (println "\nRan" (:test m) "tests containing"
-           (+ (:pass m) (:fail m) (:error m)) "assertions.")
-  (println (:fail m) "failures," (:error m) "errors."))
+  (with-test-out
+    (println "\nRan" (:test m) "tests containing"
+             (+ (:pass m) (:fail m) (:error m)) "assertions.")
+    (println (:fail m) "failures," (:error m) "errors.")))
 
-;; ── Assertion macro ───────────────────────────────────────────────────────────
-;; Note: uses __is-result__ / __is-e__ instead of gensym to avoid reader issues.
+;; ── Assertions ────────────────────────────────────────────────────────────────
+
+(defn get-possibly-unbound-var
+  "The value of the var `v`, or nil when it has none."
+  [v]
+  (when (bound? v)
+    (var-get v)))
+
+(def ^:private evaluated-by-name
+  "Names of clojure.core that the evaluator handles itself. On the JVM most of
+  them are macros; here their vars hold placeholder functions."
+  '#{. alias and await binding def defmacro defn defn- defonce do fn if in-ns
+     let letfn load-file loop ns or quote recur require set! throw try var
+     with-out-str})
+
+(defn function?
+  "True if `x` is a function, or a symbol that names one. False for macros."
+  [x]
+  (if (symbol? x)
+    (let [v (resolve x)]
+      (and (var? v)
+           (fn? (get-possibly-unbound-var v))
+           (not (and (contains? evaluated-by-name (symbol (name x)))
+                     (= v (resolve (symbol "clojure.core" (name x))))))))
+    (fn? x)))
+
+(defn assert-predicate
+  "The code of an assertion on a function call. It evaluates each argument once
+  and reports the values, so that a failing `(is (= (f) :bar))` shows what `(f)`
+  returned."
+  [msg form]
+  (let [pred   (first form)
+        args   (rest form)
+        locals (map (fn [_] (gensym "arg__")) args)]
+    `(let [~@(interleave locals args)
+           result# (~pred ~@locals)]
+       (if result#
+         (do-report {:type     :pass
+                     :message  ~msg
+                     :expected '~form
+                     :actual   (list '~pred ~@locals)})
+         (do-report {:type     :fail
+                     :message  ~msg
+                     :expected '~form
+                     :actual   (list '~'not (list '~pred ~@locals))}))
+       result#)))
+
+(defn assert-any
+  "The code of an assertion on any other form."
+  [msg form]
+  `(let [value# ~form]
+     (do-report {:type     (if value# :pass :fail)
+                 :message  ~msg
+                 :expected '~form
+                 :actual   value#})
+     value#))
+
+(declare assert-expr)
+
+(defn- assertion-kind
+  "The dispatch value of `assert-expr` for `form`: the symbol at its head. A
+  qualified `p/thrown?` that has no method of its own is read as `thrown?`, the
+  form that portable suites give it."
+  [form]
+  (cond
+    (nil? form)       :always-fail
+    (not (seq? form)) :default
+    :else
+    (let [head (first form)]
+      (if (and (symbol? head)
+               (namespace head)
+               (contains? #{"thrown?" "thrown-with-msg?"} (name head))
+               (not (contains? (methods assert-expr) head)))
+        (symbol (name head))
+        head))))
+
+(defmulti assert-expr
+  "The code that `(is form msg)` expands to. A library adds its own kind of
+  assertion with a method on the symbol at the head of the form."
+  (fn [_msg form] (assertion-kind form)))
+
+(defmethod assert-expr :always-fail [msg _]
+  `(do (do-report {:type :fail :message ~msg})
+       false))
+
+(defmethod assert-expr :default [msg form]
+  (if (and (seq? form) (function? (first form)))
+    (assert-predicate msg form)
+    (assert-any msg form)))
+
+(defmethod assert-expr 'instance? [msg form]
+  (let [[_ klass object] form]
+    `(let [object# ~object
+           result# (instance? ~klass object#)]
+       (do-report {:type     (if result# :pass :fail)
+                   :message  ~msg
+                   :expected '~form
+                   :actual   object#})
+       result#)))
+
+(defn- assert-thrown
+  "The code that runs `body` and passes when it throws what `(catch klass e)`
+  handles, with a message that `re` finds unless `re` is nil. It returns the
+  exception. Any other exception is an error."
+  [msg form klass re body]
+  (let [e (gensym "e__")]
+    `(try
+       ~@body
+       (do-report {:type     :fail
+                   :message  ~msg
+                   :expected '~form
+                   :actual   "no exception thrown"})
+       false
+       (catch Throwable ~e
+         (let [type# (cond
+                       (not (-catch-matches? '~klass ~e)) :error
+                       ~(if re `(re-find ~re (str (ex-message ~e))) true) :pass
+                       :else :fail)]
+           (do-report {:type type# :message ~msg :expected '~form :actual ~e})
+           (if (= type# :pass) ~e false))))))
+
+;; Without a class in its place, `(thrown? body...)` accepts any exception.
+(defmethod assert-expr 'thrown? [msg form]
+  (let [operands (rest form)
+        klass    (first operands)]
+    (if (or (symbol? klass) (keyword? klass))
+      (assert-thrown msg form klass nil (rest operands))
+      (assert-thrown msg form :default nil operands))))
+
+(defmethod assert-expr 'thrown-with-msg? [msg form]
+  (let [[_ klass re & body] form]
+    (assert-thrown msg form klass re body)))
+
+(defmacro try-expr
+  "The body of `is`: the assertion, with any exception reported as an error."
+  [msg form]
+  `(try
+     ~(assert-expr msg form)
+     (catch Throwable e#
+       (do-report {:type :error :message ~msg :expected '~form :actual e#})
+       false)))
 
 (defmacro is
+  "Asserts that `form` is true, and returns its value. `msg` goes into the
+  report. `(is (thrown? C body...))` and `(is (thrown-with-msg? C re body...))`
+  assert that `body` throws; `assert-expr` defines the kinds of assertion."
   ([form] `(is ~form nil))
-  ([form msg]
-   (cond
-     ;; (is (thrown? C body...)) and (is (thrown-with-msg? C re body...)).
-     ;; Matched on the symbol's NAME, so an aliased call (`(is (p/thrown? …))`,
-     ;; the shape portable .cljc suites use) is recognised too. C matches what
-     ;; `(catch C e …)` would; any other exception is an :error. Without a class
-     ;; in that position, `(thrown? body...)` accepts any exception.
-     (and (seq? form)
-          (symbol? (first form))
-          (contains? #{"thrown?" "thrown-with-msg?"} (name (first form))))
-     (let [with-msg? (= "thrown-with-msg?" (name (first form)))
-           operands  (rest form)
-           classed?  (or with-msg?
-                         (symbol? (first operands))
-                         (keyword? (first operands)))
-           klass     (if classed? (first operands) :default)
-           re        (when with-msg? (second operands))
-           body      (if classed? (drop (if with-msg? 2 1) operands) operands)]
-       `(try
-          ~@body
-          (do (report {:type :fail :expected '~form :actual "no exception thrown" :message ~msg})
-              false)
-          (catch Throwable __is-e__
-            (if (-catch-matches? '~klass __is-e__)
-              (if (or ~(not with-msg?) (re-find ~re (str (ex-message __is-e__))))
-                (do (report {:type :pass :expected '~form :actual __is-e__ :message ~msg})
-                    __is-e__)
-                (do (report {:type :fail :expected '~form :actual __is-e__ :message ~msg})
-                    false))
-              (do (report {:type :error :expected '~form :actual __is-e__ :message ~msg})
-                  false)))))
-
-     ;; (is (<cmp> a b ...)) — evaluate each argument once and report the
-     ;; individual values. A failing (is (= (f) :bar)) reports its actual as
-     ;; (not (= <value-of-f> :bar)) rather than just `false`, so the user can
-     ;; see both sides of the comparison without re-running anything.
-     (and (seq? form)
-          (contains? '#{= not= == < <= > >= identical?} (first form)))
-     (let [pred  (first form)
-           args  (rest form)
-           gsyms (map (fn [_] (gensym "__is-arg__")) args)
-           binds (vec (mapcat (fn [s a] [s a]) gsyms args))]
-       `(try
-          (let ~binds
-            (if (~pred ~@gsyms)
-              (do (report {:type :pass
-                           :expected '~form
-                           :actual   (list '~pred ~@gsyms)
-                           :message  ~msg})
-                  true)
-              (do (report {:type :fail
-                           :expected '~form
-                           :actual   (list 'not (list '~pred ~@gsyms))
-                           :message  ~msg})
-                  false)))
-          (catch Exception __is-e__
-            (report {:type :error :expected '~form :actual __is-e__ :message ~msg})
-            false)))
-
-     ;; Normal boolean assertion — no structural introspection available.
-     :else
-     `(try
-        (let [__is-result__ ~form]
-          (if __is-result__
-            (do (report {:type :pass :expected '~form :actual __is-result__ :message ~msg})
-                true)
-            (do (report {:type :fail :expected '~form :actual __is-result__ :message ~msg})
-                false)))
-        (catch Exception __is-e__
-          (report {:type :error :expected '~form :actual __is-e__ :message ~msg})
-          false)))))
-
-;; ── are macro ─────────────────────────────────────────────────────────────────
+  ([form msg] `(try-expr ~msg ~form)))
 
 (defmacro are
+  "Asserts `expr` once for each group of `args`, with the names in `argv` bound
+  to the values of the group: `(are [x y] (= x y) 2 (+ 1 1) 4 (* 2 2))`."
   [argv expr & args]
-  (if (or (and (empty? args) (not (empty? argv)))
-          (and (not (empty? args)) (empty? argv)))
-    `(do)
+  (cond
+    (and (empty? argv) (empty? args))
+    nil
+
+    (or (empty? argv) (empty? args) (pos? (mod (count args) (count argv))))
+    (throw (ex-info "The number of args doesn't match are's argv."
+                    {:argv argv :args args}))
+
+    :else
     `(clojure.template/do-template ~argv (is ~expr) ~@args)))
 
-;; ── Context macro ─────────────────────────────────────────────────────────────
-
-(defmacro testing [string & body]
+(defmacro testing
+  "Runs `body` with `string` added to the context that reports show."
+  [string & body]
   `(binding [*testing-contexts* (conj *testing-contexts* ~string)]
      ~@body))
 
 ;; ── Test definition ───────────────────────────────────────────────────────────
 
-(defmacro deftest [name & body]
-  `(do
-     (def ~name (fn [] ~@body))
-     (alter-meta! (var ~name) assoc :test (fn [] ~@body))
-     (var ~name)))
+(defmacro set-test
+  "Gives the var `name` a test with `body`."
+  [name & body]
+  (when *load-tests*
+    `(alter-meta! (var ~name) assoc :test (fn [] ~@body))))
+
+(defmacro with-test
+  "Evaluates `definition`, a `def` or `defn`, and gives its var a test with
+  `body`."
+  [definition & body]
+  (if *load-tests*
+    `(let [v# ~definition]
+       (alter-meta! v# assoc :test (fn [] ~@body))
+       v#)
+    definition))
+
+(defmacro deftest
+  "Defines `name`, a function without arguments that runs `body` as a test. The
+  runner finds it by the :test metadata of the var."
+  [name & body]
+  (when *load-tests*
+    (let [sym (with-meta name nil)]
+      `(do
+         (def ~name (fn [] (test-var (var ~sym))))
+         (set-test ~sym ~@body)
+         (var ~sym)))))
+
+(defmacro deftest-
+  "Like `deftest`, with a private var."
+  [name & body]
+  (when *load-tests*
+    (let [sym (with-meta name nil)]
+      `(do
+         (deftest ~name ~@body)
+         (alter-meta! (var ~sym) assoc :private true)
+         (var ~sym)))))
+
+;; ── Fixtures ──────────────────────────────────────────────────────────────────
+
+(def ^:private fixtures
+  "{ns-name {:once [f ...] :each [f ...]}}"
+  (atom {}))
+
+(defn use-fixtures
+  "Wraps the tests of the current namespace in the functions `fs`. Each takes a
+  function without arguments and must call it. `:once` wraps the whole run of
+  the namespace and `:each` every test. A later call for the same kind replaces
+  the earlier one."
+  [kind & fs]
+  (when-not (contains? #{:once :each} kind)
+    (throw (ex-info (str "Unknown kind of fixture: " (pr-str kind))
+                    {:kind kind})))
+  (swap! fixtures update (ns-name *ns*) assoc kind (vec fs))
+  nil)
+
+(defn compose-fixtures
+  "A fixture that runs `f2` inside `f1`."
+  [f1 f2]
+  (fn [g] (f1 (fn [] (f2 g)))))
+
+(defn join-fixtures
+  "One fixture out of `fs`, the first outermost."
+  [fs]
+  (reduce compose-fixtures (fn [f] (f)) fs))
 
 ;; ── Test runner ───────────────────────────────────────────────────────────────
 
-(defn test-var [v]
-  (let [test-fn (get (meta v) :test)]
-    (when test-fn
-      (binding [*testing-vars* (conj *testing-vars* v)]
-        (try
-          (test-fn)
-          (catch Exception __tv-e__
-            (report {:type    :error
-                     :expected nil
-                     :actual  __tv-e__
-                     :message nil})))))))
+(defn test-var
+  "Runs the test of the var `v`, if it has one, without fixtures."
+  [v]
+  (when-let [test-fn (:test (meta v))]
+    (binding [*testing-vars* (conj *testing-vars* v)]
+      (do-report {:type :begin-test-var :var v})
+      (inc-report-counter :test)
+      (try
+        (test-fn)
+        (catch Throwable e
+          (do-report {:type     :error
+                      :message  "Uncaught exception, not in assertion."
+                      :expected nil
+                      :actual   e})))
+      (do-report {:type :end-test-var :var v}))))
+
+(defn- run-vars
+  "Runs the tests among `vars`, with the fixtures of the namespace `ns-sym`."
+  [ns-sym vars]
+  (let [{:keys [once each]} (get @fixtures ns-sym)
+        once-fixture (join-fixtures once)
+        each-fixture (join-fixtures each)
+        tests        (filter (fn [v] (:test (meta v))) vars)]
+    (once-fixture
+     (fn []
+       (doseq [v tests]
+         (each-fixture (fn [] (test-var v))))))))
+
+(defn test-vars
+  "Runs the tests among `vars`, each with the fixtures of its namespace."
+  [vars]
+  (doseq [[ns-name vars] (group-by (fn [v] (namespace (symbol v))) vars)]
+    (run-vars (symbol ns-name) vars)))
+
+(defn test-all-vars
+  "Runs every test of the namespace `ns`, with its fixtures."
+  [ns]
+  (run-vars (ns-name ns) (vals (ns-interns ns))))
+
+(defn- existing-ns
+  "The namespace that `ns`, a symbol or a namespace, stands for."
+  [ns]
+  (or (if (symbol? ns) (find-ns ns) ns)
+      (throw (ex-info (str "No namespace: " ns " found") {:ns ns}))))
+
+(defn- counting
+  "Calls `f` as a run of its own in the namespace `ns`, and returns the
+  counters."
+  [ns f]
+  (binding [*report-counters* (atom *initial-report-counters*)]
+    (do-report {:type :begin-test-ns :ns ns})
+    (f)
+    (do-report {:type :end-test-ns :ns ns})
+    @*report-counters*))
+
+(defn- summarize
+  "Reports the `counters` of a run and returns the summary."
+  [counters]
+  (let [summary (assoc counters :type :summary)]
+    (do-report summary)
+    summary))
+
+(defn test-ns
+  "Runs the tests of the namespace `ns` and returns the counters. If `ns` has a
+  function `test-ns-hook`, that is called and nothing else."
+  [ns]
+  (let [ns   (existing-ns ns)
+        hook (get (ns-interns ns) 'test-ns-hook)]
+    (counting ns (if hook
+                   (fn [] ((var-get hook)))
+                   (fn [] (test-all-vars ns))))))
 
 (defn run-tests
+  "Runs the tests of `namespaces`, or of the current one, and prints a summary.
+  Returns it as a map with :test, :pass, :fail and :error."
   ([] (run-tests *ns*))
-  ([ns]
-   (let [ns (if (symbol? ns) (find-ns ns) ns)]
-   (binding [*report-counters* {:test 0 :pass 0 :fail 0 :error 0}]
-     (report {:type :begin-test-ns :ns ns})
-     (let [test-vars (filter (fn [v] (get (meta v) :test))
-                             (vals (ns-publics ns)))]
-       (doseq [v test-vars]
-         (set! *report-counters* (update *report-counters* :test inc))
-         (test-var v)))
-     (report {:type :end-test-ns :ns ns})
-     (report {:type  :summary
-              :test  (:test *report-counters*)
-              :pass  (:pass *report-counters*)
-              :fail  (:fail *report-counters*)
-              :error (:error *report-counters*)})
-     *report-counters*))))
+  ([ns & namespaces]
+   (summarize (apply merge-with + (mapv test-ns (cons ns namespaces))))))
+
+(defn run-all-tests
+  "Runs the tests of all namespaces, or of those whose name matches `re`."
+  ([] (summarize (apply merge-with + (mapv test-ns (all-ns)))))
+  ([re]
+   (summarize
+    (apply merge-with +
+           *initial-report-counters*
+           (mapv test-ns
+                 (filter (fn [ns] (re-matches re (name (ns-name ns))))
+                         (all-ns)))))))
+
+(defn run-test-var
+  "Runs the test of the var `v` with its fixtures, and prints a summary."
+  [v]
+  (let [ns (existing-ns (symbol (namespace (symbol v))))]
+    (summarize (counting ns (fn [] (test-vars [v]))))))
+
+(defmacro run-test
+  "Runs the test that `test-symbol` names, with its fixtures, and prints a
+  summary."
+  [test-symbol]
+  (let [v (resolve test-symbol)]
+    (when-not (and (var? v) (:test (meta v)))
+      (throw (ex-info (str test-symbol " is not a test")
+                      {:symbol test-symbol})))
+    `(run-test-var (var ~test-symbol))))
+
+(defn successful?
+  "True if the `summary` of a run has no failure and no error."
+  [summary]
+  (and (zero? (:fail summary 0))
+       (zero? (:error summary 0))))
