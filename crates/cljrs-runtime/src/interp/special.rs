@@ -9,7 +9,7 @@ use crate::builtins::form::{
 };
 use crate::env::env::{Env, RequireRefer, RequireSpec, UseFilter};
 use crate::env::error::{EvalError, EvalResult};
-use crate::env::loader::load_ns;
+use crate::env::loader::{load_ns, reload_ns};
 use crate::interp::destructure::bind_pattern;
 use crate::interp::eval::{eval_body, eval_unscoped as eval, is_special_form};
 use cljrs_gc::GcPtr;
@@ -1531,12 +1531,36 @@ fn eval_or(args: &[Form], env: &mut Env) -> EvalResult {
 // ── require ───────────────────────────────────────────────────────────────────
 
 fn eval_require(args: &[Form], env: &mut Env) -> EvalResult {
+    let mut specs = Vec::with_capacity(args.len());
+    let mut reload = false;
     for arg in args {
-        let val = eval(arg, env)?;
-        let spec = parse_require_spec_val(val).map_err(EvalError::Runtime)?;
-        load_ns(env.globals.clone(), &spec, &env.current_ns)?;
+        match eval(arg, env)? {
+            Value::Keyword(k) => reload |= require_flag(&k.get().name)?,
+            val => specs.push(parse_require_spec_val(val).map_err(EvalError::Runtime)?),
+        }
     }
+    load_required(&specs, reload, env, &env.current_ns)?;
     Ok(Value::Nil)
+}
+
+/// Whether a flag among the arguments of `require` asks to load every lib of
+/// the call again. A flag applies to the whole call, wherever it stands.
+fn require_flag(flag: &str) -> EvalResult<bool> {
+    match flag {
+        "reload" => Ok(true),
+        "verbose" => Ok(false),
+        _ => Err(EvalError::Runtime(format!(
+            "require: unsupported option :{flag}"
+        ))),
+    }
+}
+
+fn load_required(specs: &[RequireSpec], reload: bool, env: &Env, ns: &str) -> EvalResult<()> {
+    let load = if reload { reload_ns } else { load_ns };
+    for spec in specs {
+        load(env.globals.clone(), spec, ns)?;
+    }
+    Ok(())
 }
 
 /// Parse a `RequireSpec` from an already-evaluated `Value`.
@@ -2005,11 +2029,16 @@ fn eval_ns(args: &[Form], env: &mut Env) -> EvalResult {
                 Some(FormKind::Keyword(k)) if k == "require" => {
                     // Expand reader conditionals among require specs
                     let expanded = expand_reader_conds(&items[1..]);
-                    for spec_form in &expanded {
-                        let spec =
-                            parse_require_spec_form(spec_form).map_err(EvalError::Runtime)?;
-                        load_ns(env.globals.clone(), &spec, &name)?;
+                    let mut specs = Vec::with_capacity(expanded.len());
+                    let mut reload = false;
+                    for form in &expanded {
+                        match &form.kind {
+                            FormKind::Keyword(k) => reload |= require_flag(k)?,
+                            _ => specs
+                                .push(parse_require_spec_form(form).map_err(EvalError::Runtime)?),
+                        }
                     }
+                    load_required(&specs, reload, env, &name)?;
                 }
                 Some(FormKind::Keyword(k)) if k == "use" => {
                     for spec_form in &expand_reader_conds(&items[1..]) {
@@ -2492,9 +2521,30 @@ fn eval_binding(args: &[Form], env: &mut Env) -> EvalResult {
         frame.insert(crate::env::dynamics::var_key_of(&var_ptr), val);
     }
 
-    let _guard = crate::env::dynamics::push_frame(frame);
-    eval_body(&args[1..], env)
-    // _guard drops here → pop_frame()
+    let outer_ns = ns_outside_binding(frame.keys(), env);
+    let guard = crate::env::dynamics::push_frame(frame);
+    let result = eval_body(&args[1..], env);
+    drop(guard);
+    if let Some(ns) = outer_ns {
+        env.current_ns = ns;
+    }
+    result
+}
+
+/// The namespace that `env` has to go back to after a `binding` of the vars
+/// `bound`. An `(ns ...)` form in the body moves `env` and sets `*ns*`; when
+/// `*ns*` is one of the bound vars, both changes end with the `binding`.
+///
+/// Public so the async evaluator can share it.
+pub fn ns_outside_binding<'a>(
+    mut bound: impl Iterator<Item = &'a crate::env::dynamics::VarKey>,
+    env: &Env,
+) -> Option<Arc<str>> {
+    let star_ns = env.globals.lookup_var("clojure.core", "*ns*")?;
+    let key = crate::env::dynamics::var_key_of(&star_ns);
+    bound
+        .any(|bound| *bound == key)
+        .then(|| env.current_ns.clone())
 }
 
 // ── deftype / defrecord shared construction ─────────────────────────────────────
@@ -2680,12 +2730,13 @@ fn register_impls_for_tag(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/// Update the root binding of `*ns*` in `clojure.core` to the current namespace.
+/// Set `*ns*` in `clojure.core` to the current namespace: its innermost
+/// `binding` if there is one, else its root.
 /// Called whenever `env.current_ns` changes (ns, in-ns, standard_env setup).
 pub fn sync_star_ns(env: &mut Env) {
     if let Some(star_ns_var) = env.globals.lookup_var("clojure.core", "*ns*") {
         let ns_ptr = env.globals.get_or_create_ns(&env.current_ns);
-        star_ns_var.get().bind(Value::Namespace(ns_ptr));
+        crate::env::dynamics::set_var(&star_ns_var, Value::Namespace(ns_ptr));
     }
 }
 

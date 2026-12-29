@@ -164,6 +164,14 @@ pub fn set_thread_local(var: &GcPtr<Var>, val: Value) -> bool {
     })
 }
 
+/// Give `var` the value `val`: in the innermost thread-local binding if there
+/// is one, else in the root.
+pub fn set_var(var: &GcPtr<Var>, val: Value) {
+    if !set_thread_local(var, val.clone()) {
+        var.get().bind(val);
+    }
+}
+
 // ── Binding conveyance ────────────────────────────────────────────────────────
 
 /// Snapshot the current thread's entire binding stack (for conveyance into a

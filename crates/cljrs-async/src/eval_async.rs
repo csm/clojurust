@@ -637,8 +637,9 @@ async fn eval_binding_async(args: &[Form], env: &mut Env) -> EvalResult {
 
     // `vals` is not resized from here on, so its storage is stable while rooted.
     let _vals_root = cljrs_runtime::env::gc_roots::root_values(&vals);
+    let outer_ns = cljrs_runtime::interp::special::ns_outside_binding(keys.iter(), env);
     let mut state = (keys, vals, None::<dynamics::BindingGuard>);
-    poll_scoped(
+    let result = poll_scoped(
         Box::pin(eval_body_async(&args[1..], env)),
         &mut state,
         |(keys, vals, guard)| {
@@ -658,7 +659,11 @@ async fn eval_binding_async(args: &[Form], env: &mut Env) -> EvalResult {
             }
         },
     )
-    .await
+    .await;
+    if let Some(ns) = outer_ns {
+        env.current_ns = ns;
+    }
+    result
 }
 
 /// `(with-out-str body…)` with a yielding body. The capture buffer is

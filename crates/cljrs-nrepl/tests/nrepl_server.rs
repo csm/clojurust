@@ -243,6 +243,12 @@ fn client_scenario(port: u16) {
     let resp = eval(&mut c, &session_b, "(+ 1 1)");
     assert_eq!(field(&resp, "ns"), Some("user"));
 
+    // `*ns*` is the namespace of the session that asks.
+    let resp = eval(&mut c, &session_b, "(ns-name *ns*)");
+    assert_eq!(field(&resp, "value"), Some("user"));
+    let resp = eval(&mut c, &session_a, "(ns-name *ns*)");
+    assert_eq!(field(&resp, "value"), Some("foo.bar"));
+
     // Multiple forms in one message stream multiple values; *1 updates
     // between forms of the same message.
     let resp = eval(&mut c, &session_b, "(* 2 3) (inc *1)");
