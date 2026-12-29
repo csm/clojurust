@@ -10,7 +10,7 @@ use crate::env::error::EvalResult;
 use crate::mode::{ExecutionMode, TierState};
 use cljrs_gc::{GcConfig, GcPtr};
 use cljrs_reader::Form;
-use cljrs_value::{CljxFn, Keyword, Namespace, ReferClojureFilter, Value, Var};
+use cljrs_value::{CljxFn, Keyword, MapValue, Namespace, ReferClojureFilter, Symbol, Value, Var};
 // ── RequireSpec / RequireRefer ─────────────────────────────────────────────────
 
 /// How symbols should be referred into the requiring namespace.
@@ -435,21 +435,49 @@ impl GlobalEnv {
 
     /// Intern `name` with `val` in the given namespace, returning the Var.
     pub fn intern(&self, ns_name: &str, name: Arc<str>, val: Value) -> GcPtr<Var> {
+        let var = self.declare(ns_name, name);
+        var.get().bind(val);
+        var
+    }
+
+    /// The Var `name` of the given namespace, created unbound when there is
+    /// none.
+    pub fn declare(&self, ns_name: &str, name: Arc<str>) -> GcPtr<Var> {
         let ns = self.get_or_create_ns(ns_name);
         let mut interns = ns.get().interns.lock().unwrap();
-        if let Some(var) = interns.get(&name) {
-            // Update existing var.
-            var.get().bind(val);
-            return var.clone();
-        }
-        let var = {
+        let var = interns.entry(name).or_insert_with_key(|name| {
             #[cfg(feature = "no-gc")]
             let _static = cljrs_gc::alloc_ctx::StaticCtxGuard::new();
             GcPtr::new(Var::new(ns_name, name.as_ref()))
+        });
+        var.clone()
+    }
+
+    /// The metadata of `var`: what was set, else its `:ns` and `:name`.
+    pub fn var_meta(&self, var: &Var) -> Value {
+        var.get_meta()
+            .unwrap_or_else(|| self.with_var_identity(var, MapValue::empty()))
+    }
+
+    /// Set the metadata that a definition gives to `var`. As on the JVM, the
+    /// `:ns` and `:name` of the var win over those keys in `meta`.
+    pub fn define_var_meta(&self, var: &Var, meta: Value) {
+        let meta = match meta {
+            Value::Map(meta) => meta,
+            _ => MapValue::empty(),
         };
-        var.get().bind(val);
-        interns.insert(name, var.clone());
-        var
+        var.set_meta(self.with_var_identity(var, meta));
+    }
+
+    fn with_var_identity(&self, var: &Var, meta: MapValue) -> Value {
+        let key = |name| Value::keyword(Keyword::simple(name));
+        let name = Value::symbol(Symbol::simple(var.name.clone()));
+        let meta = meta.assoc(key("name"), name);
+        let ns = self.namespaces.read().unwrap().get(&var.namespace).cloned();
+        Value::Map(match ns {
+            Some(ns) => meta.assoc(key("ns"), Value::Namespace(ns)),
+            None => meta,
+        })
     }
 
     /// Look up a Var in the named namespace (interns only).

@@ -949,7 +949,7 @@ fn const_to_value(c: &Const) -> EvalResult {
         Const::Ratio(s) => return crate::builtins::parse_ratio(s),
         Const::BigDecimal(s) => return crate::builtins::parse_bigdecimal(s),
         Const::Keyword(k) => Value::Keyword(GcPtr::new(cljrs_value::keyword::Keyword::parse(k))),
-        Const::Symbol(s) => Value::symbol(cljrs_value::Symbol::simple(s.clone())),
+        Const::Symbol(s) => Value::symbol(cljrs_value::Symbol::parse(s)),
         Const::Char(c) => Value::Char(*c),
     })
 }
@@ -1312,7 +1312,6 @@ fn dispatch_sentinel_by_name(
             crate::interp::apply::make_delay_from_fn(&f, globals.clone(), ns.clone())
         }
         "alter-var-root" => crate::interp::apply::eval_alter_var_root(args, env),
-        "vary-meta" => crate::interp::apply::eval_vary_meta(args, env),
         "eval" => crate::interp::apply::eval_eval(args, env),
         "with-bindings*" => crate::interp::apply::eval_with_bindings_star(args, env),
         "send" | "send-off" => crate::interp::apply::eval_send_to_agent(args, env),
@@ -1332,7 +1331,6 @@ fn is_sentinel(name: &str) -> bool {
             | "vswap!"
             | "make-delay"
             | "alter-var-root"
-            | "vary-meta"
             | "eval"
             | "with-bindings*"
             | "send"

@@ -8,6 +8,7 @@ use crate::builtins::bitops::{
     builtin_bit_and_not, builtin_bit_clear, builtin_bit_flip, builtin_bit_set, builtin_bit_test,
 };
 use crate::builtins::chunk;
+use crate::builtins::namespaces;
 use crate::builtins::new::{builtin_exception_dot, builtin_new};
 use crate::builtins::regex::{
     builtin_re_find, builtin_re_groups, builtin_re_matcher, builtin_re_matches, builtin_re_pattern,
@@ -1494,7 +1495,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("compare-and-set!", Arity::Fixed(3), builtin_compare_and_set),
         ("volatile!", Arity::Fixed(1), builtin_volatile),
         ("vreset!", Arity::Fixed(2), builtin_vreset),
-        ("vswap!", Arity::Variadic { min: 2 }, builtin_vswap_sentinel),
+        ("vswap!", Arity::Variadic { min: 2 }, builtin_vswap),
         ("volatile?", Arity::Fixed(1), builtin_volatile_q),
         ("force", Arity::Fixed(1), builtin_force),
         ("realized?", Arity::Fixed(1), builtin_realized_q),
@@ -1645,11 +1646,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         // Binding capture
         ("bound-fn*", Arity::Fixed(1), builtin_bound_fn_star),
         // Misc
-        (
-            "intern",
-            Arity::Variadic { min: 2 },
-            builtin_intern_sentinel,
-        ),
+        ("intern", Arity::Variadic { min: 2 }, namespaces::intern),
         ("not-empty", Arity::Fixed(1), builtin_not_empty),
         ("take-nth", Arity::Fixed(2), builtin_take_nth),
         ("num", Arity::Fixed(1), builtin_num),
@@ -1746,43 +1743,39 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         (
             "alter-var-root",
             Arity::Variadic { min: 2 },
-            builtin_alter_var_root_sentinel,
+            builtin_alter_var_root,
         ),
         ("bound?", Arity::Fixed(1), builtin_bound_q),
         ("thread-bound?", Arity::Fixed(1), builtin_thread_bound_q),
         ("meta", Arity::Fixed(1), builtin_meta),
         ("doc-data", Arity::Fixed(1), builtin_doc_data),
         ("with-meta", Arity::Fixed(2), builtin_with_meta),
+        ("reset-meta!", Arity::Fixed(2), builtin_reset_meta_bang),
         (
-            "vary-meta",
+            "alter-meta!",
             Arity::Variadic { min: 2 },
-            builtin_vary_meta_sentinel,
+            builtin_alter_meta_bang,
         ),
         (
             "with-bindings*",
             Arity::Variadic { min: 2 },
-            builtin_with_bindings_star_sentinel,
+            builtin_with_bindings_star,
         ),
         // Namespace reflection
         ("namespace?", Arity::Fixed(1), builtin_namespace_q),
         ("ns-name", Arity::Fixed(1), builtin_ns_name),
-        ("ns-interns", Arity::Fixed(1), builtin_ns_interns_sentinel),
-        ("ns-publics", Arity::Fixed(1), builtin_ns_publics_sentinel), // alias: no private yet
-        ("ns-refers", Arity::Fixed(1), builtin_ns_refers_sentinel),
-        ("ns-map", Arity::Fixed(1), builtin_ns_map_sentinel),
-        ("find-ns", Arity::Fixed(1), builtin_find_ns_sentinel),
-        ("all-ns", Arity::Fixed(0), builtin_all_ns_sentinel),
-        ("create-ns", Arity::Fixed(1), builtin_create_ns_sentinel),
-        ("ns-aliases", Arity::Fixed(1), builtin_ns_aliases_sentinel),
-        ("remove-ns", Arity::Fixed(1), builtin_remove_ns_sentinel),
-        ("the-ns", Arity::Fixed(1), builtin_find_ns_sentinel), // same behaviour as find-ns for now
-        (
-            "alter-meta!",
-            Arity::Variadic { min: 2 },
-            builtin_alter_meta_bang_sentinel,
-        ),
-        ("ns-resolve", Arity::Fixed(2), builtin_ns_resolve_sentinel),
-        ("resolve", Arity::Fixed(1), builtin_resolve_sentinel),
+        ("ns-interns", Arity::Fixed(1), namespaces::ns_interns),
+        ("ns-publics", Arity::Fixed(1), namespaces::ns_interns), // alias: no private yet
+        ("ns-refers", Arity::Fixed(1), namespaces::ns_refers),
+        ("ns-map", Arity::Fixed(1), namespaces::ns_map),
+        ("find-ns", Arity::Fixed(1), namespaces::find_ns),
+        ("all-ns", Arity::Fixed(0), namespaces::all_ns),
+        ("create-ns", Arity::Fixed(1), namespaces::create_ns),
+        ("ns-aliases", Arity::Fixed(1), namespaces::ns_aliases),
+        ("remove-ns", Arity::Fixed(1), namespaces::remove_ns),
+        ("the-ns", Arity::Fixed(1), namespaces::find_ns), // same behaviour as find-ns for now
+        ("ns-resolve", Arity::Fixed(2), namespaces::ns_resolve),
+        ("resolve", Arity::Fixed(1), namespaces::resolve),
         // uuids
         ("uuid?", Arity::Fixed(1), builtin_uuid_q),
         ("parse-uuid", Arity::Fixed(1), builtin_parse_uuid),
@@ -1855,8 +1848,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ),
         ("System/nanoTime", Arity::Fixed(0), builtin_system_nano_time),
         ("Thread/sleep", Arity::Fixed(1), builtin_sleep),
-        // eval — intercepted where the environment is available
-        ("eval", Arity::Fixed(1), builtin_eval_sentinel),
+        ("eval", Arity::Fixed(1), builtin_eval),
     ];
 
     let docs = [BUILTIN_DOCS, EXPERIMENTAL_DOCS].concat();
@@ -1906,10 +1898,11 @@ fn intern_natives(
         let name = nf.name.clone();
         let var = globals.intern(ns, name.clone(), Value::NativeFunction(GcPtr::new(nf)));
         if let Some(doc) = docs.get(&*name) {
-            var.get().set_meta(Value::Map(MapValue::empty().assoc(
+            let meta = MapValue::empty().assoc(
                 Value::keyword(Keyword::parse("doc")),
                 Value::string((*doc).to_string()),
-            )));
+            );
+            globals.define_var_meta(var.get(), Value::Map(meta));
         }
     }
 }
@@ -7622,21 +7615,17 @@ fn builtin_make_hierarchy(_args: &[Value]) -> ValueResult<Value> {
 
 // ── bound-fn* ────────────────────────────────────────────────────────────────
 
+/// `(bound-fn* f)` — a function that calls `f` with the bindings in effect now.
 fn builtin_bound_fn_star(args: &[Value]) -> ValueResult<Value> {
-    // bound-fn* wraps a fn so that when called, the current thread bindings
-    // are installed. For now, just return the fn as-is (bindings are already
-    // conveyed in most contexts).
-    Ok(args[0].clone())
-}
-
-// ── intern ───────────────────────────────────────────────────────────────────
-
-// intern is intercepted in eval_call for real usage; this sentinel exists
-// so that (resolve 'intern) finds the var.
-fn builtin_intern_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::Other(
-        "intern must be invoked through the evaluator".into(),
-    ))
+    // One flat frame; an inner binding of a var replaces an outer one.
+    let captured_bindings = crate::env::dynamics::capture_current()
+        .into_iter()
+        .flatten()
+        .collect();
+    Ok(Value::BoundFn(GcPtr::new(cljrs_value::BoundFn {
+        wrapped: args[0].clone(),
+        captured_bindings,
+    })))
 }
 
 // ── not-empty ────────────────────────────────────────────────────────────────
@@ -8480,10 +8469,9 @@ fn builtin_vreset(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-fn builtin_vswap_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::Other(
-        "vswap! must be invoked through the evaluator".into(),
-    ))
+/// `(vswap! vol f & args)` — set `vol` to `(f value args…)`.
+fn builtin_vswap(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, crate::interp::apply::eval_vswap_bang)
 }
 
 fn builtin_volatile_q(args: &[Value]) -> ValueResult<Value> {
@@ -8997,12 +8985,9 @@ fn builtin_var_set_bang(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-/// Sentinel — `alter-var-root` is intercepted in `eval_call` because it needs env.
-fn builtin_alter_var_root_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "alter-var-root sentinel should not be called directly".to_string(),
-    })
+/// `(alter-var-root var f & args)` — set the root of `var` to `(f root args…)`.
+fn builtin_alter_var_root(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, crate::interp::apply::eval_alter_var_root)
 }
 
 /// `(bound? v)` — true if var has any binding (thread-local or root).
@@ -9021,10 +9006,13 @@ fn builtin_thread_bound_q(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
-/// `(meta x)` — return the metadata map of a var, or nil.
+/// `(meta x)` — return the metadata map of a value, or nil.
 fn builtin_meta(args: &[Value]) -> ValueResult<Value> {
     match &args[0] {
-        Value::Var(vp) => Ok(vp.get().get_meta().unwrap_or(Value::Nil)),
+        Value::Var(vp) => Ok(match crate::env::callback::capture_eval_context() {
+            Some((globals, _)) => globals.var_meta(vp.get()),
+            None => vp.get().get_meta().unwrap_or(Value::Nil),
+        }),
         Value::Atom(a) => Ok(a.get().get_meta().unwrap_or(Value::Nil)),
         Value::Namespace(ns) => Ok(ns.get().get_meta().unwrap_or(Value::Nil)),
         Value::WithMeta(_, meta) => Ok(meta.as_ref().clone()),
@@ -9142,6 +9130,32 @@ fn builtin_with_meta(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
+/// `(reset-meta! ref m)` — replace the metadata of a var, atom or namespace.
+fn builtin_reset_meta_bang(args: &[Value]) -> ValueResult<Value> {
+    let meta = args[1].clone();
+    match &args[0] {
+        Value::Var(vp) => vp.get().set_meta(meta.clone()),
+        Value::Atom(a) => a.get().set_meta(Some(meta.clone())),
+        Value::Namespace(ns) => ns.get().set_meta(meta.clone()),
+        other => {
+            return Err(ValueError::WrongType {
+                expected: "var, atom, or namespace",
+                got: other.type_name().to_string(),
+            });
+        }
+    }
+    Ok(meta)
+}
+
+/// `(alter-meta! ref f & args)` — replace the metadata of `ref` with
+/// `(apply f (meta ref) args)`.
+fn builtin_alter_meta_bang(args: &[Value]) -> ValueResult<Value> {
+    let mut call_args = vec![builtin_meta(&args[..1])?];
+    call_args.extend_from_slice(&args[2..]);
+    let meta = crate::env::callback::invoke(&args[1], call_args)?;
+    builtin_reset_meta_bang(&[args[0].clone(), meta])
+}
+
 // ── futures ──────────────────────────────────────────────────────────────────
 
 /// `(future-call thunk)` — run a zero-arg fn as a task, returning a future.
@@ -9205,28 +9219,29 @@ fn builtin_future_cancel(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(as_future(args)?.get().cancel()))
 }
 
-/// Sentinel — `eval` is intercepted in `eval_call` because it needs env.
-fn builtin_eval_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "eval sentinel should not be called directly".to_string(),
+/// Run an evaluator operation for a builtin that is called as a function value.
+/// In call position the evaluators reach the operation without this detour.
+fn in_evaluator(
+    args: &[Value],
+    operation: fn(Vec<Value>, &mut crate::env::env::Env) -> crate::env::error::EvalResult,
+) -> ValueResult<Value> {
+    use crate::env::callback::{eval_error_to_value_error, with_eval_context};
+    with_eval_context(|env| operation(args.to_vec(), env)).map_err(eval_error_to_value_error)
+}
+
+/// `(eval form)` — evaluate a form value in the current namespace.
+fn builtin_eval(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, |args, env| {
+        // The caller can be a function of another namespace, such as `mapv`.
+        let ns = namespaces::current_ns_name(&env.globals, &env.current_ns);
+        env.current_ns = ns;
+        crate::interp::apply::eval_eval(args, env)
     })
 }
 
-/// Sentinel — `vary-meta` is intercepted in `eval_call` because it needs env.
-fn builtin_vary_meta_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "vary-meta sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `with-bindings*` is intercepted in `eval_call` (needs env).
-fn builtin_with_bindings_star_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "with-bindings* sentinel should not be called directly".to_string(),
-    })
+/// `(with-bindings* bindings f)` — call `f` with the vars in `bindings` bound.
+fn builtin_with_bindings_star(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, crate::interp::apply::eval_with_bindings_star)
 }
 
 // ── Namespace reflection ──────────────────────────────────────────────────────
@@ -9251,159 +9266,6 @@ fn builtin_ns_name(args: &[Value]) -> ValueResult<Value> {
     let ns = ns_from_arg(&args[0])?;
     let name = ns.get().name.clone();
     Ok(Value::symbol(Symbol::simple(name)))
-}
-
-/// `(ns-interns ns)` — map of unqualified Symbol → Var for all interned vars.
-///
-/// Public so `crate::interp::apply` can call it after resolving a namespace
-/// name/symbol to an actual `Namespace` (see `the-ns` semantics there);
-/// intercepted via a sentinel in the builtin dispatch table below.
-pub fn builtin_ns_interns(args: &[Value]) -> ValueResult<Value> {
-    let ns = ns_from_arg(&args[0])?;
-    let interns = ns.get().interns.lock().unwrap();
-    let mut m = MapValue::empty();
-    for (name, var) in interns.iter() {
-        let sym = Value::symbol(Symbol::simple(name.clone()));
-        m = m.assoc(sym, Value::Var(var.clone()));
-    }
-    Ok(Value::Map(m))
-}
-
-/// `(ns-refers ns)` — map of Symbol → Var for all referred vars.
-///
-/// Public for the same reason as [`builtin_ns_interns`].
-pub fn builtin_ns_refers(args: &[Value]) -> ValueResult<Value> {
-    let ns = ns_from_arg(&args[0])?;
-    let refers = ns.get().refers.lock().unwrap();
-    let mut m = MapValue::empty();
-    for (name, var) in refers.iter() {
-        let sym = Value::symbol(Symbol::simple(name.clone()));
-        m = m.assoc(sym, Value::Var(var.clone()));
-    }
-    Ok(Value::Map(m))
-}
-
-/// `(ns-map ns)` — map of Symbol → Var for all visible names (interns + refers).
-/// Interns take priority over refers on name collision.
-///
-/// Public for the same reason as [`builtin_ns_interns`].
-pub fn builtin_ns_map(args: &[Value]) -> ValueResult<Value> {
-    let ns = ns_from_arg(&args[0])?;
-    let mut m = MapValue::empty();
-    // refers first (lower priority)
-    {
-        let refers = ns.get().refers.lock().unwrap();
-        for (name, var) in refers.iter() {
-            let sym = Value::symbol(Symbol::simple(name.clone()));
-            m = m.assoc(sym, Value::Var(var.clone()));
-        }
-    }
-    // interns override
-    {
-        let interns = ns.get().interns.lock().unwrap();
-        for (name, var) in interns.iter() {
-            let sym = Value::symbol(Symbol::simple(name.clone()));
-            m = m.assoc(sym, Value::Var(var.clone()));
-        }
-    }
-    Ok(Value::Map(m))
-}
-
-/// Sentinel — `ns-interns` accepts a namespace, symbol, or string (like
-/// `the-ns`) and needs GlobalEnv to resolve names; intercepted in `eval_call`.
-fn builtin_ns_interns_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "ns-interns sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `ns-publics` needs GlobalEnv; intercepted in `eval_call`.
-fn builtin_ns_publics_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "ns-publics sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `ns-refers` needs GlobalEnv; intercepted in `eval_call`.
-fn builtin_ns_refers_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "ns-refers sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `ns-map` needs GlobalEnv; intercepted in `eval_call`.
-fn builtin_ns_map_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "ns-map sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `find-ns` / `the-ns` need GlobalEnv; intercepted in `eval_call`.
-fn builtin_find_ns_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "find-ns sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `all-ns` needs GlobalEnv; intercepted in `eval_call`.
-fn builtin_all_ns_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "all-ns sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `create-ns` needs GlobalEnv; intercepted in `eval_call`.
-fn builtin_create_ns_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "create-ns sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `ns-aliases` needs GlobalEnv (to look up target ns); intercepted in `eval_call`.
-fn builtin_ns_aliases_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "ns-aliases sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `remove-ns` needs GlobalEnv; intercepted in `eval_call`.
-fn builtin_remove_ns_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "remove-ns sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `alter-meta!` needs apply_value; intercepted in `eval_call`.
-fn builtin_alter_meta_bang_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "alter-meta! sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `ns-resolve` needs GlobalEnv; intercepted in `eval_call`.
-fn builtin_ns_resolve_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "ns-resolve sentinel should not be called directly".to_string(),
-    })
-}
-
-/// Sentinel — `resolve` needs GlobalEnv + current ns; intercepted in `eval_call`.
-fn builtin_resolve_sentinel(_args: &[Value]) -> ValueResult<Value> {
-    Err(ValueError::WrongType {
-        expected: "intercepted",
-        got: "resolve sentinel should not be called directly".to_string(),
-    })
 }
 
 /// Run a zero-argument callback while this computation owns an object monitor.

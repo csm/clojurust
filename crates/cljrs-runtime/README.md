@@ -80,6 +80,9 @@ src/
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
     new.rs              — (new Type ...) construction dispatch
+    namespaces.rs       — find-ns, ns-publics, resolve, intern and the other
+                          namespace functions, as ordinary natives that take the
+                          namespace table from the eval context of the call
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins
@@ -175,8 +178,14 @@ tests/
   sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
                                      incomparable keys error on build and update,
                                      the old collection survives (issue #514)
+  quoted_symbol_tiers.rs           — a quoted qualified symbol is the same value in
+                                     the tree walker and in IR
+  environment_builtins.rs          — builtins that need the environment, called
+                                     directly, as function values and from IR
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
+  def_var_first.rs                 — the value of a `def` can name its var; `declare`
+                                     keeps an earlier definition
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
   defrecord_method_fields.rs       — defrecord fields in scope in an inline
                                      protocol method body; params shadow them
@@ -209,6 +218,10 @@ tests/
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
   core_557.rs                     — core semantics regression tests
+  var_name_and_ns.rs              — every definition gives its var `:name` and `:ns`
+  var_metadata.rs                 — metadata on the name of a definition and
+                                     `vary-meta`, in the tree-walker and the IR
+                                     tier (own binary — forced eager lowering)
   auto_resolution_properties.rs   — tree-walker behavior
   gas_meter_ir.rs, versioned_ir.rs, partition_ir.rs, destructure_lowering.rs,
   osr_transfer.rs, region_phi_uaf.rs — tiered behavior
@@ -993,7 +1006,12 @@ pub fn attach_meta(value: Value, annotation: Value) -> Value;
 
 `interp::special::compile_meta_form(meta: &Form, env: &mut Env) ->
 EvalResult<Value>` is the evaluated-position wrapper over
-`expand_meta_annotation`; `def` uses it for a `^meta` on the name.
+`expand_meta_annotation`.
+
+`eval_name_meta` in the same module evaluates a `^meta` on the name of a `def`,
+`defn`, `defmacro`, `defprotocol` and the like. It differs in one point: metadata
+that a macro put on the name is evaluated too, except `:tag`, because the JVM
+does so and `clojure.test.check/defspec` attaches its test that way.
 
 Metadata is *transparent* to type dispatch and to every `clojure.core`
 predicate: `type_tag_of` and `type_tag_matches` both unwrap (they must agree, or
@@ -1069,12 +1087,14 @@ argument, and it can change under it between retries.
 
 ### `eval`
 
-`eval` is registered as a sentinel and intercepted where the environment is
-available (`interp::apply::eval_call`, and by name in the IR interpreter and
-the async tree-walker). It converts the form *value* back into a `Form`
+`eval` converts the form *value* back into a `Form`
 (`interp::macros::value_to_form`) and evaluates it in a fresh top-level
 environment of the current namespace, so it sees vars but not the caller's
-locals.
+locals. A direct call is intercepted where the environment is available
+(`interp::apply::eval_call`, and by name in the IR interpreter and the async
+tree-walker), which keeps the kind of an error. As a function value `eval`
+reaches the same code through the eval context, and so do `alter-var-root`,
+`vswap!` and `with-bindings*`.
 
 ### Futures on an isolate
 
@@ -1221,8 +1241,15 @@ resulting Var's metadata, merged with any reader/attr-map metadata via
 `merge_meta`.  `defn`/`defmacro` additionally derive `{:arglists (...)}` from
 the evaluated `CljxFn`'s parsed arities (`arglists_meta`, in `special.rs`);
 for `defmacro` the implicit `&form`/`&env` params are elided from the shown
-signature.  This is what `clojure.core/doc` and `doc-data` (in the `builtins`
+signature.  `definition_meta` merges the parts in the JVM's order: the attr-map
+wins over the docstring, both win over the derived `:arglists`, and all of them
+win over the metadata on the name.  This is what `clojure.core/doc` and `doc-data` (in the `builtins`
 module) read back, and what `cljrs-nrepl`'s `op_lookup` surfaces to editors.
+
+The metadata of a var names the var. `GlobalEnv::define_var_meta` stores what a
+definition gives, with the `:name` and `:ns` of the var added, and `meta` on a
+var without stored metadata returns those two keys (`GlobalEnv::var_meta`).
+`reset-meta!` and `alter-meta!` replace the whole map, as on the JVM.
 
 ### Recognising `:async`
 
@@ -1275,7 +1302,6 @@ Each handler evaluates its key expressions under the correct allocation context:
 | `handle_vswap` | function return value |
 | `handle_agent_call` | initial value |
 | `handle_alter_var_root` | function return value |
-| `handle_intern` | value expression (3-arg form) |
 
 ### Parameter binding: `bind_fn_params` vs `bind_fn_params_positional`
 
@@ -1329,7 +1355,6 @@ implement sentinel operations without hitting the stub errors registered in
 | `eval_vswap_bang(args, env)` | `vswap!` — apply f to volatile value, store result |
 | `make_delay_from_fn(f, globals, ns)` | `make-delay` — wrap zero-arg fn in a `Delay` |
 | `eval_alter_var_root(args, env)` | `alter-var-root` — apply f to var root, store result |
-| `eval_vary_meta(args, env)` | `vary-meta` — apply f to obj metadata |
 | `eval_eval(args, env)` | `eval` — convert a form value back to a `Form` and evaluate it at top level of the current namespace (vars visible, caller's locals not) |
 | `eval_with_bindings_star(args, env)` | `with-bindings*` — push binding frame, call f |
 | `eval_send_to_agent(args, env)` | `send` / `send-off` — dispatch action to agent |
@@ -1370,7 +1395,7 @@ form's non-evaluating parts:
 | item | used for |
 |---|---|
 | `parse_try_args`, `CatchClause`, `catch_type_matches`, `eval_error_to_value` | `try` |
-| `DefTarget`, `parse_def(args, env) -> EvalResult<DefTarget>`, `intern_def(target, val, env)` | `def`: name, merged `^meta`/docstring and value form, then interning an evaluated value |
+| `DefTarget`, `parse_def(args, env) -> EvalResult<DefTarget>`, `intern_def(target, val, env)` | `def`: name, merged `^meta`/docstring and value form, then interning an evaluated value. `parse_def` creates the var unbound, so that the value can name it; `intern_def` keeps the value of a bound var when the form has none |
 | `defonce_existing(name, env) -> Option<Value>` | `defonce`: the already-bound var it leaves untouched |
 | `throw_value(val) -> EvalError` | `throw`: wraps a non-error value in an `ExceptionInfo` |
 | `set_bang_symbol(sym, val, env)`, `set_bang_field_target(form) -> Option<(&str, &Form)>`, `set_type_instance_field(inst, field, val)`, `set_bang_target_error()` | `set!` on a symbol, on `(.-field inst)`, and the error for any other target |
@@ -1908,10 +1933,10 @@ unwind with the interpreter frame.
 
 ### Special-form coverage in the IR interpreter
 
-Several `clojure.core` entries are sentinel stubs that error unconditionally
-when called through the normal function-call path — the real logic lives in
-`eval_call`'s special-form dispatch.  `ir_interp.rs` handles all of them
-without going through the stubs:
+The real logic of several `clojure.core` entries lives in `eval_call`'s
+special-form dispatch; some of their registered functions are sentinel stubs
+that error when called through the normal function-call path.  `ir_interp.rs`
+handles all of them without that path:
 
 | Operation | How handled in IR |
 |---|---|
@@ -1922,7 +1947,6 @@ without going through the stubs:
 | `vswap!` | `dispatch_sentinel_by_name` → `eval_vswap_bang` |
 | `make-delay` | `dispatch_sentinel_by_name` → `make_delay_from_fn` |
 | `alter-var-root` | `dispatch_sentinel_by_name` → `eval_alter_var_root` |
-| `vary-meta` | `dispatch_sentinel_by_name` → `eval_vary_meta` |
 | `send` / `send-off` | `dispatch_sentinel_by_name` → `eval_send_to_agent` |
 | `with-out-str` (`KnownFn::WithOutStr`) | native: `push_output_capture` → apply body thunk → `pop_output_capture` (the clojure.core var is a nil stub and must never be called) |
 | `(.method target args…)` interop | `dispatch_sentinel_by_name` intercepts dot-prefixed `CallDirect` names → `interp::apply::dispatch_method` |
