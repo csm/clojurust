@@ -120,7 +120,7 @@ my-app.utils  →  my_app/utils.cljrs
 
 The following `clojure.*` namespaces are available:
 `clojure.string`, `clojure.set`, `clojure.test`, `clojure.walk`,
-`clojure.edn`, `clojure.data`, `clojure.spec.alpha`,
+`clojure.edn`, `clojure.data`, `clojure.math`, `clojure.spec.alpha`,
 `clojure.spec.test.alpha`, and `clojure.spec.gen.alpha`. `clojure.core.async`
 is also available (as the `cljrs-async` crate — see the
 [Async & I/O](../async-io/index.md) chapter).
