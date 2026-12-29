@@ -107,3 +107,112 @@ fn a_special_form_name_is_a_valid_macro_name() {
         "[[1 2] 2]",
     );
 }
+
+// ── A namespace with its own `let` ───────────────────────────────────────────
+
+const EXCLUDES_LET: &str = "(ns gen (:refer-clojure :exclude [let])
+                                     (:require [clojure.core :as core]))";
+
+#[test]
+fn a_core_alias_names_a_special_form() {
+    assert_both_tiers(
+        &format!(
+            "{EXCLUDES_LET}
+             (core/defn f [coll]
+               (core/let [v (vec coll)]
+                 (clojure.core/loop [i 0 acc 0]
+                   (core/if (core/and (< i (count v)) true)
+                     (recur (inc i) (+ acc (nth v i)))
+                     acc))))
+             (pr-str (mapv f (repeat 3 [1 2 3])))"
+        ),
+        "[6 6 6]",
+    );
+}
+
+#[test]
+fn closures_see_locals_bound_through_a_core_alias() {
+    assert_both_tiers(
+        &format!(
+            "{EXCLUDES_LET}
+             (defn adder [x]
+               (core/let [y (* 2 x)]
+                 (core/fn [z] (core/let [x 100 w y] (+ x w z)))))
+             (pr-str (mapv (fn [f] (f 1)) [(adder 1) (adder 2)]))"
+        ),
+        "[103 105]",
+    );
+}
+
+#[test]
+fn a_core_alias_inside_a_reader_conditional() {
+    // `clojure.test.check.generators/rand-range` has this shape.
+    assert_both_tiers(
+        &format!(
+            "{EXCLUDES_LET}
+             (defn f [x]
+               (core/let [a x]
+                 #?(:clj 0 :cljrs (core/let [w (inc a)] (if (< w 3) w (- w))))))
+             (defn g ([x] #?(:cljrs (when-let [w x] (inc w))))
+                     ([x y] [#?@(:cljrs [(core/let [w x] w) (when-let [v y] v)])]))
+             (pr-str [(mapv f [1 2 3]) (g 1) (g 1 2)])"
+        ),
+        "[[2 -3 -4] 2 [1 2]]",
+    );
+}
+
+#[test]
+fn a_macro_named_like_a_special_form_does_not_capture_the_core_one() {
+    // `clojure.test.check.generators` defines `let` after using `core/let`,
+    // and core macros expand into a bare `let`.
+    assert_both_tiers(
+        &format!(
+            "{EXCLUDES_LET}
+             (defmacro let [bindings & body] :own)
+             (defn f [x] (core/let [w x] (inc w)))
+             (defn g [x] (when-let [w x] (inc w)))
+             (defn h [x] (if-let [w x] (cond-> w true inc) 0))
+             (in-ns 'user)
+             (alias 'g 'gen)
+             (defn i [x] (g/let [w x] w))
+             (pr-str [(gen/f 1) (gen/g 1) (gen/h 1) (i 1)])"
+        ),
+        "[2 2 2 :own]",
+    );
+}
+
+#[test]
+fn syntax_quote_names_the_macro_of_the_namespace() {
+    // `clojure.test.check.generators/let` recurs through its own template.
+    // `def` stays bare: it is a special symbol on the JVM too.
+    assert_both_tiers(
+        &format!(
+            "{EXCLUDES_LET}
+             (defmacro let [bindings & body]
+               (if (empty? bindings)
+                 `(do ~@body)
+                 (core/let [[name value & more] bindings]
+                   `((fn [~name] (let [~@more] ~@body)) [:own ~value]))))
+             (defmacro def [name] name)
+             (defn template [] `(def let fn))
+             (in-ns 'user)
+             (alias 'g 'gen)
+             (defn f [x] (g/let [a x b a] [a b]))
+             (pr-str [(f 1) (gen/template) `let])"
+        ),
+        "[[[:own 1] [:own [:own 1]]] (def gen/let fn) let]",
+    );
+}
+
+#[test]
+fn an_alias_of_another_namespace_is_an_ordinary_call() {
+    assert_both_tiers(
+        "(ns gen (:refer-clojure :exclude [let]))
+         (defmacro let [bindings body] `[:gen ~(count bindings) ~body])
+         (in-ns 'user)
+         (alias 'g 'gen)
+         (defn f [] (g/let [a 1] 2))
+         (pr-str (f))",
+        "[:gen 2 2]",
+    );
+}

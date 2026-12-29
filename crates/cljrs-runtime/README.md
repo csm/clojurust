@@ -1491,6 +1491,21 @@ ordinary `load_ns`, as `RequireRefer::Use(UseFilter { only, exclude, rename })`.
 `use` is a function, not a special form, so a user `use` shadows it; the
 transaction policy denies it, as it does `require`.
 
+### Qualified special forms (`core/let`)
+
+`interp::macros::qualified_special_form(head, env) -> Option<&str>` gives the
+special form a head like `core/let` or `clojure.core/fn` names, when its
+namespace part resolves to `clojure.core`. The tree-walker and the capture scan
+call it directly; the async evaluator, IR and AOT get the plain name through
+macroexpansion.
+
+Macroexpansion looks the bare name of a special form up in `clojure.core` only,
+so a namespace that defines its own `let` macro does not capture the `let` that
+`core/let` or a core macro expands into. Such a macro is called through an
+alias (`gen/let`); its bare name means the special form in every tier. Only
+syntax quote resolves it (`` `let `` is `gen/let` in that namespace), so the
+macro can expand into itself.
+
 ### Constructor syntax (`new`, `Name.`)
 
 `deftype*` records each type's constructor fields in `GlobalEnv`
