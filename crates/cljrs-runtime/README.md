@@ -182,6 +182,8 @@ tests/
                                      protocol method body; params shadow them
   deftype_types.rs                 — deftype: positional ctor, `.-field`, protocol
                                      impls, and mutable fields written with `set!`
+  syntax_quote_bare_symbols.rs     — syntax quote leaves `&`, interop (`.method`) and
+                                     class names with their package unqualified
   ns_part_resolution.rs            — one alias-resolution rule: an alias and
                                      a full namespace name agree for symbols,
                                      `var`, macros, syntax-quote, `binding`
