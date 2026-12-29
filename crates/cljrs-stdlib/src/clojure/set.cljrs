@@ -1,4 +1,66 @@
 ;; clojure.set — set-relation operations for clojurust.
-;; Native implementations are pre-registered by cljx-stdlib before this
-;; source is evaluated.
+;; The set algebra (union, intersection, difference, subset?, superset?) and
+;; map-invert are native and pre-registered by cljrs-stdlib before this source
+;; is evaluated. A relation is a set of maps.
 (ns clojure.set)
+
+(defn select
+  "Returns the set of the elements of xset for which pred is true."
+  [pred xset]
+  (reduce (fn [kept x] (if (pred x) kept (disj kept x))) xset xset))
+
+(defn rename-keys
+  "Returns the map m with the keys in kmap renamed to the vals in kmap."
+  [m kmap]
+  (reduce-kv (fn [renamed old new]
+               (if (contains? m old)
+                 (assoc renamed new (get m old))
+                 renamed))
+             (apply dissoc m (keys kmap))
+             kmap))
+
+(defn- map-relation [f xrel]
+  (with-meta (into #{} (map f) xrel) (meta xrel)))
+
+(defn project
+  "Returns the relation xrel with only the keys in ks."
+  [xrel ks]
+  (map-relation (fn [x] (select-keys x ks)) xrel))
+
+(defn rename
+  "Returns the relation xrel with the keys in kmap renamed to the vals in kmap."
+  [xrel kmap]
+  (map-relation (fn [x] (rename-keys x kmap)) xrel))
+
+(defn index
+  "Returns a map from each distinct set of values of ks in the relation xrel,
+  as a map, to the set of the maps in xrel that have them."
+  [xrel ks]
+  (reduce (fn [idx x] (update idx (select-keys x ks) (fnil conj #{}) x))
+          {}
+          xrel))
+
+(defn- join-indexed
+  "Merges every x in xrel with the maps that idx holds for (key-of x)."
+  [idx key-of xrel]
+  (into #{}
+        (mapcat (fn [x] (map (fn [y] (merge y x)) (get idx (key-of x)))))
+        xrel))
+
+(defn join
+  "Returns the natural join of the relations xrel and yrel: the merged pairs of
+  maps that agree on the keys that both relations have. With km, a map from
+  keys of xrel to keys of yrel, the pairs that agree on those instead."
+  ([xrel yrel]
+   (if (and (seq xrel) (seq yrel))
+     (let [ks (filter (set (keys (first xrel))) (keys (first yrel)))
+           [small large] (if (<= (count xrel) (count yrel)) [xrel yrel] [yrel xrel])]
+       (join-indexed (index small ks) (fn [x] (select-keys x ks)) large))
+     #{}))
+  ([xrel yrel km]
+   (let [[small large km] (if (<= (count xrel) (count yrel))
+                            [xrel yrel (map-invert km)]
+                            [yrel xrel km])]
+     (join-indexed (index small (vals km))
+                   (fn [x] (rename-keys (select-keys x (keys km)) km))
+                   large))))
