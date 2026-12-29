@@ -47,12 +47,12 @@ pub(crate) fn bind_names(pattern: &Form, names: &mut Vec<Arc<str>>) {
             }
         }
         FormKind::Map(entries) => {
-            for entry in expand_reader_conds_cow(entries).chunks_exact(2) {
-                let FormKind::Keyword(directive) = &entry[0].kind else {
-                    bind_names(&entry[0], names);
+            for [target, source] in expand_reader_conds_cow(entries).as_chunks::<2>().0 {
+                let FormKind::Keyword(directive) = &target.kind else {
+                    bind_names(target, names);
                     continue;
                 };
-                match (directive.as_str(), &entry[1].kind) {
+                match (directive.as_str(), &source.kind) {
                     ("or", _) => {}
                     // `:keys [a :b c/d]`, and `:strs` and `:syms`.
                     (_, FormKind::Vector(keys)) => {
@@ -66,7 +66,7 @@ pub(crate) fn bind_names(pattern: &Form, names: &mut Vec<Arc<str>>) {
                         }
                     }
                     // `:as m`
-                    _ => bind_names(&entry[1], names),
+                    _ => bind_names(source, names),
                 }
             }
         }
