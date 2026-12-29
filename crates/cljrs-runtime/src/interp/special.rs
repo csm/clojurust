@@ -2455,9 +2455,11 @@ fn build_impl_fn(
     };
     let arity = parse_arity(params_form, body)?;
     let (closed_over_names, closed_over_vals) = env.all_local_bindings();
-    let fn_name: Option<Arc<str>> = parts[0].as_symbol().map(Arc::from);
+    // An impl must not be a named fn. A name binds itself inside its own body,
+    // so `(show [_] (show inner))` would call this impl again instead of
+    // dispatching on `inner` through the protocol.
     let cljrs_fn = CljxFn::new(
-        fn_name,
+        None,
         vec![arity],
         closed_over_names,
         closed_over_vals,

@@ -1474,6 +1474,10 @@ impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
 
+An impl fn is anonymous (`build_impl_fn`): a method name does not bind itself in
+its own body, so a method that calls its own name dispatches through the
+protocol, as the impls written by `extend-type` and `extend-protocol` do.
+
 ### `use`
 
 `(ns … (:use …))` and the `clojure.core/use` native both parse each spec with
