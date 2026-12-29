@@ -191,7 +191,7 @@ fn extract_def_name(form: &Form, env: &mut Env) -> EvalResult<(String, Option<Va
         FormKind::Symbol(s) => Ok((s.clone(), None)),
         // `^:a ^:b x` nests `Meta` forms; unwrap all, outer mark winning.
         FormKind::Meta(meta_form, inner) => {
-            let meta_val = compile_meta_form(meta_form, env)?;
+            let meta_val = eval_name_meta(meta_form, env)?;
             let _meta_root = crate::env::gc_roots::root_value(&meta_val);
             let (name, inner_meta) = extract_def_name(inner, env)?;
             Ok((name, merge_meta(inner_meta, Some(meta_val))))
@@ -208,6 +208,29 @@ fn extract_def_name(form: &Form, env: &mut Env) -> EvalResult<(String, Option<Va
 /// as data instead.
 pub fn compile_meta_form(meta: &Form, env: &mut Env) -> EvalResult<Value> {
     crate::builtins::form::expand_meta_annotation(meta, &mut |f| eval(f, env))
+}
+
+/// Evaluate the `^meta` on the name a definition introduces.
+///
+/// `value_to_form` quotes metadata that comes out of a macro, but a definition
+/// evaluates the metadata of its name, as on the JVM:
+/// `clojure.test.check/defspec` puts its test there as `` {:test `(fn [] …)} ``.
+/// `:tag` names a type and stays as written.
+fn eval_name_meta(meta: &Form, env: &mut Env) -> EvalResult<Value> {
+    let FormKind::Quote(data) = &meta.kind else {
+        return compile_meta_form(meta, env);
+    };
+    let FormKind::Map(entries) = &data.kind else {
+        return compile_meta_form(meta, env);
+    };
+    let mut entries = entries.clone();
+    for [key, value] in entries.as_chunks_mut::<2>().0 {
+        if matches!(&key.kind, FormKind::Keyword(k) if k == "tag") {
+            let span = value.span.clone();
+            *value = Form::new(FormKind::Quote(Box::new(value.clone())), span);
+        }
+    }
+    eval(&Form::new(FormKind::Map(entries), data.span.clone()), env)
 }
 
 /// The metadata `defn` and `defmacro` give their var. As on the JVM, the
@@ -2715,7 +2738,7 @@ fn require_sym_meta(
             FormKind::Symbol(s) => Ok(Some((s.clone(), None))),
             // `^:a ^:b x` nests Meta forms; unwrap all, outer mark winning.
             FormKind::Meta(meta_form, inner) => {
-                let meta_val = compile_meta_form(meta_form, env)?;
+                let meta_val = eval_name_meta(meta_form, env)?;
                 let _meta_root = crate::env::gc_roots::root_value(&meta_val);
                 match peel(inner, env)? {
                     Some((name, inner_meta)) => {

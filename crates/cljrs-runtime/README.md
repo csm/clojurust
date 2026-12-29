@@ -996,7 +996,12 @@ pub fn attach_meta(value: Value, annotation: Value) -> Value;
 
 `interp::special::compile_meta_form(meta: &Form, env: &mut Env) ->
 EvalResult<Value>` is the evaluated-position wrapper over
-`expand_meta_annotation`; `def` uses it for a `^meta` on the name.
+`expand_meta_annotation`.
+
+`eval_name_meta` in the same module evaluates a `^meta` on the name of a `def`,
+`defn`, `defmacro`, `defprotocol` and the like. It differs in one point: metadata
+that a macro put on the name is evaluated too, except `:tag`, because the JVM
+does so and `clojure.test.check/defspec` attaches its test that way.
 
 Metadata is *transparent* to type dispatch and to every `clojure.core`
 predicate: `type_tag_of` and `type_tag_matches` both unwrap (they must agree, or

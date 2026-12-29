@@ -104,3 +104,21 @@ fn the_attribute_map_wins_over_the_docstring_and_the_name() {
          :attributes ([form])]",
     );
 }
+
+#[test]
+fn metadata_a_macro_puts_on_a_name_is_evaluated() {
+    // `defspec` in clojure.test.check has this shape.
+    assert_both_tiers(
+        "(defmacro deftest-of [name value]
+           `(defn ~(vary-meta name assoc :test `(fn [] [~value (~name)]) :n (list `inc 1))
+              {:arglists '([])}
+              []
+              :called))
+         (deftest-of ^String t 42)
+         (defmacro def-of [name] `(def ~(vary-meta name assoc :k '(+ 1 1)) 1))
+         (def-of ^{:j (+ 2 2)} d)
+         (pr-str [((:test (meta #'t))) (:n (meta #'t)) (:tag (meta #'t))
+                  (select-keys (meta #'d) [:j :k])])",
+        "[[42 :called] 2 String {:j 4, :k 2}]",
+    );
+}
