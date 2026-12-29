@@ -35,6 +35,7 @@ src/
   symbol.rs                      — Symbol { namespace, name }
   type_hint.rs                   — TypeHint enum (^long/^double/^longs/… primitive type tags) + from_tag/is_array/element
   native_object.rs               — NativeObject trait, NativeObjectBox wrapper, gc_native_object helper (Phase 9 interop)
+  instance_methods.rs            — InstanceMethods / InstanceMethod: the methods a `reify` instance carries; Value::instance_methods
   types.rs                       — Var, Atom, Namespace, NativeFn, CljxFn, Thunk, LazySeq, CljxCons, ChunkedCons, Protocol, ProtocolFn, ProtocolMethod, MultiFn, Volatile, Delay, CljxPromise, CljxFuture, Agent. The runtime-lock fields of Protocol, MultiFn, Var, Atom, Namespace, LazySeq, Volatile, Delay and Agent watches are `cljrs_gc::mutator::TrackedMutex` (debug builds count held guards so a fiber park can assert none is held — virtual threads Phase 0)
   value.rs                       — Value enum (incl. SharedAtom, ByteBlob variants), MapValue, SetValue, TypeInstance, pr_str, PartialEq, ClojureHash, std::hash::Hash
   collections/
@@ -790,6 +791,7 @@ pub struct TypeInstance {
     pub type_tag: Arc<str>,                        // type name, or a gensym for reify
     pub fields: MapValue,                          // keyword → value (immutable fields)
     pub mutable: Option<GcPtr<crate::types::Atom>>, // keyword → value, deftype only
+    pub methods: Option<InstanceMethods>,          // reify only
 }
 ```
 
@@ -797,6 +799,13 @@ Used by `defrecord` (named type_tag, generates `->Name`/`map->Name` constructors
 `deftype` (named type_tag, `->Name` only), and `reify` (gensym'd type_tag, no
 constructors).  Supports keyword field access `(:field rec)`, `get`, `assoc`
 (returns new TypeInstance), and `count`.
+
+`methods` holds the impls of a `reify` instance, which close over the locals of
+the evaluation that made it.  Protocol dispatch, `satisfies?` and the compiled
+dispatch cache read them through `Value::instance_methods()` before the
+per-type table of the `Protocol`.  An instance with `methods` equals only
+itself, hashes by identity, and does not cross an isolate boundary (as for a
+fn).  `with-meta` copies share the table and so stay equal.
 
 `mutable` holds a `deftype`'s `^:unsynchronized-mutable` / `^:volatile-mutable`
 fields in one interior-mutable cell — an `Atom` over a keyword→value map — so
@@ -807,6 +816,22 @@ Instances are `!Send`, so one shared cell needs no stronger volatility than an
 and `with-meta` carry the cell through; `serialize` folds the slot *values*
 into the field map and `deserialize` restores `mutable: None`, since mutability
 itself is runtime state that does not cross a clone boundary.
+
+```rust
+pub struct InstanceMethod {
+    pub protocol: GcPtr<Protocol>,
+    pub name: Arc<str>,
+    pub function: Value,
+}
+pub struct InstanceMethods(/* Arc<[InstanceMethod]> */);
+impl InstanceMethods {
+    pub fn new(methods: Vec<InstanceMethod>) -> Self;
+    pub fn implements(&self, protocol: &GcPtr<Protocol>) -> bool;
+    pub fn get(&self, protocol: &GcPtr<Protocol>, name: &str) -> Option<&Value>;
+    pub fn identity(&self) -> *const ();
+}
+impl Value { pub fn instance_methods(&self) -> Option<&InstanceMethods>; }
+```
 
 ### `Volatile` / `Delay` / `CljxPromise` / `CljxFuture` / `Agent` (Phase 7)
 

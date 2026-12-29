@@ -13,6 +13,7 @@ pub mod destructure;
 pub mod eval;
 pub mod macros;
 mod method_impl;
+mod reify;
 pub mod special;
 pub mod syntax_quote;
 #[cfg(not(target_arch = "wasm32"))]

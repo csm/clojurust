@@ -3890,6 +3890,7 @@ fn builtin_assoc(args: &[Value]) -> ValueResult<Value> {
             type_tag: ti.get().type_tag.clone(),
             fields,
             mutable: ti.get().mutable.clone(),
+            methods: ti.get().methods.clone(),
         }))));
     }
     let mut result = match coll {
@@ -5982,6 +5983,7 @@ fn assoc_in_impl(m: Value, keys: &[Value], val: Value) -> ValueResult<Value> {
             type_tag: ti.get().type_tag.clone(),
             fields: ti.get().fields.assoc(k.clone(), updated),
             mutable: ti.get().mutable.clone(),
+            methods: ti.get().methods.clone(),
         })),
         _ => Value::Map(MapValue::empty().assoc(k.clone(), updated)),
     };
@@ -8233,8 +8235,13 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
+    let by_instance = args[1]
+        .instance_methods()
+        .is_some_and(|methods| methods.implements(&proto));
     let tag = type_tag_of(&args[1]);
-    Ok(Value::Bool(proto.get().implements_type(&tag)))
+    Ok(Value::Bool(
+        by_instance || proto.get().implements_type(&tag),
+    ))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8837,6 +8844,7 @@ fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
         type_tag,
         fields,
         mutable: None,
+        methods: None,
     })))
 }
 
@@ -8881,6 +8889,7 @@ fn builtin_make_type_instance_mut(args: &[Value]) -> ValueResult<Value> {
         type_tag,
         fields,
         mutable: Some(cell),
+        methods: None,
     })))
 }
 

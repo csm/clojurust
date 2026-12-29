@@ -13,6 +13,7 @@ use crate::env::loader::load_ns;
 use crate::interp::destructure::bind_pattern;
 use crate::interp::eval::{eval_body, eval_unscoped as eval, is_special_form};
 use crate::interp::method_impl::{MethodImpl, binds};
+use crate::interp::reify::eval_reify;
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -2512,8 +2513,11 @@ fn parse_field_specs(form: &Form, ctx: &str) -> EvalResult<Vec<(Arc<str>, bool)>
 /// live cells. It does NOT synthesise constructors or intern the type symbol —
 /// that sugar lives in the `deftype` bootstrap macro (`->T`, `(def T 'T)`), which
 /// is what makes deftype a particular case of a Clojure macro over this form.
+///
+/// With `:reify` in place of the field vector it makes an instance instead.
 fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
     // (deftype* TypeName [field ...] Proto (method [this] body) ...)
+    // (deftype* TypeName :reify Proto (method [this] body) ...)
     if args.len() < 2 {
         return Err(EvalError::Runtime(
             "deftype* requires a name and field vector".into(),
@@ -2524,6 +2528,10 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
     let (type_name, _) = require_sym_meta(args, 0, "deftype*", env)?;
     let type_tag = qualified_type_tag(&type_name, env);
 
+    if matches!(&args[1].kind, FormKind::Keyword(k) if k == "reify") {
+        return eval_reify(type_tag, &args[2..], env);
+    }
+
     let specs = parse_field_specs(&args[1], "deftype*")?;
     let field_names: Vec<Arc<str>> = specs.iter().map(|(n, _)| n.clone()).collect();
     let mutable_names: Vec<Arc<str>> = specs
@@ -2533,14 +2541,13 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
         .collect();
 
     // Register protocol/interface method impls, with the fields in scope in
-    // each body — same machinery as defrecord/reify. Mutable fields read
-    // through the live cell and are writable with `set!`.
+    // each body. Mutable fields read through the live cell and are writable
+    // with `set!`.
     env.globals
         .register_type_fields(type_tag.clone(), specs.into());
     register_impls_for_tag(&type_tag, &args[2..], &field_names, &mutable_names, env)?;
-    // Return the minted tag so a caller (e.g. the `reify` macro) can feed it
-    // straight to `make-type-instance` — a single dataflow source for the tag,
-    // rather than a second textual reference that a gensym could desync.
+    // Return the minted tag: the `deftype` and `defrecord` macros feed it
+    // straight to `def`, so the tag has a single source.
     Ok(Value::string(type_tag.to_string()))
 }
 
@@ -2580,15 +2587,12 @@ fn resolve_protocol_sym(env: &Env, s: &str) -> Option<GcPtr<Protocol>> {
     }
 }
 
-/// Parse `Proto (method [params] body) ...` segments and register them under `type_tag`.
+/// Parse `Proto (method [params] body) ...` segments, one entry per method.
 /// Shared by `deftype`, `defrecord` and `reify`.
-fn register_impls_for_tag(
-    type_tag: &Arc<str>,
-    forms: &[Form],
-    fields: &[Arc<str>],
-    mutable_fields: &[Arc<str>],
-    env: &mut Env,
-) -> EvalResult<()> {
+pub(super) fn parse_method_impls<'a>(
+    forms: &'a [Form],
+    env: &Env,
+) -> EvalResult<Vec<MethodImpl<'a>>> {
     let mut current_proto: Option<GcPtr<Protocol>> = None;
     let mut methods: Vec<MethodImpl<'_>> = Vec::new();
 
@@ -2619,8 +2623,18 @@ fn register_impls_for_tag(
             _ => {}
         }
     }
+    Ok(methods)
+}
 
-    for method in &methods {
+/// Register the method impls in `forms` under `type_tag`.
+fn register_impls_for_tag(
+    type_tag: &Arc<str>,
+    forms: &[Form],
+    fields: &[Arc<str>],
+    mutable_fields: &[Arc<str>],
+    env: &mut Env,
+) -> EvalResult<()> {
+    for method in parse_method_impls(forms, env)? {
         let fn_val = method.build_fn(fields, mutable_fields, env)?;
         method
             .protocol

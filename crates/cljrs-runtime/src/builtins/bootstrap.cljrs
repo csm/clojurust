@@ -1970,9 +1970,10 @@
 ;; reify: an anonymous, field-less instance whose methods close over the
 ;; surrounding lexical scope. One gensym'd tag per reify FORM (Clojure semantics:
 ;; one anonymous type per form, a fresh instance each time the form evaluates).
-;; The impl fns capture locals because deftype* registers them at the call site.
+;; The impl fns belong to the instance, so each one keeps the locals of the
+;; evaluation that made it.
 (defmacro reify [& impls]
-  `(make-type-instance (deftype* ~(gensym "reify__") [] ~@impls) {}))
+  `(deftype* ~(gensym "reify__") :reify ~@impls))
 
 (defmacro locking [x & body]
   (list 'clojure.core/locking-call x (cons 'fn (cons [] body))))

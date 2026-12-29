@@ -556,9 +556,15 @@ impl PartialEq for Value {
             }
             // Resource equality: pointer identity.
             (Value::Resource(a), Value::Resource(b)) => Arc::ptr_eq(&a.0, &b.0),
-            // Record equality: same tag and same fields.
+            // Record equality: same tag and same fields. A reify instance
+            // equals only itself.
             (Value::TypeInstance(a), Value::TypeInstance(b)) => {
-                a.get().type_tag == b.get().type_tag && maps_equal(&a.get().fields, &b.get().fields)
+                let (a, b) = (a.get(), b.get());
+                match (&a.methods, &b.methods) {
+                    (None, None) => a.type_tag == b.type_tag && maps_equal(&a.fields, &b.fields),
+                    (Some(a), Some(b)) => std::ptr::eq(a.identity(), b.identity()),
+                    _ => false,
+                }
             }
             (Value::Error(a), Value::Error(b)) => {
                 std::ptr::eq(a.get() as *const _, b.get() as *const _)
@@ -939,8 +945,12 @@ impl HashContext {
             Value::Promise(p) => p.get() as *const _ as u32,
             Value::Future(fu) => fu.get() as *const _ as u32,
             Value::Agent(a) => a.get() as *const _ as u32,
-            // Record hash: combine type tag hash with fields hash.
+            // Record hash: combine type tag hash with fields hash. A reify
+            // instance hashes by identity, as it compares.
             Value::TypeInstance(ti) => {
+                if let Some(methods) = &ti.get().methods {
+                    return methods.identity() as u32;
+                }
                 let tag_hash = hash_string(&ti.get().type_tag);
                 let mut fields_hash: u32 = 0;
                 ti.get().fields.for_each(|k, v| {
@@ -1665,6 +1675,10 @@ pub struct TypeInstance {
     /// `defrecord`, `reify`, and immutable `deftype`s. Instances are `!Send`,
     /// so one shared cell needs no stronger volatility than an `Atom`.
     pub mutable: Option<GcPtr<crate::types::Atom>>,
+    /// The methods of a `reify` instance. Protocol dispatch prefers them to the
+    /// impls registered under `type_tag`. `None` for `defrecord` and `deftype`
+    /// instances.
+    pub methods: Option<crate::InstanceMethods>,
 }
 
 impl cljrs_gc::Trace for TypeInstance {
@@ -1673,6 +1687,9 @@ impl cljrs_gc::Trace for TypeInstance {
         self.fields.trace(visitor);
         if let Some(m) = &self.mutable {
             visitor.visit(m);
+        }
+        if let Some(methods) = &self.methods {
+            methods.trace(visitor);
         }
     }
 }
