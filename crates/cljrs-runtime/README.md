@@ -181,6 +181,8 @@ tests/
                                      the old collection survives (issue #514)
   quoted_symbol_tiers.rs           — a quoted qualified symbol is the same value in
                                      the tree walker and in IR
+  load_string.rs                   — `load-string` and `load-file` evaluate top-level
+                                     forms and keep the namespace of the caller
   environment_builtins.rs          — builtins that need the environment, called
                                      directly, as function values and from IR
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
@@ -1085,6 +1087,11 @@ locals. A direct call is intercepted where the environment is available
 tree-walker), which keeps the kind of an error. As a function value `eval`
 reaches the same code through the eval context, and so do `alter-var-root`,
 `vswap!` and `with-bindings*`.
+
+`load-string` and `load-file` share `interp::special::load_source`. It evaluates
+the source as top-level forms of the namespace `*ns*`, so they do not see the
+locals of the caller, and it gives `*ns*` back its value at the end. An
+`(ns ...)` form in the source does not move the caller.
 
 ### Futures on an isolate
 

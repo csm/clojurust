@@ -2128,16 +2128,40 @@ fn eval_load_file(args: &[Form], env: &mut Env) -> EvalResult {
     };
     let src = std::fs::read_to_string(&path)
         .map_err(|e| EvalError::Runtime(format!("load-file: {e}")))?;
-    let mut parser = cljrs_reader::Parser::new(src, path.clone());
-    let forms = parser
-        .parse_all()
-        .map_err(|e| EvalError::Runtime(format!("load-file parse error: {e}")))?;
-    let mut result = Value::Nil;
-    for form in forms {
-        let _alloc_frame = cljrs_gc::push_alloc_frame();
-        result = eval(&form, env)?;
+    load_source(src, path, env)
+}
+
+/// Execute `load-string` with an already-evaluated arg: `[source]`.
+pub fn eval_load_string(args: Vec<Value>, env: &mut Env) -> EvalResult {
+    match args.first().map(Value::unwrap_meta) {
+        Some(Value::Str(s)) => load_source(s.get().clone(), "<load-string>".to_string(), env),
+        other => Err(EvalError::Runtime(format!(
+            "load-string: expected string, got {}",
+            other.map_or("nothing", Value::type_name)
+        ))),
     }
-    Ok(result)
+}
+
+/// Evaluate the forms of `src` and return the value of the last one.
+///
+/// As on the JVM, they are top-level forms of the namespace `*ns*`: they do not
+/// see the locals of the caller, and an `(ns ...)` form in `src` does not move
+/// the caller.
+fn load_source(src: String, file: String, env: &Env) -> EvalResult {
+    let globals = &env.globals;
+    let ns = crate::builtins::namespaces::current_ns_name(globals, &env.current_ns);
+    crate::env::loader::keeping_current_ns(globals, || {
+        let mut top = Env::new(globals.clone(), &ns);
+        let forms = cljrs_reader::Parser::new(src, file)
+            .parse_all()
+            .map_err(EvalError::Read)?;
+        let mut result = Value::Nil;
+        for form in forms {
+            let _alloc_frame = cljrs_gc::push_alloc_frame();
+            result = eval(&form, &mut top)?;
+        }
+        Ok(result)
+    })
 }
 
 // ── letfn ─────────────────────────────────────────────────────────────────────

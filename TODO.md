@@ -97,6 +97,7 @@ Implementation roadmap for a Rust-hosted Clojure dialect. Native file extension 
 - [x] Namespace ops: `in-ns`, `alias`, `refer` (basic); `ns` with `:require`/`:refer-clojure` (`:exclude`/`:only`/`:rename`)
 - [x] `require` — file-based namespace loading with `:as` alias and `:refer [...]`/`:refer :all`
 - [x] `load-file` — evaluate a source file by absolute path
+- [x] `load-string` — evaluate source from a string
 - [x] Source-path management — `--src-path DIR` CLI flag; `RuntimeBuilder::source_paths`
 - [x] Alias resolution in qualified symbol lookup (`fb/foo` resolves via ns aliases)
 

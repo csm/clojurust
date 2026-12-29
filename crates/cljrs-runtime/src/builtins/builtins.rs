@@ -705,6 +705,10 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
         "Evaluates a form data structure and returns the result. Sees namespace bindings, not the enclosing lexical scope.",
     ),
     (
+        "load-string",
+        "Evaluates the forms in string s and returns the value of the last one. An ns form in s does not change the namespace of the caller.",
+    ),
+    (
         "make-hierarchy",
         "Creates a new, independent global hierarchy for use with derive/isa?.",
     ),
@@ -1854,6 +1858,7 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("System/nanoTime", Arity::Fixed(0), builtin_system_nano_time),
         ("Thread/sleep", Arity::Fixed(1), builtin_sleep),
         ("eval", Arity::Fixed(1), builtin_eval),
+        ("load-string", Arity::Fixed(1), builtin_load_string),
     ];
 
     let docs = [BUILTIN_DOCS, EXPERIMENTAL_DOCS].concat();
@@ -9246,6 +9251,11 @@ fn builtin_vary_meta_sentinel(_args: &[Value]) -> ValueResult<Value> {
         expected: "intercepted",
         got: "vary-meta sentinel should not be called directly".to_string(),
     })
+}
+
+/// `(load-string s)` — evaluate the forms in the string `s`.
+fn builtin_load_string(args: &[Value]) -> ValueResult<Value> {
+    in_evaluator(args, crate::interp::special::eval_load_string)
 }
 
 /// `(with-bindings* bindings f)` — call `f` with the vars in `bindings` bound.
