@@ -10,6 +10,7 @@ mod bitops;
 pub mod builtins;
 pub mod chunk;
 pub mod form;
+pub(crate) mod namespaces;
 mod new;
 mod regex;
 pub mod special;

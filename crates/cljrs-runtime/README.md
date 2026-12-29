@@ -80,6 +80,9 @@ src/
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
     new.rs              — (new Type ...) construction dispatch
+    namespaces.rs       — find-ns, ns-publics, resolve, intern and the other
+                          namespace functions, as ordinary natives that take the
+                          namespace table from the eval context of the call
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins
@@ -177,6 +180,8 @@ tests/
                                      the old collection survives (issue #514)
   quoted_symbol_tiers.rs           — a quoted qualified symbol is the same value in
                                      the tree walker and in IR
+  environment_builtins.rs          — builtins that need the environment, called
+                                     directly, as function values and from IR
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
@@ -1277,7 +1282,6 @@ Each handler evaluates its key expressions under the correct allocation context:
 | `handle_vswap` | function return value |
 | `handle_agent_call` | initial value |
 | `handle_alter_var_root` | function return value |
-| `handle_intern` | value expression (3-arg form) |
 
 ### Parameter binding: `bind_fn_params` vs `bind_fn_params_positional`
 
