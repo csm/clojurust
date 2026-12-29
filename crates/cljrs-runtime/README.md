@@ -175,6 +175,8 @@ tests/
   sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
                                      incomparable keys error on build and update,
                                      the old collection survives (issue #514)
+  quoted_symbol_tiers.rs           — a quoted qualified symbol is the same value in
+                                     the tree walker and in IR
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
