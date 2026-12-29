@@ -48,6 +48,20 @@ pub use tiers::Tiers;
 
 use std::sync::Arc;
 
+use cljrs_gc::GcPtr;
+use cljrs_value::{Value, Var};
+
+/// Run a [`cljrs_ir::Inst::DefVar`]: intern the var of a `def`, or create the
+/// cell of a local function, which no namespace may see.
+pub fn def_var(globals: &GlobalEnv, ns: &str, name: Arc<str>, val: Value) -> GcPtr<Var> {
+    if ns != cljrs_ir::LOCAL_CELL_NS {
+        return globals.intern(ns, name, val);
+    }
+    let cell = Var::new(ns, name);
+    cell.bind(val);
+    GcPtr::new(cell)
+}
+
 /// Load pre-built IR from a serialized bundle into the IR cache.
 ///
 /// Walks all namespaces in the `GlobalEnv`, and for each function var whose
@@ -57,8 +71,6 @@ use std::sync::Arc;
 ///
 /// Returns the number of arities successfully loaded.
 pub fn load_prebuilt_ir(globals: &Arc<GlobalEnv>, bundle: &cljrs_ir::IrBundle) -> usize {
-    use cljrs_value::Value;
-
     let ns_map = globals.namespaces.read().unwrap();
     let mut loaded = 0usize;
 

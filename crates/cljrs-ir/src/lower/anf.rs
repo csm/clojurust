@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use cljrs_reader::form::{Form, FormKind};
 
-use crate::{BlockId, ClosureTemplate, Const, Inst, IrFunction, KnownFn, Terminator, VarId};
+use crate::{
+    BlockId, ClosureTemplate, Const, Inst, IrFunction, KnownFn, LOCAL_CELL_NS, Terminator, VarId,
+};
 
 use super::context::{LowerCtx, fresh_global_name_id};
 use super::known::{CoreShadows, resolve_known_core_fn};
@@ -1291,10 +1293,15 @@ fn lower_def(ctx: &mut LowerCtx, args: &[Form]) -> R {
     };
     let ns = ctx.ns().clone();
 
-    let val = if args.len() >= 2 {
-        lower_form(ctx, &args[1])?
+    // `(def name "docstring" value)`: the docstring is not the value.
+    let value_form = if args.len() > 2 && args[1].as_string().is_some() {
+        args.get(2)
     } else {
-        ctx.emit_const(Const::Nil)
+        args.get(1)
+    };
+    let val = match value_form {
+        Some(form) => lower_form(ctx, form)?,
+        None => ctx.emit_const(Const::Nil),
     };
 
     let dst = ctx.fresh_var();
@@ -1467,6 +1474,15 @@ struct AritySpec {
     body: Vec<Form>,
 }
 
+/// Emit the cell through which the local function `name` calls itself. It holds
+/// nil until the function exists.
+fn emit_local_cell(ctx: &mut LowerCtx, name: Arc<str>) -> VarId {
+    let nil_val = ctx.emit_const(Const::Nil);
+    let cell = ctx.fresh_var();
+    ctx.emit(Inst::DefVar(cell, LOCAL_CELL_NS.into(), name, nil_val));
+    cell
+}
+
 fn lower_fn(ctx: &mut LowerCtx, args: &[Form], is_async: bool) -> R {
     // Detect optional name.
     let (fn_name, body_start) = if let Some(s) = args.first().and_then(|f| f.as_symbol()) {
@@ -1481,14 +1497,7 @@ fn lower_fn(ctx: &mut LowerCtx, args: &[Form], is_async: bool) -> R {
     // a mutable self-reference var so recursive calls work.
     let self_var_reg: Option<VarId> = if let Some(ref fname) = fn_name {
         if ctx.lookup_local(fname).is_none() {
-            let nil_val = ctx.emit_const(Const::Nil);
-            let def_dst = ctx.fresh_var();
-            ctx.emit(Inst::DefVar(
-                def_dst,
-                ns.clone(),
-                Arc::from(fname.as_str()),
-                nil_val,
-            ));
+            let def_dst = emit_local_cell(ctx, Arc::from(fname.as_str()));
             ctx.push_scope();
             ctx.bind_local(Arc::from(fname.as_str()), def_dst);
             Some(def_dst)
@@ -2108,8 +2117,6 @@ fn lower_letfn(ctx: &mut LowerCtx, args: &[Form]) -> R {
         ));
     };
 
-    let ns = ctx.ns().clone();
-
     struct LetfnBinding {
         name: Arc<str>,
         params: Form,
@@ -2142,15 +2149,10 @@ fn lower_letfn(ctx: &mut LowerCtx, args: &[Form]) -> R {
         })
         .collect::<Result<_, _>>()?;
 
-    // 1. Create a DefVar cell for each binding, initialised to nil.
+    // 1. Create a cell for each binding.
     let var_regs: Vec<VarId> = parsed
         .iter()
-        .map(|p| {
-            let nil_val = ctx.emit_const(Const::Nil);
-            let dst = ctx.fresh_var();
-            ctx.emit(Inst::DefVar(dst, ns.clone(), p.name.clone(), nil_val));
-            dst
-        })
+        .map(|p| emit_local_cell(ctx, p.name.clone()))
         .collect();
 
     // 2. Bind each name → its Var object so closures capture the cell.

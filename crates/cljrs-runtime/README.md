@@ -100,7 +100,7 @@ src/
     versioned.rs        — (non-WASM) tree-walker entry point for versioned resolution
 
   tiered/
-    mod.rs              — re-exports; load_prebuilt_ir
+    mod.rs              — re-exports; load_prebuilt_ir; def_var
     apply.rs            — IR-aware dispatch: JIT → IR cache → tree-walk fallback
     ir_interp.rs        — tier-1 IR interpreter over a VarId→Value register file
     ir_cache.rs         — IrCache: per-runtime cache of lowered IR keyed by arity ID
@@ -204,6 +204,8 @@ tests/
                                      pins refused in either half of the name
                                      (`mylib/render@sha` and an alias pointing
                                      at the namespace `mylib@sha`)
+  ir_def_and_local_cells.rs        — a `def` in a function defines the var in IR too; the
+                                     name of a local function touches no var
   named_fn_identity.rs, ns_metadata.rs, partition_arities.rs, reduce_kv.rs, shared_atom.rs,
   symbolic_nan.rs, threading_macros.rs, auto_gensym.rs, auto_keyword_macro.rs,
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
@@ -1533,6 +1535,8 @@ pub use crate::env::loader::load_ns;
 /// Walks all namespaces, matches bundle keys to runtime arity IDs.
 /// Returns the number of arities loaded.
 pub fn load_prebuilt_ir(globals: &Arc<GlobalEnv>, bundle: &IrBundle) -> usize;
+// Inst::DefVar for the IR interpreter and native code
+pub fn def_var(globals: &GlobalEnv, ns: &str, name: Arc<str>, val: Value) -> GcPtr<Var>;
 
 /// IR lowering helpers (in submodule `lower`):
 ///

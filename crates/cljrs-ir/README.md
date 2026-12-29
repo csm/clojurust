@@ -220,6 +220,10 @@ be lost and a stray var defined.  The method tree-walks instead, where
 `SourceLoc`, `RegionStart`, `RegionAlloc`, `RegionEnd`, `RegionParam`,
 `CallWithRegion`
 
+`DefVar` serves two purposes. In the namespace of the code it is a `def`. In the
+reserved namespace `LOCAL_CELL_NS` it creates a cell that no namespace holds,
+through which a named `fn` or a `letfn` function calls itself.
+
 **Async instructions** (Phase H):
 
 - `Await { src, dst }` — yield point inside `^:async` fn; `dst` receives the

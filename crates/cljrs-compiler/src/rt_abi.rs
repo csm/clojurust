@@ -2663,7 +2663,8 @@ fn resolve_versioned_boxed(ns_part: &str, name: &str, commit: &str) -> *const Va
     }
 }
 
-/// Define (intern) a global var.  Returns a pointer to the Var value.
+/// Define (intern) a global var, or create a local cell
+/// (`cljrs_ir::LOCAL_CELL_NS`).  Returns a pointer to the Var value.
 ///
 /// # Safety
 /// String pointers must be valid UTF-8.  `val` must be a valid `*const Value`.
@@ -2685,7 +2686,7 @@ pub unsafe extern "C" fn rt_def_var(
     let val = unsafe { val_ref(val) }.clone();
 
     if let Some((globals, _)) = cljrs_runtime::env::callback::capture_eval_context() {
-        let var = globals.intern(ns, Arc::from(name), val);
+        let var = cljrs_runtime::tiered::def_var(&globals, ns, Arc::from(name), val);
         box_val(Value::Var(var))
     } else {
         rt_const_nil()

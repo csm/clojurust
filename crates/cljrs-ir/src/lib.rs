@@ -356,6 +356,11 @@ pub enum Const {
 
 // ── Instructions ─────────────────────────────────────────────────────────────
 
+/// The namespace of an [`Inst::DefVar`] that creates a local cell: a var that no
+/// namespace holds, through which a named `fn` or a `letfn` function calls
+/// itself. No namespace can have this name.
+pub const LOCAL_CELL_NS: &str = "<local>";
+
 /// An IR instruction. Each instruction produces at most one result (the `dst`
 /// field in variants that have one).
 ///
@@ -414,7 +419,8 @@ pub enum Inst {
     /// Dereference (@ operator).
     Deref(VarId, VarId),
 
-    /// Store to a var's root binding (`def`).
+    /// Store to a var's root binding (`def`), or create a local cell when the
+    /// namespace is [`LOCAL_CELL_NS`].
     DefVar(VarId, Arc<str>, Arc<str>, VarId), // dst(=var), ns, name, value
 
     /// `set!` on a var.
