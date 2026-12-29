@@ -95,6 +95,7 @@ src/
     arity.rs            — fresh arity ID generator
     destructure.rs      — pattern destructuring (vector, map, & rest)
     macros.rs           — macro expansion helpers
+    method_impl.rs      — inline deftype / defrecord / reify method impls, one arity per body
     syntax_quote.rs     — syntax-quote (backtick) expansion
     virtualize.rs       — let-chain virtualization: assoc/conj chains → transients
     versioned.rs        — (non-WASM) tree-walker entry point for versioned resolution
@@ -1474,9 +1475,11 @@ impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
 
-An impl fn is anonymous (`build_impl_fn`): a method name does not bind itself in
+An impl fn is anonymous (`MethodImpl::build_fn` in `method_impl.rs`): a method name does not bind itself in
 its own body, so a method that calls its own name dispatches through the
-protocol, as the impls written by `extend-type` and `extend-protocol` do.
+protocol, as the impls written by `extend-type` and `extend-protocol` do. A
+method name repeated in one form adds an arity to the same impl fn
+(`MethodImpl`); two bodies with the same arity are an error.
 
 ### `use`
 

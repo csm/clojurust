@@ -12,6 +12,7 @@ use crate::env::error::{EvalError, EvalResult};
 use crate::env::loader::load_ns;
 use crate::interp::destructure::bind_pattern;
 use crate::interp::eval::{eval_body, eval_unscoped as eval, is_special_form};
+use crate::interp::method_impl::MethodImpl;
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -2343,10 +2344,6 @@ fn eval_protocol_star(args: &[Form], env: &mut Env) -> EvalResult {
     Ok(Value::Protocol(GcPtr::new(proto)))
 }
 
-/// Build a `CljxFn` from the tail of a method-impl list: `(name [params] body...)`.
-/// `parts[0]` is the method name symbol (ignored here — caller handles it).
-/// `parts[1]` is the params vector.
-/// `parts[2..]` is the body.
 /// Bring a defrecord's FIELDS into scope in a method body, as
 /// `(let* [f (:f this) ...] body...)`.
 ///
@@ -2360,7 +2357,7 @@ fn eval_protocol_star(args: &[Form], env: &mut Env) -> EvalResult {
 /// field in Clojure, and binding it here would shadow the param instead.
 /// Returns None when there is nothing to bind, or when the first param is not
 /// a plain symbol (a destructured `this` has no name to read the fields from).
-fn synth_field_scope(
+pub(super) fn synth_field_scope(
     params_form: &Form,
     fields: &[Arc<str>],
     mutable_fields: &[Arc<str>],
@@ -2425,48 +2422,6 @@ fn synth_field_scope(
     ];
     let_forms.extend_from_slice(body);
     Some(vec![Form::new(FormKind::List(let_forms), span)])
-}
-
-fn build_impl_fn(
-    parts: &[Form],
-    fields: &[Arc<str>],
-    mutable_fields: &[Arc<str>],
-    env: &mut Env,
-) -> EvalResult<Value> {
-    if parts.len() < 2 {
-        return Err(EvalError::Runtime(
-            "protocol method impl requires params and body".into(),
-        ));
-    }
-    // parts[1] should be the params vector.
-    let params_form = &parts[1];
-    let body = &parts[2..];
-    let scoped;
-    let body: &[Form] = if fields.is_empty() {
-        body
-    } else {
-        match synth_field_scope(params_form, fields, mutable_fields, body) {
-            Some(v) => {
-                scoped = v;
-                &scoped
-            }
-            None => body,
-        }
-    };
-    let arity = parse_arity(params_form, body)?;
-    let (closed_over_names, closed_over_vals) = env.all_local_bindings();
-    // An impl must not be a named fn. A name binds itself inside its own body,
-    // so `(show [_] (show inner))` would call this impl again instead of
-    // dispatching on `inner` through the protocol.
-    let cljrs_fn = CljxFn::new(
-        None,
-        vec![arity],
-        closed_over_names,
-        closed_over_vals,
-        false,
-        Arc::clone(&env.current_ns),
-    );
-    Ok(Value::Fn(GcPtr::new_isolated(cljrs_fn)))
 }
 
 // ── binding ───────────────────────────────────────────────────────────────────
@@ -2636,7 +2591,7 @@ fn resolve_protocol_sym(env: &Env, s: &str) -> Option<GcPtr<Protocol>> {
 }
 
 /// Parse `Proto (method [params] body) ...` segments and register them under `type_tag`.
-/// Shared by `defrecord` and `reify`.
+/// Shared by `deftype`, `defrecord` and `reify`.
 fn register_impls_for_tag(
     type_tag: &Arc<str>,
     forms: &[Form],
@@ -2644,7 +2599,8 @@ fn register_impls_for_tag(
     mutable_fields: &[Arc<str>],
     env: &mut Env,
 ) -> EvalResult<()> {
-    let mut current_proto: Option<GcPtr<cljrs_value::Protocol>> = None;
+    let mut current_proto: Option<GcPtr<Protocol>> = None;
+    let mut methods: Vec<MethodImpl<'_>> = Vec::new();
 
     for form in forms {
         match &form.unmeta().kind {
@@ -2668,14 +2624,19 @@ fn register_impls_for_tag(
                     Some(s) => Arc::from(s),
                     None => continue,
                 };
-                let fn_val = build_impl_fn(parts, fields, mutable_fields, env)?;
-                proto
-                    .get()
-                    .set_implementation(type_tag.clone(), method_name, fn_val);
-                cljrs_value::bump_protocol_generation();
+                MethodImpl::add_body(&mut methods, proto, method_name, parts);
             }
             _ => {}
         }
+    }
+
+    for method in &methods {
+        let fn_val = method.build_fn(fields, mutable_fields, env)?;
+        method
+            .protocol
+            .get()
+            .set_implementation(type_tag.clone(), method.name.clone(), fn_val);
+        cljrs_value::bump_protocol_generation();
     }
     Ok(())
 }

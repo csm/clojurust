@@ -7,7 +7,7 @@
 //! bindings are its own params, while Clojure compiles the fields as instance
 //! fields of the generated class, so they are simply in scope.
 //!
-//! These cover both halves of `build_impl_fn`'s field plumbing — the synthesised
+//! These cover both halves of the inline impls' field plumbing — the synthesised
 //! `(let* [f (:f this) ...] body)` and the cases that must NOT get one (reify,
 //! extend-type, a param that already takes the field's name).
 
