@@ -471,6 +471,7 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
     ("sorted-set?", "Returns true if x is a sorted set."),
     ("list?", "Returns true if x is a PersistentList."),
     ("array?", "Returns true if x is a native array."),
+    ("bytes?", "Returns true if x is a byte array."),
     (
         "record?",
         "Returns true if x is an instance of a defrecord/deftype.",
@@ -1399,6 +1400,11 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("vec", Arity::Fixed(1), builtin_vec),
         ("object-array", Arity::Fixed(1), builtin_object_array),
         ("array?", Arity::Fixed(1), builtin_array_q),
+        (
+            "bytes?",
+            Arity::Fixed(1),
+            crate::builtins::predicates::builtin_bytes_q,
+        ),
         ("to-array", Arity::Fixed(1), builtin_to_array),
         ("to-array-2d", Arity::Fixed(1), builtin_to_array_2d),
         ("into-array", Arity::Variadic { min: 1 }, builtin_into_array),

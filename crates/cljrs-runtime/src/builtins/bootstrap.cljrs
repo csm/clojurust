@@ -856,6 +856,20 @@
 (defn associative?
   "Returns true if coll implements the associative interface (map, vector)."
   [x] (or (map? x) (vector? x)))
+(defn indexed?
+  "Returns true if coll implements nth in constant time."
+  [coll] (vector? coll))
+(defn inst?
+  "Returns true if x is an instant: a java.util.Date, which clojure.edn reads
+  from #inst."
+  [x] (instance? 'java.util.Date x))
+(defn inst-ms
+  "Returns the number of milliseconds since January 1, 1970, 00:00:00 GMT."
+  [inst] (.getTime inst))
+(defn uri?
+  "Returns true if x is a java.net.URI. No built-in value is one; a host
+  program can supply its own type under that name."
+  [x] (instance? 'java.net.URI x))
 
 ;; meta and vary-meta are native builtins (see builtins.rs)
 
