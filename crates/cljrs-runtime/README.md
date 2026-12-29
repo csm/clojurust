@@ -172,6 +172,7 @@ tests/
                                      decides against `:default`; deftype field
                                      vector from a conditional (malli shape)
   refer_clojure.rs                 — `(:refer-clojure ...)` narrowing of the core refer
+  require_reload.rs                — `require` with `:reload`; a failed load keeps `*ns*`
   sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
                                      incomparable keys error on build and update,
                                      the old collection survives (issue #514)
@@ -1473,6 +1474,17 @@ mutable, which is how `eval_set_bang` finds the instance whose cell a bare
 impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
+
+### `require`
+
+The `require` form and `(ns … (:require …))` accept the flags `:reload` and
+`:verbose` next to the libs. `:reload` loads every lib of the call through
+`env::loader::reload_ns`, which evaluates the source again; `:verbose` changes
+nothing. Any other flag, `:reload-all` included, is an error. A namespace that
+was registered from Rust has no source and stays as it is.
+
+While a lib is loaded, its `(ns …)` form changes `*ns*`. The loader gives `*ns*`
+back its earlier value when the load ends, and also when it fails.
 
 ### `use`
 

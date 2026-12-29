@@ -21,6 +21,24 @@ use cljrs_value::types::Realizer;
 /// - Versioned require: if `spec.version` is set, delegates to
 ///   `load_versioned_ns` which fetches source at the given commit.
 pub fn load_ns(globals: Arc<GlobalEnv>, spec: &RequireSpec, current_ns: &str) -> EvalResult<()> {
+    load_ns_with(globals, spec, current_ns, false)
+}
+
+/// [`load_ns`] for `(require spec :reload)`: evaluates the source again when
+/// the namespace is already loaded.  If that fails, the namespace stays loaded
+/// with what the source defined up to the error.
+///
+/// A versioned namespace is immutable and is not evaluated again.
+pub fn reload_ns(globals: Arc<GlobalEnv>, spec: &RequireSpec, current_ns: &str) -> EvalResult<()> {
+    load_ns_with(globals, spec, current_ns, true)
+}
+
+fn load_ns_with(
+    globals: Arc<GlobalEnv>,
+    spec: &RequireSpec,
+    current_ns: &str,
+    reload: bool,
+) -> EvalResult<()> {
     // Versioned require: delegate entirely to the versioned loader.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ref commit) = spec.version {
@@ -35,8 +53,8 @@ pub fn load_ns(globals: Arc<GlobalEnv>, spec: &RequireSpec, current_ns: &str) ->
 
     let ns_name = &spec.ns;
 
-    if !globals.is_loaded(ns_name)
-        && let Some(claim) = claim_or_wait(&globals, ns_name)?
+    if (reload || !globals.is_loaded(ns_name))
+        && let Some(claim) = claim_or_wait(&globals, ns_name, reload)?
     {
         let result = do_load(&globals, ns_name);
         claim.finish(result.is_ok());
@@ -96,12 +114,14 @@ impl Drop for LoadClaim<'_> {
 ///
 /// Returns `Ok(Some(claim))` if the caller claimed the namespace and must
 /// load it, then release the claim with [`LoadClaim::finish`].
-/// Returns `Ok(None)` if another computation loaded it while we waited.
+/// Returns `Ok(None)` if another computation loaded it while we waited, unless
+/// `reload` asks for a load of our own.
 /// Returns `Err` on a genuine circular require (same computation), or when
 /// waiting would block the isolate thread on one of its own parked fibers.
 pub(crate) fn claim_or_wait<'a>(
     globals: &'a GlobalEnv,
     ns_name: &Arc<str>,
+    reload: bool,
 ) -> EvalResult<Option<LoadClaim<'a>>> {
     let me = Realizer::current();
     loop {
@@ -113,7 +133,7 @@ pub(crate) fn claim_or_wait<'a>(
             None => {
                 // The previous owner may have finished between our
                 // `is_loaded` check and taking the lock.
-                if globals.is_loaded(ns_name) {
+                if !reload && globals.is_loaded(ns_name) {
                     return Ok(None);
                 }
                 loading.insert(ns_name.clone(), me);
@@ -131,13 +151,26 @@ pub(crate) fn claim_or_wait<'a>(
                 owner.ensure_can_wait().map_err(EvalError::Runtime)?;
                 drop(loading);
                 listener.wait(None);
-                if globals.is_loaded(ns_name) {
+                if !reload && globals.is_loaded(ns_name) {
                     return Ok(None);
                 }
-                // The load failed or was abandoned: loop and try to claim.
+                // The load failed or was abandoned, or we want our own: loop
+                // and try to claim.
             }
         }
     }
+}
+
+/// Run `load`, then give `*ns*` back the value it had, also when `load` fails:
+/// the `(ns ...)` form of a loaded file must not move its caller.
+pub(crate) fn keeping_current_ns<T>(globals: &GlobalEnv, load: impl FnOnce() -> T) -> T {
+    let var = globals.lookup_var("clojure.core", "*ns*");
+    let saved = var.as_ref().and_then(crate::env::dynamics::deref_var);
+    let result = load();
+    if let (Some(var), Some(saved)) = (var, saved) {
+        var.get().bind(saved);
+    }
+    result
 }
 
 /// Evaluate the source file for `ns_name`, returning Ok(()) or an error.
@@ -156,18 +189,7 @@ fn do_load(globals: &Arc<GlobalEnv>, ns_name: &Arc<str>) -> EvalResult<()> {
         if ns_name.as_ref() != "clojure.core" {
             globals.refer_core(ns_name);
         }
-        // Save and restore *ns* so the caller's namespace is not disturbed by
-        // the `(ns ...)` form in the loaded namespace's preamble.
-        let saved_ns = globals
-            .lookup_var("clojure.core", "*ns*")
-            .and_then(|v| crate::env::dynamics::deref_var(&v));
-        let result = loader(globals);
-        if let Some(saved) = saved_ns
-            && let Some(var) = globals.lookup_var("clojure.core", "*ns*")
-        {
-            var.get().bind(saved);
-        }
-        return result;
+        return keeping_current_ns(globals, || loader(globals));
     }
 
     // Resolve namespace name: check built-in registry first, then disk.
@@ -186,6 +208,11 @@ fn do_load(globals: &Arc<GlobalEnv>, ns_name: &Arc<str>) -> EvalResult<()> {
         // pure-native package has no `.cljrs`/`.cljc` file, so this is the
         // only path that brings it in via a plain `require`.
         if try_native_require(globals, ns_name)? {
+            return Ok(());
+        }
+        // A namespace registered from Rust has no source to evaluate again.
+        let ns = globals.get_or_create_ns(ns_name);
+        if globals.is_loaded(ns_name) && ns.get().source_file.lock().unwrap().is_none() {
             return Ok(());
         }
         return Err(EvalError::Runtime(format!(
@@ -213,11 +240,7 @@ fn do_load(globals: &Arc<GlobalEnv>, ns_name: &Arc<str>) -> EvalResult<()> {
     }
 
     // Evaluate the file in a new Env rooted at the namespace being loaded.
-    // Save and restore *ns* so the caller's namespace is not disturbed.
-    let saved_ns = globals
-        .lookup_var("clojure.core", "*ns*")
-        .and_then(|v| crate::env::dynamics::deref_var(&v));
-    {
+    keeping_current_ns(globals, || {
         let mut env = Env::new(globals.clone(), ns_name);
         let mut parser = cljrs_reader::Parser::new(src, file_path);
         let forms = parser.parse_all().map_err(EvalError::Read)?;
@@ -228,15 +251,8 @@ fn do_load(globals: &Arc<GlobalEnv>, ns_name: &Arc<str>) -> EvalResult<()> {
             let _alloc_frame = cljrs_gc::push_alloc_frame();
             crate::interp::eval::eval_discard(&form, &mut env).map_err(|e| annotate(e, ns_name))?;
         }
-    }
-    // Restore *ns* to the caller's namespace.
-    if let Some(saved) = saved_ns
-        && let Some(var) = globals.lookup_var("clojure.core", "*ns*")
-    {
-        var.get().bind(saved);
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Consult the native-dependency `require` loader (installed by the CLI)

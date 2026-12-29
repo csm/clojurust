@@ -200,7 +200,7 @@ pub fn ensure_versioned_ns_loaded(
         return Ok(versioned_ns_name);
     }
 
-    let Some(claim) = crate::env::loader::claim_or_wait(globals, &versioned_ns_name)? else {
+    let Some(claim) = crate::env::loader::claim_or_wait(globals, &versioned_ns_name, false)? else {
         return Ok(versioned_ns_name);
     };
 
@@ -253,10 +253,7 @@ fn do_versioned_load(
     // Evaluate all forms with a versioned commit context so that
     // same-namespace calls inside the historical source also resolve at
     // `commit` rather than HEAD.
-    let saved_ns = globals
-        .lookup_var("clojure.core", "*ns*")
-        .and_then(|v| crate::env::dynamics::deref_var(&v));
-    {
+    crate::env::loader::keeping_current_ns(globals, || {
         let mut env = Env::new_versioned(globals.clone(), versioned_ns_name, commit);
         let file_label = format!("<{base_ns}@{commit}>");
         let mut parser = cljrs_reader::Parser::new(src, file_label);
@@ -267,14 +264,8 @@ fn do_versioned_load(
                 .eval(&form, &mut env)
                 .map_err(|e| crate::env::loader::annotate(e, versioned_ns_name))?;
         }
-    }
-    if let Some(saved) = saved_ns
-        && let Some(var) = globals.lookup_var("clojure.core", "*ns*")
-    {
-        var.get().bind(saved);
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Fetch the source of `base_ns` at `commit` from git history, returning
