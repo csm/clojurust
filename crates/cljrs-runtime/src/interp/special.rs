@@ -621,7 +621,9 @@ fn eval_let(args: &[Form], env: &mut Env) -> EvalResult {
         let mut i = 0;
         while i < pairs.len() {
             // Check if this binding starts a virtualizable chain.
-            if let Some(chain) = virtualizable_chains.iter().find(|c| c.start == i) {
+            if let Some(chain) = virtualizable_chains.iter().find(|c| c.start == i)
+                && chain_calls_core(chain, &pairs, env)
+            {
                 match eval_virtualized_chain(chain, &pairs, env) {
                     Ok(()) => {
                         i += chain.len;
@@ -641,6 +643,29 @@ fn eval_let(args: &[Form], env: &mut Env) -> EvalResult {
         }
 
         eval_body(body, env)
+    })
+}
+
+/// Whether every call in `chain` is one of the core function: `assoc` and
+/// `conj` are ordinary names, which a local or a var of the namespace can take.
+fn chain_calls_core(
+    chain: &crate::interp::virtualize::LetChain,
+    pairs: &[&[Form]],
+    env: &Env,
+) -> bool {
+    let steps = &pairs[chain.start..chain.start + chain.len];
+    let is_local = |name: &str| {
+        env.has_local(name) || steps.iter().any(|step| step[0].as_symbol() == Some(name))
+    };
+    steps.iter().all(|step| {
+        let head = step[1].as_list().and_then(|call| call[0].as_symbol());
+        head.is_some_and(|head| {
+            head.contains('/')
+                || (!is_local(head)
+                    && env
+                        .lookup_var(head)
+                        .is_some_and(|var| var.get().namespace.as_ref() == "clojure.core"))
+        })
     })
 }
 
@@ -706,14 +731,14 @@ fn eval_virtualized_chain(
     };
     let root_collection = eval(&first_expr_forms[1], env)?;
 
-    // Step 2: Convert to transient.
-    let mut transient = match builtin_transient(std::slice::from_ref(&root_collection)) {
-        Ok(t) => t,
-        Err(_) => {
-            // Collection doesn't support transients (e.g., sorted map).
-            // Fall back to normal evaluation for the whole chain.
-            return eval_chain_normally(chain, pairs, env);
-        }
+    // Step 2: Convert to transient. A transient has no metadata, which `assoc`
+    // and `conj` keep, and some collections (a sorted map) have no transient.
+    let transient = match &root_collection {
+        Value::WithMeta(..) => None,
+        root => builtin_transient(std::slice::from_ref(root)).ok(),
+    };
+    let Some(mut transient) = transient else {
+        return eval_chain_normally(chain, pairs, root_collection, env);
     };
 
     // Step 3: Apply each chain operation using transient mutation.
@@ -766,17 +791,30 @@ fn eval_virtualized_chain(
     Ok(())
 }
 
-/// Fallback: evaluate a chain using normal persistent operations.
+/// Fallback: evaluate a chain using normal persistent operations. `coll` is the
+/// root collection, which is evaluated already.
 fn eval_chain_normally(
     chain: &crate::interp::virtualize::LetChain,
     pairs: &[&[Form]],
+    mut coll: Value,
     env: &mut Env,
 ) -> Result<(), EvalError> {
-    for j in 0..chain.len {
-        let pair_idx = chain.start + j;
-        let pair = pairs[pair_idx];
-        let val = eval(&pair[1], env)?;
-        bind_pattern(&pair[0], val, env)?;
+    for pair in &pairs[chain.start..chain.start + chain.len] {
+        let FormKind::List(call) = &pair[1].kind else {
+            unreachable!("chain detection ensures this is a list");
+        };
+        let mut args = vec![coll];
+        let callee = {
+            let _args_root = crate::env::gc_roots::root_values(&args);
+            eval(&call[0], env)?
+        };
+        let _callee_root = crate::env::gc_roots::root_value(&callee);
+        for arg in &call[2..] {
+            let _args_root = crate::env::gc_roots::root_values(&args);
+            args.push(eval(arg, env)?);
+        }
+        coll = crate::env::apply::apply_value(&callee, args, env)?;
+        bind_pattern(&pair[0], coll.clone(), env)?;
     }
     Ok(())
 }

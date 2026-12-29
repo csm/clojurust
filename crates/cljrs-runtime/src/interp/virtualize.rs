@@ -125,7 +125,10 @@ fn classify_call(expr: &Form) -> Option<ChainOpKind> {
     };
 
     match head {
-        "assoc" | "clojure.core/assoc" if forms.len() >= 4 => Some(ChainOpKind::Assoc),
+        // `assoc!` takes a last key without a value, and `assoc` does not.
+        "assoc" | "clojure.core/assoc" if forms.len() >= 4 && forms.len().is_multiple_of(2) => {
+            Some(ChainOpKind::Assoc)
+        }
         "conj" | "clojure.core/conj" if forms.len() >= 3 => Some(ChainOpKind::Conj),
         _ => None,
     }
