@@ -211,8 +211,17 @@ fn sq_seq(
     Ok(out)
 }
 
+/// Whether the unqualified symbol `s` names nothing in a namespace: a special
+/// symbol of Clojure such as `&`, interop (`.method`, `.-field`, `..`), or a
+/// class name with its package (`java.util.UUID`, `java.util.Date.`).
+fn stands_for_itself(s: &str) -> bool {
+    crate::builtins::special::CLOJURE_SPECIAL_SYMBOLS.contains(&s)
+        || s.strip_suffix('.').unwrap_or(s).contains('.')
+}
+
 /// Qualify a symbol name for use inside syntax-quote.
 ///
+/// - Names no namespace owns → kept as-is, see [`stands_for_itself`].
 /// - `foo#` → unique gensym `foo__N__auto__` (same N within one backtick).
 /// - `alias/foo` → resolved through the current ns's `:require :as` aliases
 ///   to `real-ns/foo`, exactly like `::alias/kw` and `(binding [alias/*x*
@@ -238,8 +247,7 @@ fn qualify_symbol(
         }
         return s.to_string();
     }
-    // Special literals.
-    if matches!(s, "nil" | "true" | "false") {
+    if matches!(s, "nil" | "true" | "false") || stands_for_itself(s) {
         return s.to_string();
     }
     // Auto-gensym: `foo#`.
