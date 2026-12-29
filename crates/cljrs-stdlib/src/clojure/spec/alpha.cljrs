@@ -392,22 +392,7 @@
 ;; un-variants the map key is `(keyword (name k))` and the validating spec is
 ;; the qualified k; `un-map` below carries that unqualified→qualified mapping.
 ;;
-;; Records (TypeInstance) are supported as maps: `seq` yields their fields as
-;; map entries, `assoc` preserves their type tag, and presence checks go
-;; through `get` with a sentinel because `contains?` has no record support in
-;; this runtime.
-
-(def ^:private sentinel ::not-found)
-
-(defn- has-key?
-  "Presence check that works on maps AND records — `contains?` has no
-  TypeInstance arm in this runtime, `get` does."
-  [m k]
-  (not= (get m k sentinel) sentinel))
-
-(defn- map-like?
-  [x]
-  (or (map? x) (record? x)))
+;; A record is a map here too, and `assoc` preserves its type.
 
 (defn- key-present?
   "Evaluates a :req/:req-un element — a qualified keyword or a nested
@@ -416,7 +401,7 @@
   [m form un?]
   (cond
     (keyword? form)
-    (has-key? m (if un? (keyword (name form)) form))
+    (contains? m (if un? (keyword (name form)) form))
 
     (seq? form)
     (let [op (name (first form))]
@@ -456,7 +441,7 @@
 
 (extend-type KeysSpec Spec
   (conform* [spec x]
-    (if (not (map-like? x))
+    (if (not (map? x))
       ::invalid
       (if (not (and (every? (fn [f] (key-present? x f false)) (:req spec))
                     (every? (fn [f] (key-present? x f true)) (:req-un spec))))
@@ -475,7 +460,7 @@
                 (recur ret (next entries))))
             ret)))))
   (unform* [spec x]
-    (if (not (map-like? x))
+    (if (not (map? x))
       x
       (loop [ret x entries (seq x)]
         (if entries
@@ -488,7 +473,7 @@
               (recur ret (next entries))))
           ret))))
   (explain* [spec path via in x]
-    (if (not (map-like? x))
+    (if (not (map? x))
       [(problem path 'clojure.core/map? x via in)]
       (let [req-probs (keep (fn [f]
                               (when (not (key-present? x f false))

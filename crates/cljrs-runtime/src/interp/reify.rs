@@ -8,7 +8,7 @@ use crate::env::error::EvalResult;
 use crate::interp::special::parse_method_impls;
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
-use cljrs_value::{InstanceMethod, InstanceMethods, MapValue, TypeInstance, Value};
+use cljrs_value::{DatatypeKind, InstanceMethod, InstanceMethods, MapValue, TypeInstance, Value};
 
 /// Make an instance whose methods close over the locals in scope here.
 ///
@@ -26,6 +26,7 @@ pub(super) fn eval_reify(type_tag: Arc<str>, impls: &[Form], env: &mut Env) -> E
     }
     Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
         type_tag,
+        kind: DatatypeKind::Reify,
         fields: MapValue::empty(),
         mutable: None,
         methods: Some(InstanceMethods::new(methods)),

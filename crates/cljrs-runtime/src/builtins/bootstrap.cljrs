@@ -1965,8 +1965,10 @@
             `(make-type-instance (str ~tsym) ~immm)))
        ~tsym)))
 
-;; defrecord: like deftype but fields are always immutable and it also gets the
-;; map constructor `map->T`. Same macro-over-deftype* shape.
+;; defrecord: like deftype but fields are always immutable, `:record` marks the
+;; type as a map, and it also gets the map constructor `map->T`. A record always
+;; has its fields, so `map->T` gives nil to those that the map lacks. Same
+;; macro-over-deftype* shape.
 (defmacro defrecord [tsym fields & impls]
   (let [tname (str tsym)
         pos   (symbol (str "->" tsym))
@@ -1974,11 +1976,12 @@
         bare  (fn [f] (symbol (name f)))
         kw    (fn [f] (keyword (name f)))
         plain (mapv bare fields)
-        fmap  (zipmap (map kw fields) (map bare fields))]
+        fmap  (zipmap (map kw fields) (map bare fields))
+        nils  (zipmap (map kw fields) (repeat nil))]
     `(do
-       (def ~tsym (symbol (deftype* ~tsym ~plain ~@impls)))
-       (defn ~pos [~@plain] (make-type-instance (str ~tsym) ~fmap))
-       (defn ~mapc [m#] (make-type-instance (str ~tsym) m#))
+       (def ~tsym (symbol (deftype* ~tsym ~plain :record ~@impls)))
+       (defn ~pos [~@plain] (make-record-instance (str ~tsym) ~fmap))
+       (defn ~mapc [m#] (make-record-instance (str ~tsym) (merge ~nils m#)))
        ~tsym)))
 
 ;; reify: an anonymous, field-less instance whose methods close over the

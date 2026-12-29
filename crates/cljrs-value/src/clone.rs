@@ -63,7 +63,9 @@ use crate::collections::{
 use crate::error::ValueError;
 use crate::shared::{ByteBlob, SharedAtom, SharedValue};
 use crate::types::DelayState;
-use crate::{Keyword, MapValue, PersistentList, PersistentQueue, SetValue, Symbol, Value};
+use crate::{
+    DatatypeKind, Keyword, MapValue, PersistentList, PersistentQueue, SetValue, Symbol, Value,
+};
 use cljrs_gc::{GcPtr, MemoryCharge, MemoryClass};
 
 // ── Error ────────────────────────────────────────────────────────────────────
@@ -211,6 +213,7 @@ pub enum SerializedValue {
     // Records
     TypeInstance {
         type_tag: Arc<str>,
+        kind: DatatypeKind,
         fields: Vec<(SerializedValue, SerializedValue)>,
     },
 
@@ -412,7 +415,9 @@ impl SerializedValue {
             | SerializedValue::HashMap(p)
             | SerializedValue::SortedMap(p) => pairs(p),
 
-            SerializedValue::TypeInstance { type_tag, fields } => type_tag.len() + pairs(fields),
+            SerializedValue::TypeInstance {
+                type_tag, fields, ..
+            } => type_tag.len() + pairs(fields),
 
             SerializedValue::ChunkedCons { items, rest } => {
                 items
@@ -923,6 +928,7 @@ fn ser(v: &Value, b: &mut Budget) -> Result<SerializedValue, CloneError> {
             };
             Ok(SerializedValue::TypeInstance {
                 type_tag: ti.type_tag.clone(),
+                kind: ti.kind,
                 fields,
             })
         }
@@ -1240,7 +1246,11 @@ pub fn deserialize(sv: SerializedValue) -> Value {
             deserialize(*rest),
         ),
 
-        SerializedValue::TypeInstance { type_tag, fields } => {
+        SerializedValue::TypeInstance {
+            type_tag,
+            kind,
+            fields,
+        } => {
             use crate::value::TypeInstance;
             let pairs: Vec<(Value, Value)> = fields
                 .into_iter()
@@ -1248,6 +1258,7 @@ pub fn deserialize(sv: SerializedValue) -> Value {
                 .collect();
             Value::TypeInstance(GcPtr::new(TypeInstance {
                 type_tag,
+                kind,
                 fields: MapValue::from_pairs(pairs),
                 mutable: None,
                 methods: None,

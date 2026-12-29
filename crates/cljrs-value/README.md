@@ -787,11 +787,20 @@ Owner-aware callers use `Realizer::ensure_can_wait` before a potentially unsafe 
 ### `TypeInstance` (Phase 6-ext — defrecord/deftype/reify)
 
 ```rust
+pub enum DatatypeKind { Record, Type, Reify }
 pub struct TypeInstance {
     pub type_tag: Arc<str>,                        // type name, or a gensym for reify
+    pub kind: DatatypeKind,                        // the form that made it
     pub fields: MapValue,                          // keyword → value (immutable fields)
     pub mutable: Option<GcPtr<crate::types::Atom>>, // keyword → value, deftype only
     pub methods: Option<InstanceMethods>,          // reify only
+}
+impl TypeInstance {
+    pub fn is_record(&self) -> bool;
+    pub fn with_fields(&self, fields: MapValue) -> Self; // same type, other fields
+}
+impl Value {
+    pub fn as_map(&self) -> Option<&MapValue>;     // a map or a record, through metadata
 }
 ```
 
@@ -799,6 +808,10 @@ Used by `defrecord` (named type_tag, generates `->Name`/`map->Name` constructors
 `deftype` (named type_tag, `->Name` only), and `reify` (gensym'd type_tag, no
 constructors).  Supports keyword field access `(:field rec)`, `get`, `assoc`
 (returns new TypeInstance), and `count`.
+
+Only a `Record` is a map to Clojure code: `Value::as_map` gives its fields, and
+`is_coll` is true for it.  The other two kinds keep their fields in the same
+place, but have no such view, so `map?`, `keys` and `conj` do not take them.
 
 `methods` holds the impls of a `reify` instance, which close over the locals of
 the evaluation that made it.  Protocol dispatch, `satisfies?` and the compiled

@@ -10,7 +10,7 @@ use crate::env::error::EvalResult;
 use crate::mode::{ExecutionMode, TierState};
 use cljrs_gc::{GcConfig, GcPtr};
 use cljrs_reader::Form;
-use cljrs_value::{CljxFn, Keyword, Namespace, ReferClojureFilter, Value, Var};
+use cljrs_value::{CljxFn, DatatypeKind, Keyword, Namespace, ReferClojureFilter, Value, Var};
 // ── RequireSpec / RequireRefer ─────────────────────────────────────────────────
 
 /// How symbols should be referred into the requiring namespace.
@@ -107,10 +107,10 @@ pub struct GlobalEnv {
     /// Signalled whenever a namespace finishes loading (or fails).  A
     /// parking event: a waiting fiber parks, a plain thread blocks.
     pub loading_done: cljrs_value::parking::Event,
-    /// Constructor fields of each `deftype`/`defrecord`, keyed by type tag, as
-    /// `(name, mutable?)`. `new` reads it, so constructing a type does not
-    /// depend on the user-visible `->Name` var.
-    type_fields: RwLock<HashMap<Arc<str>, TypeFields>>,
+    /// Kind and constructor fields of each `deftype`/`defrecord`, keyed by type
+    /// tag, the fields as `(name, mutable?)`. `new` reads it, so constructing a
+    /// type does not depend on the user-visible `->Name` var.
+    type_fields: RwLock<HashMap<Arc<str>, (DatatypeKind, TypeFields)>>,
     /// Built-in namespace sources embedded in the binary.
     /// Checked by `load_ns` before falling back to source-path search.
     pub builtin_sources: RwLock<HashMap<Arc<str>, &'static str>>,
@@ -298,14 +298,18 @@ impl GlobalEnv {
         *self.source_paths.write().unwrap() = paths;
     }
 
-    /// Record the constructor fields of the type tagged `tag`, replacing those
-    /// of an earlier definition.
-    pub fn register_type_fields(&self, tag: Arc<str>, fields: TypeFields) {
-        self.type_fields.write().unwrap().insert(tag, fields);
+    /// Record the kind and the constructor fields of the type tagged `tag`,
+    /// replacing those of an earlier definition.
+    pub fn register_type_fields(&self, tag: Arc<str>, kind: DatatypeKind, fields: TypeFields) {
+        self.type_fields
+            .write()
+            .unwrap()
+            .insert(tag, (kind, fields));
     }
 
-    /// The constructor fields of the type tagged `tag`, if it was defined.
-    pub fn type_fields(&self, tag: &str) -> Option<TypeFields> {
+    /// The kind and the constructor fields of the type tagged `tag`, if it was
+    /// defined.
+    pub fn type_fields(&self, tag: &str) -> Option<(DatatypeKind, TypeFields)> {
         self.type_fields.read().unwrap().get(tag).cloned()
     }
 

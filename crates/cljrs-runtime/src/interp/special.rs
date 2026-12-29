@@ -19,8 +19,8 @@ use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
 use cljrs_value::error::ExceptionInfo;
 use cljrs_value::{
-    CljxFn, CljxFnArity, Keyword, MapValue, Protocol, ProtocolMethod, ReferClojureFilter, TypeHint,
-    Value, ValueError,
+    CljxFn, CljxFnArity, DatatypeKind, Keyword, MapValue, Protocol, ProtocolMethod,
+    ReferClojureFilter, TypeHint, Value, ValueError,
 };
 
 /// Dispatch to the right special-form handler.
@@ -2516,7 +2516,7 @@ fn parse_field_specs(form: &Form, ctx: &str) -> EvalResult<Vec<(Arc<str>, bool)>
 ///
 /// With `:reify` in place of the field vector it makes an instance instead.
 fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
-    // (deftype* TypeName [field ...] Proto (method [this] body) ...)
+    // (deftype* TypeName [field ...] :record? Proto (method [this] body) ...)
     // (deftype* TypeName :reify Proto (method [this] body) ...)
     if args.len() < 2 {
         return Err(EvalError::Runtime(
@@ -2540,12 +2540,24 @@ fn eval_deftype_star(args: &[Form], env: &mut Env) -> EvalResult {
         .map(|(n, _)| n.clone())
         .collect();
 
+    // `defrecord` marks its type with `:record` after the fields, so that `new`
+    // makes the same kind of instance as `->T`.
+    let is_record = matches!(
+        args.get(2).map(|f| &f.unmeta().kind),
+        Some(FormKind::Keyword(k)) if k == "record"
+    );
+    let (kind, impls) = if is_record {
+        (DatatypeKind::Record, &args[3..])
+    } else {
+        (DatatypeKind::Type, &args[2..])
+    };
+    env.globals
+        .register_type_fields(type_tag.clone(), kind, specs.into());
+
     // Register protocol/interface method impls, with the fields in scope in
     // each body. Mutable fields read through the live cell and are writable
     // with `set!`.
-    env.globals
-        .register_type_fields(type_tag.clone(), specs.into());
-    register_impls_for_tag(&type_tag, &args[2..], &field_names, &mutable_names, env)?;
+    register_impls_for_tag(&type_tag, impls, &field_names, &mutable_names, env)?;
     // Return the minted tag: the `deftype` and `defrecord` macros feed it
     // straight to `def`, so the tag has a single source.
     Ok(Value::string(type_tag.to_string()))

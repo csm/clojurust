@@ -13,9 +13,7 @@ use cljrs_gc::GcPtr;
 use cljrs_runtime::builtins::chunk;
 use cljrs_value::keyword::Keyword;
 use cljrs_value::value::{MapValue, PrintValue, SetValue};
-use cljrs_value::{
-    CljxCons, PersistentHashSet, PersistentList, PersistentVector, Symbol, TypeInstance, Value,
-};
+use cljrs_value::{CljxCons, PersistentHashSet, PersistentList, PersistentVector, Symbol, Value};
 
 use std::sync::{Arc, OnceLock};
 
@@ -2119,15 +2117,9 @@ pub unsafe extern "C" fn rt_assoc(
             Err(e) => throw_str(e.to_string()),
         },
         Value::TypeInstance(ti) => {
-            let mut fields = ti.get().fields.clone();
-            fields = fields.assoc(k, v);
+            let fields = ti.get().fields.assoc(k, v);
             box_coll_val(apply_meta(
-                Value::TypeInstance(alloc_inner_coll(TypeInstance {
-                    type_tag: ti.get().type_tag.clone(),
-                    fields,
-                    mutable: ti.get().mutable.clone(),
-                    methods: ti.get().methods.clone(),
-                })),
+                Value::TypeInstance(alloc_inner_coll(ti.get().with_fields(fields))),
                 meta,
             ))
         }
@@ -2883,10 +2875,7 @@ pub unsafe extern "C" fn rt_is_vector(v: *const Value) -> *const Value {
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_is_map(v: *const Value) -> *const Value {
-    intern_bool(matches!(
-        unsafe { val_ref(v) }.unwrap_meta(),
-        Value::Map(_) | Value::TypeInstance(_)
-    ))
+    intern_bool(unsafe { val_ref(v) }.as_map().is_some())
 }
 
 // ── Identity ────────────────────────────────────────────────────────────────

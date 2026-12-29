@@ -81,6 +81,7 @@ src/
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
     new.rs              — (new Type ...) construction dispatch
     predicates.rs       — type predicates over the native representation (bytes?)
+    records.rs          — the defrecord constructor, record?, dissoc on a record
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins
@@ -1405,11 +1406,12 @@ two of the seven primitives actually do:
 
 | primitive | kind | why it is irreducible |
 |---|---|---|
-| `deftype*` | special form | mints a type tag and registers method impls with the fields in scope; returns the tag. With `:reify` in place of the fields, returns an instance that carries its own methods |
+| `deftype*` | special form | mints a type tag and registers method impls with the fields in scope; returns the tag. With `:record` after the fields, the type is a record. With `:reify` in place of the fields, returns an instance that carries its own methods |
 | `protocol*` | special form | mints a `Protocol` in the CURRENT namespace — `Protocol.ns` qualifies the method symbol that extend-via-metadata dispatch looks up |
 | `protocol-fn` | builtin fn | the dispatch `ProtocolFn` for one method, arity read back out of the protocol's own spec |
 | `extend` | builtin fn | writes `{method → fn}` into `Protocol.impls` under a type tag; Clojure's own signature |
-| `make-type-instance`, `make-type-instance-mut` | builtin fns | construct a `TypeInstance` (the latter with interior-mutable cells) |
+| `make-type-instance`, `make-type-instance-mut` | builtin fns | construct a `deftype` instance (the latter with interior-mutable cells) |
+| `make-record-instance` | builtin fn | constructs a `defrecord` instance |
 | `multi-fn` | builtin fn | mints a `MultiFn` with an optional default dispatch value |
 | `add-method` | builtin fn | writes one entry into `MultiFn.methods`, keyed exactly as `remove-method` reads it |
 
@@ -1500,11 +1502,13 @@ transaction policy denies it, as it does `require`.
 
 ### Constructor syntax (`new`, `Name.`)
 
-`deftype*` records each type's constructor fields in `GlobalEnv`
-(`register_type_fields(tag, TypeFields)` / `type_fields(tag)`, where
-`TypeFields = Arc<[(Arc<str>, bool)]>` of name and mutability). `new`
+`deftype*` records each type's kind and constructor fields in `GlobalEnv`
+(`register_type_fields(tag, DatatypeKind, TypeFields)` / `type_fields(tag)`,
+where `TypeFields = Arc<[(Arc<str>, bool)]>` of name and mutability). `new`
 (`builtins/new.rs`) builds the instance from them, so it does not go through the
-user-visible `->Name` var; a wrong field count is an `ArityError`.
+user-visible `->Name` var; a wrong field count is an `ArityError`. `dissoc`
+(`builtins/records.rs`) reads the same fields: a record without one of them is a
+plain map.
 
 `interp::macros::rewrite_constructor(head, args, env, shadowed,
 known_type_only)` is the single rewrite every tier uses: `(Name. args…)` →

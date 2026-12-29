@@ -12,6 +12,7 @@ pub mod chunk;
 pub mod form;
 mod new;
 mod predicates;
+mod records;
 mod regex;
 pub mod special;
 mod taps;
