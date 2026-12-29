@@ -122,6 +122,65 @@ fn shadowing_one_field_leaves_the_others_bound() {
     );
 }
 
+#[test]
+fn a_name_bound_by_a_destructured_or_hinted_param_shadows_the_field() {
+    for param in [
+        "{:keys [a]}",
+        "{:keys [:n/a]}",
+        "{:n/keys [a]}",
+        "{:keys [z] :or {z 0} :as a}",
+        "{a :a}",
+        "{[a] :v}",
+        "[a]",
+        "[_ & a]",
+        "^long a",
+    ] {
+        let src = format!(
+            "(defprotocol P (pick [this x]))
+             (defrecord R [a b] P (pick [_ {param}] [(= a :field) b]))
+             (pr-str (pick (->R :field :other) nil))"
+        );
+        assert_eq!(eval_pr(&src), "[false :other]", "param {param}");
+    }
+}
+
+#[test]
+fn an_or_default_reads_the_field_it_does_not_shadow() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (pick [this x]))
+             (defrecord R [a b] P (pick [_ {:keys [z] :or {z 1}}] [a b z]))
+             (pr-str (pick (->R :field :other) {}))"
+        ),
+        "[:field :other 1]"
+    );
+}
+
+#[test]
+fn fields_are_reachable_when_a_param_reuses_the_name_of_the_instance() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (pick [this x]))
+             (deftype T [a ^:unsynchronized-mutable b]
+               P (pick [_ _] (set! b (inc b)) [a b _]))
+             (pr-str (pick (->T :field 1) :param))"
+        ),
+        "[:field 2 :param]"
+    );
+}
+
+#[test]
+fn fields_are_reachable_when_the_instance_has_a_hint() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (describe [this]))
+             (defrecord R [a] P (describe [^R this] [a (:a this)]))
+             (pr-str (describe (->R 1)))"
+        ),
+        "[1 1]"
+    );
+}
+
 // ── Forms that must NOT get a field scope ────────────────────────────────────
 
 #[test]

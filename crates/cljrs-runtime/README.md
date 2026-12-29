@@ -1475,11 +1475,16 @@ impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
 
-An impl fn is anonymous (`MethodImpl::build_fn` in `method_impl.rs`): a method name does not bind itself in
-its own body, so a method that calls its own name dispatches through the
-protocol, as the impls written by `extend-type` and `extend-protocol` do. A
-method name repeated in one form adds an arity to the same impl fn
-(`MethodImpl`); two bodies with the same arity are an error.
+An impl fn is anonymous (`MethodImpl::build_fn` in `method_impl.rs`): a method
+name does not bind itself in its own body, so a method that calls its own name
+dispatches through the protocol, as the impls written by `extend-type` and
+`extend-protocol` do. A method name repeated in one form adds an arity to the
+same impl fn (`MethodImpl`); two bodies with the same arity are an error.
+
+A param shadows a field of the same name wherever its binding form binds that
+name (`method_impl::binds`), so `[_ {:keys [x]}]` hides the field `x`. When a
+later param reuses the name of the instance param, as in `[_ _]`, the instance
+param gets a hidden name, and the fields still read from it.
 
 ### `use`
 

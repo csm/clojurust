@@ -12,7 +12,7 @@ use crate::env::error::{EvalError, EvalResult};
 use crate::env::loader::load_ns;
 use crate::interp::destructure::bind_pattern;
 use crate::interp::eval::{eval_body, eval_unscoped as eval, is_special_form};
-use crate::interp::method_impl::MethodImpl;
+use crate::interp::method_impl::{MethodImpl, binds};
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -2353,8 +2353,9 @@ fn eval_protocol_star(args: &[Form], env: &mut Env) -> EvalResult {
 /// fields as instance fields of the generated class, so they are simply in
 /// scope.
 ///
-/// A field whose name a PARAM already takes is skipped: the param shadows the
-/// field in Clojure, and binding it here would shadow the param instead.
+/// A field whose name a PARAM already takes, directly or by destructuring, is
+/// skipped: the param shadows the field in Clojure, and binding it here would
+/// shadow the param instead.
 /// Returns None when there is nothing to bind, or when the first param is not
 /// a plain symbol (a destructured `this` has no name to read the fields from).
 pub(super) fn synth_field_scope(
@@ -2363,27 +2364,16 @@ pub(super) fn synth_field_scope(
     mutable_fields: &[Arc<str>],
     body: &[Form],
 ) -> Option<Vec<Form>> {
-    let param_forms = match &params_form.kind {
-        FormKind::Vector(v) => v,
+    let param_forms = params_form.as_vector()?;
+    let this_name = match &param_forms.first()?.unmeta().kind {
+        FormKind::Symbol(s) => s.clone(),
         _ => return None,
     };
-    let this_name = match param_forms.first().map(|f| &f.kind) {
-        Some(FormKind::Symbol(s)) => s.clone(),
-        _ => return None,
-    };
-    let param_names: Vec<&str> = param_forms
-        .iter()
-        .filter_map(|f| match &f.kind {
-            FormKind::Symbol(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .collect();
-
     let span = params_form.span.clone();
     let is_mut = |name: &str| mutable_fields.iter().any(|m| m.as_ref() == name);
     let mut bindings: Vec<Form> = Vec::new();
     for field in fields {
-        if param_names.contains(&field.as_ref()) {
+        if param_forms.iter().any(|p| binds(p, field)) {
             continue;
         }
         bindings.push(Form::new(FormKind::Symbol(field.to_string()), span.clone()));

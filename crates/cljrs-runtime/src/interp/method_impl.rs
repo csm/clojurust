@@ -3,6 +3,7 @@
 //! These forms repeat the method name once per arity, so the bodies of one
 //! method are collected first and then become the arities of one fn.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::env::env::Env;
@@ -10,7 +11,8 @@ use crate::env::error::{EvalError, EvalResult};
 use crate::interp::special::{parse_arity, synth_field_scope};
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
-use cljrs_value::{CljxFn, CljxFnArity, Protocol, Value};
+use cljrs_reader::form::FormKind;
+use cljrs_value::{CljxFn, CljxFnArity, Keyword, Protocol, Value};
 
 /// One method of a datatype form, with every body written for it.
 pub(super) struct MethodImpl<'a> {
@@ -92,10 +94,61 @@ fn parse_impl_arity(
             "protocol method impl requires params and body".into(),
         ));
     };
-    let scoped = if fields.is_empty() {
-        None
-    } else {
-        synth_field_scope(params_form, fields, mutable_fields, body)
-    };
-    parse_arity(params_form, scoped.as_deref().unwrap_or(body))
+    if fields.is_empty() {
+        return parse_arity(params_form, body);
+    }
+    let params_form = name_instance_param(params_form);
+    let scoped = synth_field_scope(&params_form, fields, mutable_fields, body);
+    parse_arity(&params_form, scoped.as_deref().unwrap_or(body))
+}
+
+/// The name the instance param takes when a later param reuses its own.
+const SHADOWED_INSTANCE: &str = "__impl_this__";
+
+/// Give the instance param of `[_ _]` a name that still reaches the instance.
+/// The source name stays bound to the later param, as in Clojure, but the
+/// fields have to be read from the first one.
+fn name_instance_param(params_form: &Form) -> Cow<'_, Form> {
+    if let Some([instance, others @ ..]) = params_form.as_vector()
+        && let Some(name) = instance.as_symbol()
+        && others.iter().any(|p| binds(p, name))
+    {
+        let span = instance.span.clone();
+        let mut params = vec![Form::new(FormKind::Symbol(SHADOWED_INSTANCE.into()), span)];
+        params.extend_from_slice(others);
+        return Cow::Owned(Form::new(
+            FormKind::Vector(params),
+            params_form.span.clone(),
+        ));
+    }
+    Cow::Borrowed(params_form)
+}
+
+/// Whether the binding form `pattern` binds `name`, at any depth.
+pub(super) fn binds(pattern: &Form, name: &str) -> bool {
+    match &pattern.kind {
+        FormKind::Symbol(s) => s == name,
+        FormKind::Meta(_, inner) => binds(inner, name),
+        FormKind::Vector(items) => items.iter().any(|p| binds(p, name)),
+        FormKind::Map(entries) => entries.as_chunks::<2>().0.iter().any(|[key, value]| {
+            let FormKind::Keyword(directive) = &key.kind else {
+                return binds(key, name);
+            };
+            match Keyword::parse(directive).name.as_ref() {
+                "as" => binds(value, name),
+                // `{:keys [a/b]}` binds `b`.
+                "keys" | "strs" | "syms" => value.as_vector().is_some_and(|keys| {
+                    keys.iter().any(|key| match &key.kind {
+                        FormKind::Symbol(k) | FormKind::Keyword(k) | FormKind::AutoKeyword(k) => {
+                            Keyword::parse(k).name.as_ref() == name
+                        }
+                        _ => false,
+                    })
+                }),
+                // `:or` names locals bound elsewhere in the pattern.
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
 }
