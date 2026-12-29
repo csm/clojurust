@@ -271,6 +271,33 @@ fn hierarchy_method_key_with_tables(
     }
 }
 
+/// The method of `mf` for a dispatch value: the one registered for the value
+/// itself, else an inherited one, else the default method.
+///
+/// The caller keeps `dispatch_val` rooted.
+pub(crate) fn find_method(
+    mf: &cljrs_value::MultiFn,
+    dispatch_val: &Value,
+    globals: &GlobalEnv,
+) -> EvalResult<Option<Value>> {
+    let key = format!("{dispatch_val}");
+    if let Some(exact) = mf.method(&key) {
+        return Ok(Some(exact));
+    }
+    let hierarchy = global_hierarchy_snapshot(globals);
+    let method_generation = mf.method_generation();
+    if let Some(cached) = mf.cached_method(&key, hierarchy.generation, method_generation) {
+        return Ok(mf.method(&cached));
+    }
+    let method_key = hierarchy_method_key(mf, dispatch_val, &hierarchy)?
+        .unwrap_or_else(|| mf.default_dispatch.clone());
+    let method = mf.method(&method_key);
+    if method.is_some() {
+        mf.cache_method(key, method_key, hierarchy.generation, method_generation);
+    }
+    Ok(method)
+}
+
 /// Return the canonical type tag for a value (used by protocol dispatch).
 pub fn type_tag_of(val: &Value) -> Arc<str> {
     match val.unwrap_meta() {
@@ -620,54 +647,12 @@ fn apply_value_inner(
             let dispatch_val = apply_with(&mf_ref.dispatch_fn, args.clone(), tail.clone(), env)?;
             let _dispatch_root = crate::env::gc_roots::root_value(&dispatch_val);
             cljrs_gc::safepoint();
-            let key = format!("{}", dispatch_val);
-            let exact = mf_ref.method(&key);
-            let impl_fn = match exact {
-                Some(f) => f,
-                None => {
-                    let hierarchy = global_hierarchy_snapshot(&env.globals);
-                    let method_generation = mf_ref.method_generation();
-                    let cached =
-                        mf_ref.cached_method(&key, hierarchy.generation, method_generation);
-                    let method_key = match cached {
-                        Some(cached) => cached,
-                        None => {
-                            let inherited =
-                                hierarchy_method_key(mf_ref, &dispatch_val, &hierarchy)?;
-                            let resolved = match inherited {
-                                Some(k) => k,
-                                None if mf_ref
-                                    .methods
-                                    .lock()
-                                    .unwrap()
-                                    .contains_key(&mf_ref.default_dispatch) =>
-                                {
-                                    mf_ref.default_dispatch.clone()
-                                }
-                                None => {
-                                    return Err(EvalError::Runtime(format!(
-                                        "No method in multimethod '{}' for dispatch value {}",
-                                        mf_ref.name, key
-                                    )));
-                                }
-                            };
-                            mf_ref.cache_method(
-                                key.clone(),
-                                resolved.clone(),
-                                hierarchy.generation,
-                                method_generation,
-                            );
-                            resolved
-                        }
-                    };
-                    mf_ref.method(&method_key).ok_or_else(|| {
-                        EvalError::Runtime(format!(
-                            "No method in multimethod '{}' for dispatch value {}",
-                            mf_ref.name, key
-                        ))
-                    })?
-                }
-            };
+            let impl_fn = find_method(mf_ref, &dispatch_val, &env.globals)?.ok_or_else(|| {
+                EvalError::Runtime(format!(
+                    "No method in multimethod '{}' for dispatch value {}",
+                    mf_ref.name, dispatch_val
+                ))
+            })?;
             let _impl_root = crate::env::gc_roots::root_value(&impl_fn);
             drop(_args_root);
             apply_with(&impl_fn, args, tail.take(), env)
