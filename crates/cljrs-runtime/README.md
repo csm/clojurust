@@ -80,6 +80,7 @@ src/
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
     new.rs              — (new Type ...) construction dispatch
+    predicates.rs       — type predicates over the native representation (bytes?)
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins

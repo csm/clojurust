@@ -1821,11 +1821,9 @@
                nil)))
 
 (defn inst-in
-  "NOT IMPLEMENTED: this runtime has no Instant/Date value type and no real
-  #inst support — the reader parses the #inst tag but
-  `crates/cljrs-runtime/src/interp/eval.rs`'s `eval_tagged_literal` just returns the
-  inner string unchanged (TODO there), and there is no `inst?` predicate
-  anywhere in builtins/bootstrap. Throws immediately with a clear message
+  "NOT IMPLEMENTED: a #inst literal in source evaluates to its inner string
+  (`eval_tagged_literal` in `crates/cljrs-runtime/src/interp/eval.rs`); only
+  clojure.edn reads one as an instant. Throws immediately with a clear message
   rather than silently misbehaving."
   [start end]
   (throw (ex-info
