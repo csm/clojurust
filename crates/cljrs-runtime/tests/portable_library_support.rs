@@ -83,3 +83,27 @@ fn compiler_flag_vars_exist() {
         "[false false :warn-on-boxed]",
     );
 }
+
+// ── Function names ───────────────────────────────────────────────────────────
+
+#[test]
+fn a_special_form_name_is_a_valid_fn_name() {
+    assert_both_tiers(
+        "(defn f [] [((fn let [x] x) 3)
+                     ((fn if ([] :none) ([x] x)) 4)])
+         (pr-str (f))",
+        "[3 4]",
+    );
+}
+
+#[test]
+fn a_special_form_name_is_a_valid_macro_name() {
+    assert_both_tiers(
+        "(ns gen)
+         (defmacro and [& forms] (vec forms))
+         (in-ns 'user)
+         (alias 'g 'gen)
+         (pr-str [(g/and 1 2) (and 1 2)])",
+        "[[1 2] 2]",
+    );
+}
