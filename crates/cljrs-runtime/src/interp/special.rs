@@ -2521,9 +2521,30 @@ fn eval_binding(args: &[Form], env: &mut Env) -> EvalResult {
         frame.insert(crate::env::dynamics::var_key_of(&var_ptr), val);
     }
 
-    let _guard = crate::env::dynamics::push_frame(frame);
-    eval_body(&args[1..], env)
-    // _guard drops here → pop_frame()
+    let outer_ns = ns_outside_binding(frame.keys(), env);
+    let guard = crate::env::dynamics::push_frame(frame);
+    let result = eval_body(&args[1..], env);
+    drop(guard);
+    if let Some(ns) = outer_ns {
+        env.current_ns = ns;
+    }
+    result
+}
+
+/// The namespace that `env` has to go back to after a `binding` of the vars
+/// `bound`. An `(ns ...)` form in the body moves `env` and sets `*ns*`; when
+/// `*ns*` is one of the bound vars, both changes end with the `binding`.
+///
+/// Public so the async evaluator can share it.
+pub fn ns_outside_binding<'a>(
+    mut bound: impl Iterator<Item = &'a crate::env::dynamics::VarKey>,
+    env: &Env,
+) -> Option<Arc<str>> {
+    let star_ns = env.globals.lookup_var("clojure.core", "*ns*")?;
+    let key = crate::env::dynamics::var_key_of(&star_ns);
+    bound
+        .any(|bound| *bound == key)
+        .then(|| env.current_ns.clone())
 }
 
 // ── deftype / defrecord shared construction ─────────────────────────────────────
@@ -2709,12 +2730,13 @@ fn register_impls_for_tag(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/// Update the root binding of `*ns*` in `clojure.core` to the current namespace.
+/// Set `*ns*` in `clojure.core` to the current namespace: its innermost
+/// `binding` if there is one, else its root.
 /// Called whenever `env.current_ns` changes (ns, in-ns, standard_env setup).
 pub fn sync_star_ns(env: &mut Env) {
     if let Some(star_ns_var) = env.globals.lookup_var("clojure.core", "*ns*") {
         let ns_ptr = env.globals.get_or_create_ns(&env.current_ns);
-        star_ns_var.get().bind(Value::Namespace(ns_ptr));
+        crate::env::dynamics::set_var(&star_ns_var, Value::Namespace(ns_ptr));
     }
 }
 

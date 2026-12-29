@@ -168,7 +168,7 @@ pub(crate) fn keeping_current_ns<T>(globals: &GlobalEnv, load: impl FnOnce() -> 
     let saved = var.as_ref().and_then(crate::env::dynamics::deref_var);
     let result = load();
     if let (Some(var), Some(saved)) = (var, saved) {
-        var.get().bind(saved);
+        crate::env::dynamics::set_var(&var, saved);
     }
     result
 }

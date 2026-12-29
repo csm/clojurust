@@ -338,16 +338,22 @@ impl Engine {
             }
         };
 
-        // Bind *1/*2/*3/*e to this session's values for the duration of the
-        // request (updated after each form so `(+ 1 2) *1` works within one
-        // message). The dynamics stack is also a GC root for the bound values.
-        let guard = star_vars.as_ref().map(|vars| {
-            let mut frame = HashMap::new();
+        // Bind *1/*2/*3/*e and *ns* to this session's values for the duration
+        // of the request (updated after each form so `(+ 1 2) *1` works within
+        // one message). The dynamics stack is also a GC root for the bound
+        // values.
+        let star_ns = globals.lookup_var("clojure.core", "*ns*");
+        let ns_value = |ns: &str| Value::Namespace(globals.get_or_create_ns(ns));
+        let mut frame = HashMap::new();
+        if let Some(vars) = &star_vars {
             for (var, val) in vars.iter().zip(session.stars.iter()) {
                 frame.insert(dynamics::var_key_of(var), val.clone());
             }
-            dynamics::push_frame(frame)
-        });
+        }
+        if let Some(var) = &star_ns {
+            frame.insert(dynamics::var_key_of(var), ns_value(&session.env.current_ns));
+        }
+        let guard = dynamics::push_frame(frame);
 
         let mut interrupted = false;
         for form in &forms {
@@ -372,6 +378,9 @@ impl Engine {
             ));
             let result = eval_form(form, &mut session.env);
             let _ = cljrs_runtime::builtins::builtins::pop_output_capture();
+            if let Some(var) = &star_ns {
+                dynamics::set_thread_local(var, ns_value(&session.env.current_ns));
+            }
             match result {
                 Ok(value) => {
                     let _ = replies.send(

@@ -173,6 +173,7 @@ tests/
                                      vector from a conditional (malli shape)
   refer_clojure.rs                 — `(:refer-clojure ...)` narrowing of the core refer
   require_reload.rs                — `require` with `:reload`; a failed load keeps `*ns*`
+  ns_binding.rs                    — `ns`, `in-ns` and `require` under a `binding` of `*ns*`
   sorted_key_compare.rs            — sorted-map/sorted-set keys use `compare`'s policy:
                                      incomparable keys error on build and update,
                                      the old collection survives (issue #514)
@@ -1485,6 +1486,11 @@ was registered from Rust has no source and stays as it is.
 
 While a lib is loaded, its `(ns …)` form changes `*ns*`. The loader gives `*ns*`
 back its earlier value when the load ends, and also when it fails.
+
+`ns`, `in-ns` and the loader write `*ns*` with `dynamics::set_var`: under a
+`binding` of `*ns*` they change the innermost binding, else the root value. The
+evaluator tracks the namespace in `Env::current_ns` too, so a `binding` of `*ns*`
+puts that back when its body ends (`special::ns_outside_binding`).
 
 ### `use`
 

@@ -37,7 +37,7 @@ Jobs for one session run one at a time, in arrival order, in both modes; spawned
 - **Output.** `max_output_bytes` (default 64 MiB) bounds the reply bytes queued for one connection but not yet written. A client that stops reading is disconnected when a reply would exceed it (a single reply larger than the limit still goes out when nothing else is queued). The eval keeps running; its later replies are dropped.
 - **Per-call budgets.** `Poller::poll_budget`, `poll_timeout_budget` and `spawn_pending_budget` take at most `budget` jobs per call and return a `PollBatch { status, jobs, budget_exhausted }`; `budget_exhausted` means the call stopped at its budget and more jobs may be waiting. The unbudgeted calls take everything queued.
 
-Each session has its own `Env` (namespace) and its own `*1`/`*2`/`*3`/`*e`, bound via the dynamic-binding stack around each request. Retained values are interned in the hidden `cljrs.nrepl.session-state` namespace so the GC traces them between evals.
+Each session has its own `Env` (namespace) and its own `*ns*` and `*1`/`*2`/`*3`/`*e`, bound via the dynamic-binding stack around each request. Retained values are interned in the hidden `cljrs.nrepl.session-state` namespace so the GC traces them between evals.
 
 ### Limitations
 

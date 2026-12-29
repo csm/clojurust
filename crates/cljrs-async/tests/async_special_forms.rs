@@ -210,6 +210,20 @@ fn binding_does_not_leak_into_other_tasks() {
     assert_eq!(out.as_deref(), Some("[42 :bound :root]"));
 }
 
+/// An `ns` or `in-ns` under a `binding` of `*ns*` survives a yield and ends
+/// with the `binding`.
+#[test]
+fn binding_of_ns_holds_the_namespace_across_a_yield() {
+    let out = run("(def seen
+                     (binding [*ns* *ns*]
+                       (in-ns 'third)
+                       (let [v (await (clojure.core.async/take! user/ch))]
+                         [v (clojure.core/ns-name clojure.core/*ns*)])))
+                   (def after 1)
+                   [seen (ns-name *ns*) user/after]");
+    assert_eq!(out.as_deref(), Some("[[42 third] user 1]"));
+}
+
 #[test]
 fn letfn_body_awaits() {
     assert_eq!(
