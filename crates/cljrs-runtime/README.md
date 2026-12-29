@@ -62,6 +62,8 @@ src/
     loader.rs           — namespace loading (require / load_ns) from source paths
     monitor.rs          — reentrant object monitors, fiber waiters, and carrier deadlock checks
     policy.rs           — capability policy for isolated transaction functions
+    print.rs            — printing a result outside the evaluator (REPL, CLI):
+                          `pr_str`, `describe_thrown`
     taps.rs             — tap> / add-tap registry
     async_hook.rs       — AsyncRuntime seam (`^:async` dispatch, fiber calls, blocking channel ops)
     depth.rs            — call-depth cap for ExecutionMode::NoGcTransaction
@@ -703,6 +705,14 @@ definitions) and then calls the namespace's natively compiled initializer, so
 the bulk of a required namespace runs as machine code rather than being
 tree-walked at startup.  `*ns*` is saved/restored around the loader so the
 caller's namespace is undisturbed.
+
+### `print` submodule
+
+`Display` for a `Value` realizes lazy sequences and unwinds when one fails, which
+ends a process with no evaluator on the stack. Front ends print through these:
+
+- `pr_str(value: &Value) -> EvalResult<String>`: roots `value`, prints it readably, and returns the error a lazy sequence in it raised
+- `describe_thrown(thrown: &Value) -> String`: the same for a thrown value in an error report; falls back to the message when its `ex-data` cannot be printed
 
 ### `gc_roots` submodule
 

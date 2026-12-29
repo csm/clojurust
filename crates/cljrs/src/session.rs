@@ -568,9 +568,17 @@ pub fn eval_form(form: &cljrs_reader::Form, env: &mut Env) -> Result<Value, Eval
     eval(form, env)
 }
 
+/// The text a result prints as. Realizing a lazy sequence in it can fail.
+pub fn printed(value: &Value) -> miette::Result<String> {
+    cljrs_runtime::env::print::pr_str(value).map_err(format_eval_error)
+}
+
 pub fn format_eval_error(e: EvalError) -> miette::Report {
     match e {
-        EvalError::Thrown(val) => miette::miette!("Unhandled exception: {}", val),
+        EvalError::Thrown(val) => miette::miette!(
+            "Unhandled exception: {}",
+            cljrs_runtime::env::print::describe_thrown(&val)
+        ),
         EvalError::UnboundSymbol(s) => miette::miette!("Unable to resolve symbol: {}", s),
         EvalError::Arity {
             name,

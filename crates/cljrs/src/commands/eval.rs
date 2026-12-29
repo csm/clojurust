@@ -17,8 +17,8 @@ pub fn run(args: Args, versioning: VersioningFlags) -> miette::Result<i32> {
     let gc_config = Arc::new(GcConfig::new());
     let globals = session::setup_globals(Vec::new(), gc_config, versioning);
     let result = session::eval_source(&args.expr, "<eval>", globals)?;
-    if result != Value::Nil {
-        println!("{}", result);
+    if !matches!(result, Value::Nil) {
+        println!("{}", session::printed(&result)?);
     }
     Ok(0)
 }
