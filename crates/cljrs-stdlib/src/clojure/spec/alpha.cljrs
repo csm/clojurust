@@ -38,31 +38,12 @@
   (explain* [spec path via in x])
   (describe* [spec]))
 
-;; ── Runtime workaround: polymorphic re-dispatch inside a method body ──────────
+;; ── Aliases of the protocol fns ───────────────────────────────────────────────
 ;;
-;; DISCOVERED RUNTIME BUG (affects any protocol, not spec-specific): every
-;; extend-type method impl fn is named after its method (`build_impl_fn` in
-;; `crates/cljrs-runtime/src/interp/special.rs` sets the fn's `name` from the method
-;; symbol), and `call_cljrs_fn` (`crates/cljrs-runtime/src/interp/apply.rs:526-534`)
-;; unconditionally self-binds that name inside the fn body on every call (the
-;; mechanism that makes named `fn`/`letfn` self-recursion work). That
-;; self-binding shadows the *global* protocol fn var for the duration of the
-;; method body — so a method impl that calls its own method name again,
-;; intending ordinary polymorphic dispatch on a *different* value (e.g.
-;; `extend-type Keyword`'s `conform*` calling `(conform* resolved-spec x)`),
-;; instead re-enters the same impl. The observable symptom depends on body
-;; shape and tail position — anywhere from an infinite loop to side effects
-;; running twice to accidentally-correct results — confirmed with minimal
-;; defprotocol/extend-type repros outside this file. Calling a
-;; *different*-named protocol method recursively (e.g. `explain*` calling
-;; `conform*`) is unaffected — only same-name recursion is shadowed.
-;;
-;; Workaround (no Rust changes needed): capture each protocol fn under a
-;; private alias *before* any extend-type runs. The alias var's name never
-;; collides with any method impl fn's own self-bound name, so looking it up
-;; from inside a method body always finds the real polymorphic ProtocolFn
-;; value instead of the self-binding. Every same-name recursive call in the
-;; extend-type bodies below uses these aliases instead of calling
+;; These aliases are no longer needed. They worked around issue #278: a method
+;; impl fn was named after its method, so an impl that called its own method
+;; name on another value re-entered itself instead of dispatching. Impl fns are
+;; anonymous now, and the bodies below could call
 ;; conform*/unform*/explain*/describe* directly.
 (def ^:private conform*-dispatch conform*)
 (def ^:private unform*-dispatch unform*)
@@ -1821,11 +1802,9 @@
                nil)))
 
 (defn inst-in
-  "NOT IMPLEMENTED: this runtime has no Instant/Date value type and no real
-  #inst support — the reader parses the #inst tag but
-  `crates/cljrs-runtime/src/interp/eval.rs`'s `eval_tagged_literal` just returns the
-  inner string unchanged (TODO there), and there is no `inst?` predicate
-  anywhere in builtins/bootstrap. Throws immediately with a clear message
+  "NOT IMPLEMENTED: a #inst literal in source evaluates to its inner string
+  (`eval_tagged_literal` in `crates/cljrs-runtime/src/interp/eval.rs`); only
+  clojure.edn reads one as an instant. Throws immediately with a clear message
   rather than silently misbehaving."
   [start end]
   (throw (ex-info

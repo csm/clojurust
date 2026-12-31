@@ -24,6 +24,7 @@ harmless.
 |---|---|
 | `clojure.string` | native helpers plus Clojure source |
 | `clojure.set` | native helpers plus Clojure source |
+| `clojure.math` | native helpers plus Clojure source |
 | `clojure.walk`, `clojure.data`, `clojure.zip`, `clojure.template` | pure Clojure |
 | `clojure.test` | pure Clojure |
 | `clojure.spec.alpha`, `clojure.spec.gen.alpha`, `clojure.spec.test.alpha` | generators are throwing stubs |
