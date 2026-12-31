@@ -798,7 +798,9 @@ pub struct TypeInstance {
 Used by `defrecord` (named type_tag, generates `->Name`/`map->Name` constructors),
 `deftype` (named type_tag, `->Name` only), and `reify` (gensym'd type_tag, no
 constructors).  Supports keyword field access `(:field rec)`, `get`, `assoc`
-(returns new TypeInstance), and `count`.
+(returns new TypeInstance), and `count`.  `assoc` goes through
+`TypeInstance::with_fields(&self, MapValue) -> ValueResult<TypeInstance>`,
+which refuses a `reify` instance, as Clojure does.
 
 `methods` holds the impls of a `reify` instance, which close over the locals of
 the evaluation that made it.  Protocol dispatch, `satisfies?` and the compiled
@@ -920,6 +922,12 @@ pub struct Protocol {
     /// Set by `(defprotocol Name :extend-via-metadata true ...)`; see dispatch
     /// note below.
     pub extend_via_metadata: bool,
+    // (private: the type tags of the `reify` forms that implement it)
+}
+impl Protocol {
+    pub fn add_reify_tag(&self, tag: &Arc<str>);
+    /// `extends?`: a direct impl or a `reify` form, without the Object fallback.
+    pub fn is_extended_by(&self, tag: &str) -> bool;
 }
 
 pub struct ProtocolMethod {

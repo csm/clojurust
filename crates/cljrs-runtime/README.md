@@ -34,7 +34,7 @@ environment's address.
 The core bootstrap includes `lazy-cat`, `reductions`, `while`, `reset-vals!`,
 and `swap-vals!`; the atom operations return the committed old and new values.
 
-Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions.
+Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions; the type of a `reify` form counts for `extends?` but not for `extenders`, as in Clojure.
 
 ## File layout
 

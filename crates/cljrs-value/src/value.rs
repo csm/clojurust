@@ -1681,6 +1681,27 @@ pub struct TypeInstance {
     pub methods: Option<crate::InstanceMethods>,
 }
 
+impl TypeInstance {
+    /// The instance that `assoc` answers with: this one, holding `fields`.
+    ///
+    /// A `reify` instance is an error, as in Clojure. It has no fields, and it
+    /// compares by its method table, which the result would share.
+    pub fn with_fields(&self, fields: MapValue) -> crate::ValueResult<Self> {
+        if self.methods.is_some() {
+            return Err(crate::ValueError::WrongType {
+                expected: "map or vector",
+                got: "reify instance".to_string(),
+            });
+        }
+        Ok(Self {
+            type_tag: self.type_tag.clone(),
+            fields,
+            mutable: self.mutable.clone(),
+            methods: None,
+        })
+    }
+}
+
 impl cljrs_gc::Trace for TypeInstance {
     fn trace(&self, visitor: &mut cljrs_gc::MarkVisitor) {
         use cljrs_gc::GcVisitor as _;

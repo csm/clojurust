@@ -3,7 +3,7 @@
 #![allow(unused)]
 
 use crate::parking::Event;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -34,6 +34,9 @@ pub struct Protocol {
     pub impls: TrackedMutex<HashMap<Arc<str>, MethodMap>>,
     #[cfg(feature = "no-gc")]
     impl_ownership: std::cell::RefCell<ImplementationOwnership>,
+    /// The type tags of the `reify` forms that implement this protocol. Their
+    /// impls are on the instances, not in `impls`.
+    reify_tags: TrackedMutex<HashSet<Arc<str>>>,
     /// `(defprotocol Name :extend-via-metadata true ...)` — when set, protocol
     /// dispatch consults the dispatch value's metadata (keyed by this
     /// protocol's `ProtocolFn`s) before falling back to type-tag impls.
@@ -54,6 +57,7 @@ impl Protocol {
             impls: TrackedMutex::new(HashMap::new()),
             #[cfg(feature = "no-gc")]
             impl_ownership: Default::default(),
+            reify_tags: TrackedMutex::new(HashSet::new()),
             extend_via_metadata,
         }
     }
@@ -104,6 +108,18 @@ impl Protocol {
     pub fn implements_type(&self, tag: &str) -> bool {
         let impls = self.impls.lock().unwrap();
         impls.contains_key(tag) || (tag != "nil" && impls.contains_key("Object"))
+    }
+
+    /// Record that the `reify` form tagged `tag` implements this protocol.
+    pub fn add_reify_tag(&self, tag: &Arc<str>) {
+        self.reify_tags.lock().unwrap().insert(tag.clone());
+    }
+
+    /// Whether the type itself extends the protocol: `extends?`, without the
+    /// Object fallback.
+    pub fn is_extended_by(&self, tag: &str) -> bool {
+        self.impls.lock().unwrap().contains_key(tag)
+            || self.reify_tags.lock().unwrap().contains(tag)
     }
 
     /// Borrow a cached implementation without allocating a composite key.
