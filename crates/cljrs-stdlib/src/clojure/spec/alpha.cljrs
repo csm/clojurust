@@ -1112,6 +1112,10 @@
 ;; anywhere in this file always hits the special form, never these macros.
 ;; External callers only reach these via an alias, e.g.
 ;; `(s/def ::x even?)`, `(s/and int? even?)`, `(s/or :i int? :s string?)`.
+;;
+;; The exception is syntax quote, which resolves `and` and `or` (but not `def`)
+;; to the macros below, as on the JVM. A template in this file that means
+;; core's must write `clojure.core/and` or `clojure.core/or`.
 
 (defmacro def
   "Given a namespace-qualified keyword or symbol k, and a spec, predicate, or
