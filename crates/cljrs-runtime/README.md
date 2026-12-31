@@ -1309,6 +1309,10 @@ and propagates lazy thunk errors, including rejected carrier waits on parked fib
 Non-seqable values return an empty vector. Destructuring and sequence consumers
 propagate these errors to their evaluator.
 
+`builtins::builtins::numeric_as_f64(&Value) -> ValueResult<f64>` converts any
+number to a double, and is an error for every other value. `clojure.math` in
+`cljrs-stdlib` reads its arguments with it.
+
 `builtins::builtins::value_to_seq(&Value) -> ValueResult<Vec<Value>>` is the
 strict form `apply` uses in every tier: it walks strings, arrays and records
 too, and rejects non-seqable values.
