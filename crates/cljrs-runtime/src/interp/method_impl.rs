@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::env::env::Env;
 use crate::env::error::{EvalError, EvalResult};
-use crate::interp::special::{parse_arity, synth_field_scope};
+use crate::interp::special::{desugar_pre_post_conditions, parse_arity, synth_field_scope};
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -69,8 +69,9 @@ impl<'a> MethodImpl<'a> {
         let (closed_over_names, closed_over_vals) = env.all_local_bindings();
         // An impl must not be a named fn. A name binds itself inside its own
         // body, so `(show [_] (show inner))` would call this impl again instead
-        // of dispatching on `inner` through the protocol.
-        let cljrs_fn = CljxFn::new(
+        // of dispatching on `inner` through the protocol. The label is only for
+        // error messages.
+        let mut cljrs_fn = CljxFn::new(
             None,
             arities,
             closed_over_names,
@@ -78,6 +79,7 @@ impl<'a> MethodImpl<'a> {
             false,
             Arc::clone(&env.current_ns),
         );
+        cljrs_fn.label = Some(self.name.clone());
         Ok(Value::Fn(GcPtr::new_isolated(cljrs_fn)))
     }
 }
@@ -98,7 +100,10 @@ fn parse_impl_arity(
         return parse_arity(params_form, body);
     }
     let params_form = name_instance_param(params_form);
-    let scoped = synth_field_scope(&params_form, fields, mutable_fields, body);
+    // The field scope wraps the body, so a `:pre`/`:post` map has to be
+    // expanded first: afterwards it is not the head of the body.
+    let checked = desugar_pre_post_conditions(body);
+    let scoped = synth_field_scope(&params_form, fields, mutable_fields, &checked);
     parse_arity(&params_form, scoped.as_deref().unwrap_or(body))
 }
 

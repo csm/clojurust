@@ -560,7 +560,8 @@ pub struct CljxFnArity {
 }
 
 pub struct CljxFn {
-    pub name: Option<Arc<str>>,
+    pub name: Option<Arc<str>>,  // bound to the fn inside its own body
+    pub label: Option<Arc<str>>, // for error messages only; set on inline protocol method impls
     pub arities: Vec<CljxFnArity>,
     pub closed_over_names: Vec<Arc<str>>,
     pub closed_over_vals: Vec<Value>,
@@ -568,6 +569,9 @@ pub struct CljxFn {
     pub is_async: bool,       // ^:async — dispatched via the async runtime when one is registered
     pub defining_ns: Arc<str>,
     pub self_ptr: Option<GcPtr<CljxFn>>, // back-pointer for named-fn pointer identity (issue #194)
+}
+impl CljxFn {
+    pub fn display_name(&self) -> &str; // name, else label, else "fn"
 }
 ```
 

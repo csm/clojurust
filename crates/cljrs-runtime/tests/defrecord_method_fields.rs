@@ -181,6 +181,37 @@ fn fields_are_reachable_when_the_instance_has_a_hint() {
     );
 }
 
+// ── `:pre` and `:post` see the fields ────────────────────────────────────────
+
+#[test]
+fn conditions_are_checked_in_a_method_of_a_type_with_fields() {
+    for form in ["defrecord", "deftype"] {
+        let src = format!(
+            "(defprotocol P (add [this x]))
+             ({form} R [low high]
+               P (add [_ x]
+                   {{:pre [(<= low x)] :post [(<= % high)]}}
+                   (inc x)))
+             (defn attempt [x]
+               (try (add (->R 0 10) x) (catch Throwable _ :failed)))
+             (pr-str (mapv attempt [-1 0 9 10]))"
+        );
+        assert_eq!(eval_pr(&src), "[:failed 1 10 :failed]", "{form}");
+    }
+}
+
+#[test]
+fn a_map_that_is_the_whole_body_is_its_value() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (describe [this]))
+             (defrecord R [a] P (describe [_] {:a a}))
+             (pr-str (describe (->R 1)))"
+        ),
+        "{:a 1}"
+    );
+}
+
 // ── Forms that must NOT get a field scope ────────────────────────────────────
 
 #[test]

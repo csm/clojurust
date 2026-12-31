@@ -442,7 +442,7 @@ fn parse_arity_with_body(
 ///    (assert (pos? %))
 ///    %)]
 /// ```
-fn desugar_pre_post_conditions(body: &[Form]) -> Vec<Form> {
+pub(super) fn desugar_pre_post_conditions(body: &[Form]) -> Vec<Form> {
     let first = match body.first() {
         Some(f) => f,
         None => return body.to_vec(),

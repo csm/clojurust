@@ -1358,7 +1358,11 @@ impl CljxFnArity {
 /// An interpreted Clojure closure with captured environment.
 #[derive(Debug, Clone)]
 pub struct CljxFn {
+    /// The name bound to this fn inside its own body.
     pub name: Option<Arc<str>>,
+    /// What errors call a fn that has no `name`. An inline protocol method has
+    /// one: a `name` there would hide the protocol fn from the body.
+    pub label: Option<Arc<str>>,
     pub arities: Vec<CljxFnArity>,
     /// Names of closed-over bindings (parallel to `closed_over_vals`).
     pub closed_over_names: Vec<Arc<str>>,
@@ -1391,6 +1395,7 @@ impl CljxFn {
     ) -> Self {
         Self {
             name,
+            label: None,
             arities,
             closed_over_names,
             closed_over_vals,
@@ -1399,6 +1404,14 @@ impl CljxFn {
             defining_ns,
             self_ptr: None,
         }
+    }
+
+    /// What to call this fn in an error message.
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.label.as_deref())
+            .unwrap_or("fn")
     }
 }
 

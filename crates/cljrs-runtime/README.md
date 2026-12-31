@@ -1481,7 +1481,12 @@ An impl fn is anonymous (`MethodImpl::build_fn` in `method_impl.rs`): a method
 name does not bind itself in its own body, so a method that calls its own name
 dispatches through the protocol, as the impls written by `extend-type` and
 `extend-protocol` do. A method name repeated in one form adds an arity to the
-same impl fn (`MethodImpl`); two bodies with the same arity are an error.
+same impl fn (`MethodImpl`); two bodies with the same arity are an error. The
+fn carries the method name as its `CljxFn::label`, so an arity error still
+names the method.
+
+A `:pre`/`:post` map in an impl is expanded before the field scope wraps the
+body, so the conditions are checked and can read the fields.
 
 A param shadows a field of the same name wherever its binding form binds that
 name (`method_impl::binds`), so `[_ {:keys [x]}]` hides the field `x`. When a

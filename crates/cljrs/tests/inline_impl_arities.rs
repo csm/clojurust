@@ -75,6 +75,34 @@ fn each_body_of_a_repeated_method_is_an_arity() {
 }
 
 #[test]
+fn an_arity_error_names_the_method() {
+    let program = r#"
+(defprotocol Area (area [this] [this scale]))
+(defrecord Rec [n] Area (area [_] n))
+(deftype Typ [n] Area (area [_] n))
+(def reified (reify Area (area [_] 1)))
+
+(defn message [x]
+  (try (area x 2) (catch Exception e (ex-message e))))
+
+(dotimes [_ 100]
+  (doseq [x [(->Rec 3) (->Typ 3) reified]]
+    (area x)
+    (assert (re-find #"\barea\b" (message x)) (message x))))
+(println :ok)
+"#;
+    for (jit, ir) in [("0", "0"), ("0", "1"), ("2", "1")] {
+        let result = run(program, jit, ir);
+        assert!(
+            result.status.success(),
+            "jit={jit} ir={ir}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), ":ok");
+    }
+}
+
+#[test]
 fn two_bodies_of_one_arity_are_an_error() {
     let program = r#"
 (defprotocol P (m [this]))
