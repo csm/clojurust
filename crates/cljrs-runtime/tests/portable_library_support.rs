@@ -76,6 +76,37 @@ fn double_statics() {
 }
 
 #[test]
+fn double_to_long_bits_has_one_nan() {
+    assert_both_tiers(
+        "(defn f [] (mapv (fn [bits] (Double/doubleToLongBits (Double/longBitsToDouble bits)))
+                          [-2251799813685248 9221120237041090561 -9223372036854775808]))
+         (pr-str (f))",
+        "[9221120237041090560 9221120237041090560 -9223372036854775808]",
+    );
+}
+
+#[test]
+fn scalb_rounds_once() {
+    // The first result is just above half of `Double/MIN_VALUE`, the second is
+    // exactly half and rounds to even.
+    assert_both_tiers(
+        "(defn f []
+           (let [x (Math/scalb (+ 1.0 (Math/scalb 1.0 -52)) -61)]
+             [(= Double/MIN_VALUE (Math/scalb x -1014))
+              (Math/scalb (Math/scalb 1.0 -61) -1014)
+              (= Double/MIN_VALUE (Math/scalb 1.0 -1074))
+              (= 1.0 (Math/scalb Double/MIN_VALUE 1074))
+              (= Double/MAX_VALUE (Math/scalb (Math/scalb Double/MAX_VALUE -2000) 2000))
+              (= 8.0 (Math/scalb (Math/scalb 1.0 -1000) 1003))
+              (Double/isInfinite (Math/scalb 1.0 1024))
+              (Math/scalb Double/MAX_VALUE Long/MIN_VALUE)
+              (Double/isInfinite (Math/scalb Double/MIN_VALUE Long/MAX_VALUE))]))
+         (pr-str (f))",
+        "[true 0.0 true true true true true 0.0 true]",
+    );
+}
+
+#[test]
 fn compiler_flag_vars_exist() {
     assert_both_tiers(
         "(pr-str [*warn-on-reflection* *unchecked-math*

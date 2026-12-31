@@ -1,9 +1,10 @@
 //! JVM numeric statics that portable Clojure libraries call directly.
 //!
 //! `clojure.test.check` (and through it `malli.generator`) is written against
-//! `Long`, `Double`, `Math` and `Character` statics. Each one here has an exact
-//! Rust counterpart; they are interned into `clojure.core` under their
-//! `Class/member` spelling, the same way `Math/abs` and `Math/PI` are.
+//! `Long`, `Double`, `Math` and `Character` statics. Each one here gives the
+//! JVM's answer, except `Character/isDigit`, which knows the ASCII digits only.
+//! They are interned into `clojure.core` under their `Class/member` spelling,
+//! the same way `Math/abs` and `Math/PI` are.
 
 use std::sync::Arc;
 
@@ -43,8 +44,16 @@ fn double_is_nan(args: &[Value]) -> ValueResult<Value> {
 fn double_is_infinite(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(as_f64(&args[0])?.is_infinite()))
 }
+/// `Double/doubleToLongBits` — every NaN gives the canonical one, unlike
+/// `doubleToRawLongBits`.
 fn double_to_long_bits(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Long(as_f64(&args[0])?.to_bits() as i64))
+    const CANONICAL_NAN: i64 = 0x7ff8_0000_0000_0000;
+    let d = as_f64(&args[0])?;
+    Ok(Value::Long(if d.is_nan() {
+        CANONICAL_NAN
+    } else {
+        d.to_bits() as i64
+    }))
 }
 fn long_bits_to_double(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Double(f64::from_bits(
@@ -52,19 +61,31 @@ fn long_bits_to_double(args: &[Value]) -> ValueResult<Value> {
     )))
 }
 
-/// `Math/scalb` — `x * 2^exp`, stepping so every factor stays a normal double.
+/// `2^exp` for an exponent a normal double can have.
+fn pow2(exp: i64) -> f64 {
+    debug_assert!((-1022..=1023).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// `Math/scalb` — `x * 2^exp`, rounded once.
+///
+/// The steps are those of musl's `scalbn`. A downward step is 53 short of the
+/// smallest normal exponent, so when it already loses bits to a subnormal, the
+/// last multiply gives zero whatever those bits were.
 fn scalb(args: &[Value]) -> ValueResult<Value> {
+    const DOWN: i64 = 1022 - 53;
     let mut r = as_f64(&args[0])?;
-    let mut e = numeric_as_i64(&args[1])?.clamp(-2200, 2200);
-    while e > 1000 {
-        r *= 2f64.powi(1000);
-        e -= 1000;
+    let mut e = numeric_as_i64(&args[1])?;
+    for _ in 0..2 {
+        if e > 1023 {
+            r *= pow2(1023);
+            e -= 1023;
+        } else if e < -1022 {
+            r *= pow2(-DOWN);
+            e += DOWN;
+        }
     }
-    while e < -1000 {
-        r *= 2f64.powi(-1000);
-        e += 1000;
-    }
-    Ok(Value::Double(r * 2f64.powi(e as i32)))
+    Ok(Value::Double(r * pow2(e.clamp(-1022, 1023))))
 }
 
 /// `Math/getExponent` — the unbiased binary exponent of a double.
