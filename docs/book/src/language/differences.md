@@ -53,6 +53,12 @@ that matches Clojure. Host-class method calls (`(.someMethod inst)`) on an
 instance are not supported; protocol methods are called as
 `(proto-fn inst)`.
 
+## `:pre` and `:post` in inline methods
+
+A method written inline in `deftype`, `defrecord` or `reify` checks its `:pre`
+and `:post` conditions, as a `defn` does. The conditions can read the fields of
+the type. Clojure checks no conditions there: it evaluates the map and drops it.
+
 ## Metadata on collections
 
 Metadata is supported on vars and some values, but not yet propagated through

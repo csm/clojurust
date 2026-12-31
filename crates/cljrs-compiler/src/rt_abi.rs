@@ -2117,11 +2117,15 @@ pub unsafe extern "C" fn rt_assoc(
             Err(e) => throw_str(e.to_string()),
         },
         Value::TypeInstance(ti) => {
-            let fields = ti.get().fields.assoc(k, v);
-            box_coll_val(apply_meta(
-                Value::TypeInstance(alloc_inner_coll(ti.get().with_fields(fields))),
-                meta,
-            ))
+            let mut fields = ti.get().fields.clone();
+            fields = fields.assoc(k, v);
+            match ti.get().with_fields(fields) {
+                Ok(updated) => box_coll_val(apply_meta(
+                    Value::TypeInstance(alloc_inner_coll(updated)),
+                    meta,
+                )),
+                Err(e) => throw_str(e.to_string()),
+            }
         }
         Value::Vector(vec) => {
             if let Value::Long(i) = k

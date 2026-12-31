@@ -51,7 +51,7 @@ pub fn record_q(args: &[Value]) -> ValueResult<Value> {
 ///
 /// A record always has the fields of its type. Without one of them it becomes
 /// a plain map; without any other key it stays a record.
-pub fn dissoc_record(record: &TypeInstance, keys: &[Value]) -> Value {
+pub fn dissoc_record(record: &TypeInstance, keys: &[Value]) -> ValueResult<Value> {
     let declared =
         capture_eval_context().and_then(|(globals, _)| globals.type_fields(&record.type_tag));
     let is_declared = |key: &Value| match (key, &declared) {
@@ -66,9 +66,9 @@ pub fn dissoc_record(record: &TypeInstance, keys: &[Value]) -> Value {
     let fields = keys
         .iter()
         .fold(record.fields.clone(), |fields, key| fields.dissoc(key));
-    if keys.iter().any(is_declared) {
+    Ok(if keys.iter().any(is_declared) {
         Value::Map(fields)
     } else {
-        Value::TypeInstance(GcPtr::new(record.with_fields(fields)))
-    }
+        Value::TypeInstance(GcPtr::new(record.with_fields(fields)?))
+    })
 }

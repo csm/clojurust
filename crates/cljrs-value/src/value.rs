@@ -1715,11 +1715,20 @@ impl TypeInstance {
     }
 
     /// An instance of the same type with other fields.
-    pub fn with_fields(&self, fields: MapValue) -> Self {
-        Self {
+    ///
+    /// A `reify` instance is an error, as in Clojure. It has no fields, and it
+    /// compares by its method table, which the result would share.
+    pub fn with_fields(&self, fields: MapValue) -> crate::ValueResult<Self> {
+        if self.kind == DatatypeKind::Reify {
+            return Err(crate::ValueError::WrongType {
+                expected: "map or vector",
+                got: "reify instance".to_string(),
+            });
+        }
+        Ok(Self {
             fields,
             ..self.clone()
-        }
+        })
     }
 }
 

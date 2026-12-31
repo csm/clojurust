@@ -560,7 +560,8 @@ pub struct CljxFnArity {
 }
 
 pub struct CljxFn {
-    pub name: Option<Arc<str>>,
+    pub name: Option<Arc<str>>,  // bound to the fn inside its own body
+    pub label: Option<Arc<str>>, // for error messages only; set on inline protocol method impls
     pub arities: Vec<CljxFnArity>,
     pub closed_over_names: Vec<Arc<str>>,
     pub closed_over_vals: Vec<Value>,
@@ -568,6 +569,9 @@ pub struct CljxFn {
     pub is_async: bool,       // ^:async — dispatched via the async runtime when one is registered
     pub defining_ns: Arc<str>,
     pub self_ptr: Option<GcPtr<CljxFn>>, // back-pointer for named-fn pointer identity (issue #194)
+}
+impl CljxFn {
+    pub fn display_name(&self) -> &str; // name, else label, else "fn"
 }
 ```
 
@@ -797,7 +801,8 @@ pub struct TypeInstance {
 }
 impl TypeInstance {
     pub fn is_record(&self) -> bool;
-    pub fn with_fields(&self, fields: MapValue) -> Self; // same type, other fields
+    /// Same type, other fields. An error for a `reify` instance, as in Clojure.
+    pub fn with_fields(&self, fields: MapValue) -> ValueResult<Self>;
 }
 impl Value {
     pub fn as_map(&self) -> Option<&MapValue>;     // a map or a record, through metadata
@@ -807,7 +812,8 @@ impl Value {
 Used by `defrecord` (named type_tag, generates `->Name`/`map->Name` constructors),
 `deftype` (named type_tag, `->Name` only), and `reify` (gensym'd type_tag, no
 constructors).  Supports keyword field access `(:field rec)`, `get`, `assoc`
-(returns new TypeInstance), and `count`.
+(returns new TypeInstance), and `count`.  `assoc` goes through
+`TypeInstance::with_fields`, so it refuses a `reify` instance.
 
 Only a `Record` is a map to Clojure code: `Value::as_map` gives its fields, and
 `is_coll` is true for it.  The other two kinds keep their fields in the same
@@ -933,6 +939,12 @@ pub struct Protocol {
     /// Set by `(defprotocol Name :extend-via-metadata true ...)`; see dispatch
     /// note below.
     pub extend_via_metadata: bool,
+    // (private: the type tags of the `reify` forms that implement it)
+}
+impl Protocol {
+    pub fn add_reify_tag(&self, tag: &Arc<str>);
+    /// `extends?`: a direct impl or a `reify` form, without the Object fallback.
+    pub fn is_extended_by(&self, tag: &str) -> bool;
 }
 
 pub struct ProtocolMethod {

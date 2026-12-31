@@ -14,10 +14,12 @@ use cljrs_value::{DatatypeKind, InstanceMethod, InstanceMethods, MapValue, TypeI
 ///
 /// The methods stay on the instance. Registering them under `type_tag` would
 /// give the fns of the latest evaluation to every earlier instance, and would
-/// drop every protocol inline cache each time the form runs.
+/// drop every protocol inline cache each time the form runs. The protocol keeps
+/// only the tag, for `extends?`.
 pub(super) fn eval_reify(type_tag: Arc<str>, impls: &[Form], env: &mut Env) -> EvalResult {
     let mut methods = Vec::new();
     for method in parse_method_impls(impls, env)? {
+        method.protocol.get().add_reify_tag(&type_tag);
         methods.push(InstanceMethod {
             function: method.build_fn(&[], &[], env)?,
             protocol: method.protocol,

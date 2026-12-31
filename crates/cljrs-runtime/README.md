@@ -34,7 +34,7 @@ environment's address.
 The core bootstrap includes `lazy-cat`, `reductions`, `while`, `reset-vals!`,
 and `swap-vals!`; the atom operations return the committed old and new values.
 
-Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions.
+Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions; the type of a `reify` form counts for `extends?` but not for `extenders`, as in Clojure.
 
 ## File layout
 
@@ -1310,6 +1310,10 @@ and propagates lazy thunk errors, including rejected carrier waits on parked fib
 Non-seqable values return an empty vector. Destructuring and sequence consumers
 propagate these errors to their evaluator.
 
+`builtins::builtins::numeric_as_f64(&Value) -> ValueResult<f64>` converts any
+number to a double, and is an error for every other value. `clojure.math` in
+`cljrs-stdlib` reads its arguments with it.
+
 `builtins::builtins::value_to_seq(&Value) -> ValueResult<Vec<Value>>` is the
 strict form `apply` uses in every tier: it walks strings, arrays and records
 too, and rejects non-seqable values.
@@ -1483,7 +1487,12 @@ An impl fn is anonymous (`MethodImpl::build_fn` in `method_impl.rs`): a method
 name does not bind itself in its own body, so a method that calls its own name
 dispatches through the protocol, as the impls written by `extend-type` and
 `extend-protocol` do. A method name repeated in one form adds an arity to the
-same impl fn (`MethodImpl`); two bodies with the same arity are an error.
+same impl fn (`MethodImpl`); two bodies with the same arity are an error. The
+fn carries the method name as its `CljxFn::label`, so an arity error still
+names the method.
+
+A `:pre`/`:post` map in an impl is expanded before the field scope wraps the
+body, so the conditions are checked and can read the fields.
 
 A param shadows a field of the same name wherever its binding form binds that
 name (`method_impl::binds`), so `[_ {:keys [x]}]` hides the field `x`. When a

@@ -3836,7 +3836,7 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
             Value::Map(m) => Value::Map(conj_entries(m, v)?),
             Value::TypeInstance(ti) if ti.get().is_record() => {
                 let fields = conj_entries(ti.get().fields.clone(), v)?;
-                Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)))
+                Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)?))
             }
             // Conj onto lazy seq / cons: prepend like a list.
             Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
@@ -3883,9 +3883,8 @@ fn builtin_assoc(args: &[Value]) -> ValueResult<Value> {
         for pair in args[1..].chunks(2) {
             fields = fields.assoc(pair[0].clone(), pair[1].clone());
         }
-        return Ok(apply_meta(Value::TypeInstance(GcPtr::new(
-            ti.get().with_fields(fields),
-        ))));
+        let updated = ti.get().with_fields(fields)?;
+        return Ok(apply_meta(Value::TypeInstance(GcPtr::new(updated))));
     }
     let mut result = match coll {
         Value::Nil => MapValue::empty(),
@@ -3936,7 +3935,7 @@ fn builtin_dissoc(args: &[Value]) -> ValueResult<Value> {
             })
         }
         Value::TypeInstance(ti) if ti.get().is_record() => {
-            let v = dissoc_record(ti.get(), &args[1..]);
+            let v = dissoc_record(ti.get(), &args[1..])?;
             Ok(match meta {
                 Some(m) => v.with_meta(m),
                 None => v,
@@ -4962,7 +4961,7 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
             Value::Map(m) => Value::Map(conj_entries(m, &item)?),
             Value::TypeInstance(ti) if ti.get().is_record() => {
                 let fields = conj_entries(ti.get().fields.clone(), &item)?;
-                Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)))
+                Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)?))
             }
             Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
                 Value::Cons(GcPtr::new(CljxCons {
@@ -8239,8 +8238,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
     };
     // Direct extensions only, as in Clojure: the Object fallback makes a value
     // satisfy the protocol, but does not make its type an extender.
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
+    Ok(Value::Bool(proto.get().is_extended_by(&type_tag)))
 }
 
 /// `(extenders protocol)` — the types that extend `protocol`, as symbols.
@@ -8258,7 +8256,8 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
 ///
 /// A type extended through `:extend-via-metadata` is deliberately absent: it
 /// never enters `impls`, and the metadata carrier is the value, not the type.
-/// Clojure's `extenders` reports the impls map only, for the same reason.
+/// Clojure's `extenders` reports the impls map only, for the same reason. The
+/// type of a `reify` form is absent too, although `extends?` is true for it.
 fn builtin_extenders(args: &[Value]) -> ValueResult<Value> {
     let proto = match &args[0] {
         Value::Protocol(p) => p.clone(),
