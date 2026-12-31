@@ -876,7 +876,6 @@ pub(crate) fn eval_body_with_scratch(
 
 /// Select the matching arity for the given argument count.
 pub fn select_arity(f: &CljxFn, argc: usize) -> EvalResult<&CljxFnArity> {
-    let name = f.name.as_deref().unwrap_or("fn");
     // Try fixed arities first.
     for arity in &f.arities {
         if arity.rest_param.is_none() && arity.params.len() == argc {
@@ -907,7 +906,7 @@ pub fn select_arity(f: &CljxFn, argc: usize) -> EvalResult<&CljxFnArity> {
         })
         .collect();
     Err(EvalError::Arity {
-        name: name.to_string(),
+        name: f.display_name().to_string(),
         expected: expected.join(" or "),
         got: argc.saturating_sub(implicit),
     })

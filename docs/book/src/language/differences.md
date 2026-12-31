@@ -53,6 +53,12 @@ that matches Clojure. Host-class method calls (`(.someMethod inst)`) on an
 instance are not supported; protocol methods are called as
 `(proto-fn inst)`.
 
+## `:pre` and `:post` in inline methods
+
+A method written inline in `deftype`, `defrecord` or `reify` checks its `:pre`
+and `:post` conditions, as a `defn` does. The conditions can read the fields of
+the type. Clojure checks no conditions there: it evaluates the map and drops it.
+
 ## Metadata on collections
 
 Metadata is supported on vars and some values, but not yet propagated through
@@ -120,7 +126,7 @@ my-app.utils  →  my_app/utils.cljrs
 
 The following `clojure.*` namespaces are available:
 `clojure.string`, `clojure.set`, `clojure.test`, `clojure.walk`,
-`clojure.edn`, `clojure.data`, `clojure.spec.alpha`,
+`clojure.edn`, `clojure.data`, `clojure.math`, `clojure.spec.alpha`,
 `clojure.spec.test.alpha`, and `clojure.spec.gen.alpha`. `clojure.core.async`
 is also available (as the `cljrs-async` crate — see the
 [Async & I/O](../async-io/index.md) chapter).

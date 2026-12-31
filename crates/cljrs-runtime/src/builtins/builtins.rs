@@ -471,6 +471,7 @@ const BUILTIN_DOCS: &[(&str, &str)] = &[
     ("sorted-set?", "Returns true if x is a sorted set."),
     ("list?", "Returns true if x is a PersistentList."),
     ("array?", "Returns true if x is a native array."),
+    ("bytes?", "Returns true if x is a byte array."),
     (
         "record?",
         "Returns true if x is an instance of a defrecord/deftype.",
@@ -1399,6 +1400,11 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
         ("vec", Arity::Fixed(1), builtin_vec),
         ("object-array", Arity::Fixed(1), builtin_object_array),
         ("array?", Arity::Fixed(1), builtin_array_q),
+        (
+            "bytes?",
+            Arity::Fixed(1),
+            crate::builtins::predicates::builtin_bytes_q,
+        ),
         ("to-array", Arity::Fixed(1), builtin_to_array),
         ("to-array-2d", Arity::Fixed(1), builtin_to_array_2d),
         ("into-array", Arity::Variadic { min: 1 }, builtin_into_array),
@@ -2274,7 +2280,7 @@ fn is_seqable(v: &Value) -> bool {
     }
 }
 
-fn numeric_as_f64(v: &Value) -> ValueResult<f64> {
+pub fn numeric_as_f64(v: &Value) -> ValueResult<f64> {
     match v {
         Value::Long(n) => Ok(*n as f64),
         Value::Double(f) => Ok(*f),
@@ -3887,11 +3893,8 @@ fn builtin_assoc(args: &[Value]) -> ValueResult<Value> {
         for pair in args[1..].chunks(2) {
             fields = fields.assoc(pair[0].clone(), pair[1].clone());
         }
-        return Ok(apply_meta(Value::TypeInstance(GcPtr::new(TypeInstance {
-            type_tag: ti.get().type_tag.clone(),
-            fields,
-            mutable: ti.get().mutable.clone(),
-        }))));
+        let updated = ti.get().with_fields(fields)?;
+        return Ok(apply_meta(Value::TypeInstance(GcPtr::new(updated))));
     }
     let mut result = match coll {
         Value::Nil => MapValue::empty(),
@@ -5988,11 +5991,10 @@ fn assoc_in_impl(m: Value, keys: &[Value], val: Value) -> ValueResult<Value> {
     let updated = assoc_in_impl(inner, &keys[1..], val)?;
     let result = match base {
         Value::Map(map) => Value::Map(map.try_assoc(k.clone(), updated)?),
-        Value::TypeInstance(ti) => Value::TypeInstance(GcPtr::new(TypeInstance {
-            type_tag: ti.get().type_tag.clone(),
-            fields: ti.get().fields.assoc(k.clone(), updated),
-            mutable: ti.get().mutable.clone(),
-        })),
+        Value::TypeInstance(ti) => {
+            let fields = ti.get().fields.assoc(k.clone(), updated);
+            Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)?))
+        }
         _ => Value::Map(MapValue::empty().assoc(k.clone(), updated)),
     };
     Ok(match meta {
@@ -8243,8 +8245,13 @@ fn builtin_satisfies_q(args: &[Value]) -> ValueResult<Value> {
             });
         }
     };
+    let by_instance = args[1]
+        .instance_methods()
+        .is_some_and(|methods| methods.implements(&proto));
     let tag = type_tag_of(&args[1]);
-    Ok(Value::Bool(proto.get().implements_type(&tag)))
+    Ok(Value::Bool(
+        by_instance || proto.get().implements_type(&tag),
+    ))
 }
 
 fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
@@ -8271,8 +8278,7 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
     };
     // Direct extensions only, as in Clojure: the Object fallback makes a value
     // satisfy the protocol, but does not make its type an extender.
-    let impls = proto.get().impls.lock().unwrap();
-    Ok(Value::Bool(impls.contains_key(type_tag.as_ref())))
+    Ok(Value::Bool(proto.get().is_extended_by(&type_tag)))
 }
 
 /// `(extenders protocol)` — the types that extend `protocol`, as symbols.
@@ -8290,7 +8296,8 @@ fn builtin_extends_q(args: &[Value]) -> ValueResult<Value> {
 ///
 /// A type extended through `:extend-via-metadata` is deliberately absent: it
 /// never enters `impls`, and the metadata carrier is the value, not the type.
-/// Clojure's `extenders` reports the impls map only, for the same reason.
+/// Clojure's `extenders` reports the impls map only, for the same reason. The
+/// type of a `reify` form is absent too, although `extends?` is true for it.
 fn builtin_extenders(args: &[Value]) -> ValueResult<Value> {
     let proto = match &args[0] {
         Value::Protocol(p) => p.clone(),
@@ -8847,6 +8854,7 @@ fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
         type_tag,
         fields,
         mutable: None,
+        methods: None,
     })))
 }
 
@@ -8891,6 +8899,7 @@ fn builtin_make_type_instance_mut(args: &[Value]) -> ValueResult<Value> {
         type_tag,
         fields,
         mutable: Some(cell),
+        methods: None,
     })))
 }
 

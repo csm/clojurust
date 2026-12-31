@@ -1,0 +1,13 @@
+(ns clojure.math
+  "Clojure wrapper functions for java.lang.Math static methods. The functions
+  are native; see crates/cljrs-stdlib/src/math.rs.")
+
+(def ^{:doc "Constant for e, the base for natural logarithms."} E Math/E)
+
+(def ^{:doc "Constant for pi, the ratio of the circumference of a circle to its diameter."} PI Math/PI)
+
+(defn random
+  "Returns a positive double between 0.0 and 1.0, chosen pseudorandomly with
+  approximately random distribution."
+  []
+  (rand))

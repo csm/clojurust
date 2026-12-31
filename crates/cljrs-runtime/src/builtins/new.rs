@@ -51,6 +51,7 @@ fn construct_type(tag: &str, args: &[Value]) -> ValueResult<Value> {
         type_tag: Arc::from(tag),
         fields: immutable,
         mutable,
+        methods: None,
     })))
 }
 

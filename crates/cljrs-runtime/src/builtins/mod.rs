@@ -12,6 +12,7 @@ pub mod chunk;
 pub mod form;
 mod jvm_statics;
 mod new;
+mod predicates;
 mod regex;
 pub mod special;
 mod taps;
