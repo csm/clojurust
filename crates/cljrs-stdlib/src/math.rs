@@ -57,8 +57,9 @@ pub fn register(globals: &Arc<cljrs_runtime::env::env::GlobalEnv>, ns: &str) {
                 Ok(Value::Long(get_exponent(numeric_as_f64(&a[0])?)))
             }),
             ("scalb", Arity::Fixed(2), |a| {
-                let n = integer(&a[1])?;
-                Ok(Value::Double(scalb(numeric_as_f64(&a[0])?, n)))
+                let n = i32::try_from(integer(&a[1])?)
+                    .map_err(|_| ValueError::Other("integer overflow".into()))?;
+                Ok(Value::Double(scalb(numeric_as_f64(&a[0])?, n.into())))
             }),
             ("add-exact", Arity::Fixed(2), |a| {
                 exact(integer(&a[0])?.checked_add(integer(&a[1])?))
@@ -101,10 +102,22 @@ fn binary(args: &[Value], f: fn(f64, f64) -> f64) -> ValueResult<Value> {
     )))
 }
 
+/// A double as a long, truncated. As `RT.longCast` does, it takes 2^63 as the
+/// greatest long and NaN as 0.
+fn long_cast(d: f64) -> ValueResult<i64> {
+    if d < i64::MIN as f64 || d > i64::MAX as f64 {
+        return Err(ValueError::Other(format!(
+            "Value out of range for long: {d:?}"
+        )));
+    }
+    Ok(d as i64)
+}
+
 /// A long argument. `numeric_as_i64` also converts strings, chars and booleans,
-/// which are not numbers here.
+/// which are not numbers here, and clamps a double that is out of range.
 fn integer(v: &Value) -> ValueResult<i64> {
     match v {
+        Value::Double(d) => long_cast(*d),
         Value::Str(_) | Value::Char(_) | Value::Bool(_) => Err(ValueError::WrongType {
             expected: "number",
             got: v.type_name().to_string(),

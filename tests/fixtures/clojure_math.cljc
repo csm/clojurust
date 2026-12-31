@@ -113,6 +113,19 @@
   (throws "floor-div by zero" #(m/floor-div 1 0))
   (throws "floor-mod by zero" #(m/floor-mod 1 0)))
 
+(defn check-double-to-long []
+  ;; 2^63 as a double counts as the greatest long.
+  (is= "in range" [1 -1 max-long min-long 0]
+       (mapv #(m/add-exact % 0)
+             [1.5 -1.5 9.223372036854775807E18 -9.223372036854775808E18 ##NaN]))
+  (doseq [x [1.0E300 -1.0E300 9.223372036854777856E18 inf -inf]]
+    (throws "add-exact out of range" #(m/add-exact x 0))
+    (throws "negate-exact out of range" #(m/negate-exact x))
+    (throws "floor-div out of range" #(m/floor-div x 2))
+    (throws "floor-mod out of range" #(m/floor-mod 2 x))
+    (throws "scalb out of range" #(m/scalb 1 x)))
+  (throws "scalb out of the int range" #(m/scalb 1 3000000000)))
+
 (defn check-arguments []
   (throws "nil" #(m/sqrt nil))
   (throws "string" #(m/sqrt "4"))
@@ -125,5 +138,6 @@
   (check-rounding)
   (check-ieee)
   (check-longs)
+  (check-double-to-long)
   (check-arguments))
 (println "done")
