@@ -1499,9 +1499,9 @@ transaction policy denies it, as it does `require`.
 
 `interp::macros::qualified_special_form(head, env) -> Option<&str>` gives the
 special form a head like `core/let` or `clojure.core/fn` names, when its
-namespace part resolves to `clojure.core`. The tree-walker and the capture scan
-call it directly; the async evaluator, IR and AOT get the plain name through
-macroexpansion.
+namespace part resolves to `clojure.core`. The tree-walker, the capture scan and
+AOT's choice of forms to interpret at startup call it directly; the async
+evaluator, IR and AOT lowering get the plain name through macroexpansion.
 
 Macroexpansion looks the bare name of a special form up in `clojure.core` only,
 so a namespace that defines its own `let` macro does not capture the `let` that

@@ -394,8 +394,11 @@ pub fn lower_file_to_ir(
     let mut env = cljrs_runtime::tiered::Env::new(globals, "user");
 
     let mut expanded = Vec::with_capacity(forms.len());
+    let mut interpreted = Vec::with_capacity(forms.len());
     for form in &forms {
-        if needs_interpreter(form) {
+        let interpret = needs_interpreter(form, &env);
+        interpreted.push(interpret);
+        if interpret {
             match cljrs_runtime::tiered::eval(form, &mut env) {
                 Ok(_) => {}
                 Err(e) => return Err(AotError::Eval(format!("{e:?}"))),
@@ -410,7 +413,7 @@ pub fn lower_file_to_ir(
 
     let mut compilable = Vec::new();
     for (i, form) in expanded.iter().enumerate() {
-        if needs_interpreter(&forms[i]) || expanded_needs_interpreter(form) {
+        if interpreted[i] || expanded_needs_interpreter(form) {
             continue;
         }
         compilable.push(form.clone());
@@ -499,8 +502,11 @@ fn lower_file_to_ir_bundle(
         env.globals.loaded.lock().unwrap().clone();
 
     let mut expanded = Vec::with_capacity(forms.len());
+    let mut interpreted = Vec::with_capacity(forms.len());
     for form in &forms {
-        if needs_interpreter(form) {
+        let interpret = needs_interpreter(form, &env);
+        interpreted.push(interpret);
+        if interpret {
             cljrs_runtime::tiered::eval(form, &mut env)
                 .map_err(|e| AotError::Eval(format!("{e:?}")))?;
         }
@@ -540,7 +546,7 @@ fn lower_file_to_ir_bundle(
     // ── Entry namespace → __cljrs_main ───────────────────────────────────────
     let mut compilable = Vec::new();
     for (i, form) in expanded.iter().enumerate() {
-        if needs_interpreter(&forms[i]) || expanded_needs_interpreter(form) {
+        if interpreted[i] || expanded_needs_interpreter(form) {
             audit.record(
                 OmissionKind::EntryForm,
                 Some(env.current_ns.to_string()),
@@ -732,11 +738,14 @@ pub fn compile_file(src_path: &Path, out_path: &Path, session: &CompileSession) 
         env.globals.loaded.lock().unwrap().clone();
 
     let mut expanded = Vec::with_capacity(forms.len());
+    let mut interpreted = Vec::with_capacity(forms.len());
     for form in &forms {
         // For forms that need the interpreter (ns, require, defmacro, etc.),
         // evaluate them immediately so that required namespaces get loaded
         // and macros from dependencies are available for later forms.
-        if needs_interpreter(form) {
+        let interpret = needs_interpreter(form, &env);
+        interpreted.push(interpret);
+        if interpret {
             match cljrs_runtime::tiered::eval(form, &mut env) {
                 Ok(_) => {}
                 Err(e) => return Err(AotError::Eval(format!("{e:?}"))),
@@ -842,7 +851,7 @@ pub fn compile_file(src_path: &Path, out_path: &Path, session: &CompileSession) 
     let mut structural_ns: Option<(String, Vec<cljrs_runtime::env::env::RequireSpec>)> = None;
     let mut ns_form_text: Option<String> = None;
     for (i, form) in expanded.iter().enumerate() {
-        if needs_interpreter(&forms[i]) || expanded_needs_interpreter(form) {
+        if interpreted[i] || expanded_needs_interpreter(form) {
             // Extract the original source text using span byte offsets.
             let span = &forms[i].span;
             let src_text = &source[span.start..span.end];
@@ -1347,13 +1356,19 @@ fn render_require_spec(spec: &cljrs_runtime::env::env::RequireSpec) -> String {
 }
 
 /// Check if a top-level form needs the interpreter (can't be AOT-compiled yet).
-fn needs_interpreter(form: &cljrs_reader::Form) -> bool {
+///
+/// The head may be qualified (`core/defmacro`): expansion strips the alias, and
+/// lowering then rejects the bare name. Ask while `env` is in the namespace the
+/// form is read in, because a later `ns` form changes what an alias means.
+fn needs_interpreter(form: &cljrs_reader::Form, env: &cljrs_runtime::tiered::Env) -> bool {
     use cljrs_reader::form::FormKind;
     match &form.kind {
         FormKind::List(parts) => {
             if let Some(head) = parts.first()
                 && let FormKind::Symbol(s) = &head.kind
             {
+                let s = cljrs_runtime::interp::macros::qualified_special_form(s, env)
+                    .unwrap_or(s.as_str());
                 // defmacro/defonce need the interpreter (macros must be
                 // available at compile time). ns/require are module-level.
                 // The datatype/protocol/multimethod family modifies global
@@ -1361,12 +1376,12 @@ fn needs_interpreter(form: &cljrs_reader::Form) -> bool {
                 // startup; its membership is named once, in `dispatch_family`.
                 // `use` is an ordinary function, so only its literal
                 // top-level spelling, with quoted specs, is module-level.
-                return matches!(s.as_str(), "defmacro" | "defonce" | "ns" | "require")
+                return matches!(s, "defmacro" | "defonce" | "ns" | "require")
                     || (s == "use"
                         && parts[1..]
                             .iter()
                             .all(|p| matches!(p.kind, FormKind::Quote(_) | FormKind::Keyword(_))))
-                    || cljrs_ir::lower::in_dispatch_family(s.as_str());
+                    || cljrs_ir::lower::in_dispatch_family(s);
             }
             false
         }
@@ -1866,7 +1881,7 @@ fn lower_namespace(
     let mut preamble = String::new();
     let mut compilable = Vec::new();
     for (i, form) in expanded.iter().enumerate() {
-        if needs_interpreter(&forms[i]) || expanded_needs_interpreter(form) {
+        if needs_interpreter(&forms[i], &env) || expanded_needs_interpreter(form) {
             let span = &forms[i].span;
             preamble.push_str(&source[span.start..span.end]);
             preamble.push('\n');
@@ -3350,6 +3365,43 @@ mod tests {
         assert!(!expanded_needs_interpreter(&parse_one(
             "(def f ^:a (fn [] 1))"
         )));
+    }
+
+    /// A required namespace may spell its definitions `core/defmacro`. Only
+    /// those forms are interpreted; the rest keeps its native initializer.
+    #[test]
+    fn a_qualified_definition_goes_to_the_preamble() {
+        const SRC: &str = "(ns q.lib (:require [clojure.core :as core]))\n\
+                           (core/defmacro twice [x] `(do ~x ~x))\n\
+                           (core/defonce base 40)\n\
+                           (defn f [] (twice base))\n";
+        let check = || {
+            let runtime = cljrs_runtime::Runtime::builder()
+                .execution_mode(cljrs_runtime::ExecutionMode::Tiered)
+                .build()
+                .expect("runtime");
+            cljrs_stdlib::install(&runtime);
+            let globals = runtime.into_globals();
+            let mut env = cljrs_runtime::tiered::Env::new(globals.clone(), "user");
+            let forms = Parser::new(SRC.to_string(), "<test>".to_string())
+                .parse_all()
+                .expect("parse");
+            for form in &forms {
+                cljrs_runtime::tiered::eval(form, &mut env).expect("load q.lib");
+            }
+
+            let (preamble, ir) = lower_namespace("q.lib", SRC, "init", &globals).expect("lowers");
+            let (interpreted, compiled) = SRC.split_at(SRC.find("(defn f").unwrap());
+            assert_eq!(preamble, interpreted);
+            assert!(ir.is_some(), "{compiled} has native code");
+        };
+        // Evaluating Clojure needs more stack than a test thread has.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// A file with no `ns` form defines its vars in `user`, which another
