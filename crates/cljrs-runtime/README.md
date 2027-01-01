@@ -182,6 +182,8 @@ tests/
                                      the old collection survives (issue #514)
   core_shadows.rs                  — core_shadowed_names: what a namespace binds
                                      instead of clojure.core (issue #337)
+  def_var_first.rs                 — the value of a `def` can name its var; `declare`
+                                     keeps an earlier definition
   declare_macro.rs, doc.rs, gas_meter.rs, into_seq_target.rs, map_entry.rs,
   defrecord_method_fields.rs       — defrecord fields in scope in an inline
                                      protocol method body; params shadow them
@@ -1388,7 +1390,7 @@ form's non-evaluating parts:
 | item | used for |
 |---|---|
 | `parse_try_args`, `CatchClause`, `catch_type_matches`, `eval_error_to_value` | `try` |
-| `DefTarget`, `parse_def(args, env) -> EvalResult<DefTarget>`, `intern_def(target, val, env)` | `def`: name, merged `^meta`/docstring and value form, then interning an evaluated value |
+| `DefTarget`, `parse_def(args, env) -> EvalResult<DefTarget>`, `intern_def(target, val, env)` | `def`: name, merged `^meta`/docstring and value form, then interning an evaluated value. `parse_def` creates the var unbound, so that the value can name it; `intern_def` keeps the value of a bound var when the form has none |
 | `defonce_existing(name, env) -> Option<Value>` | `defonce`: the already-bound var it leaves untouched |
 | `throw_value(val) -> EvalError` | `throw`: wraps a non-error value in an `ExceptionInfo` |
 | `set_bang_symbol(sym, val, env)`, `set_bang_field_target(form) -> Option<(&str, &Form)>`, `set_type_instance_field(inst, field, val)`, `set_bang_target_error()` | `set!` on a symbol, on `(.-field inst)`, and the error for any other target |
