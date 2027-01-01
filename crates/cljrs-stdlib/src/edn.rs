@@ -311,6 +311,7 @@ fn instant_value(text: &str) -> ValueResult<Value> {
         type_tag: Arc::from("java.util.Date"),
         fields,
         mutable: None,
+        methods: None,
     })))
 }
 

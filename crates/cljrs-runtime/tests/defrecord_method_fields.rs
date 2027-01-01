@@ -7,7 +7,7 @@
 //! bindings are its own params, while Clojure compiles the fields as instance
 //! fields of the generated class, so they are simply in scope.
 //!
-//! These cover both halves of `build_impl_fn`'s field plumbing — the synthesised
+//! These cover both halves of the inline impls' field plumbing — the synthesised
 //! `(let* [f (:f this) ...] body)` and the cases that must NOT get one (reify,
 //! extend-type, a param that already takes the field's name).
 
@@ -119,6 +119,96 @@ fn shadowing_one_field_leaves_the_others_bound() {
              (pr-str (pick (->R :field :other) :param))"
         ),
         "[:param :other]"
+    );
+}
+
+#[test]
+fn a_name_bound_by_a_destructured_or_hinted_param_shadows_the_field() {
+    for param in [
+        "{:keys [a]}",
+        "{:keys [:n/a]}",
+        "{:n/keys [a]}",
+        "{:keys [z] :or {z 0} :as a}",
+        "{a :a}",
+        "{[a] :v}",
+        "[a]",
+        "[_ & a]",
+        "^long a",
+    ] {
+        let src = format!(
+            "(defprotocol P (pick [this x]))
+             (defrecord R [a b] P (pick [_ {param}] [(= a :field) b]))
+             (pr-str (pick (->R :field :other) nil))"
+        );
+        assert_eq!(eval_pr(&src), "[false :other]", "param {param}");
+    }
+}
+
+#[test]
+fn an_or_default_reads_the_field_it_does_not_shadow() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (pick [this x]))
+             (defrecord R [a b] P (pick [_ {:keys [z] :or {z 1}}] [a b z]))
+             (pr-str (pick (->R :field :other) {}))"
+        ),
+        "[:field :other 1]"
+    );
+}
+
+#[test]
+fn fields_are_reachable_when_a_param_reuses_the_name_of_the_instance() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (pick [this x]))
+             (deftype T [a ^:unsynchronized-mutable b]
+               P (pick [_ _] (set! b (inc b)) [a b _]))
+             (pr-str (pick (->T :field 1) :param))"
+        ),
+        "[:field 2 :param]"
+    );
+}
+
+#[test]
+fn fields_are_reachable_when_the_instance_has_a_hint() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (describe [this]))
+             (defrecord R [a] P (describe [^R this] [a (:a this)]))
+             (pr-str (describe (->R 1)))"
+        ),
+        "[1 1]"
+    );
+}
+
+// ── `:pre` and `:post` see the fields ────────────────────────────────────────
+
+#[test]
+fn conditions_are_checked_in_a_method_of_a_type_with_fields() {
+    for form in ["defrecord", "deftype"] {
+        let src = format!(
+            "(defprotocol P (add [this x]))
+             ({form} R [low high]
+               P (add [_ x]
+                   {{:pre [(<= low x)] :post [(<= % high)]}}
+                   (inc x)))
+             (defn attempt [x]
+               (try (add (->R 0 10) x) (catch Throwable _ :failed)))
+             (pr-str (mapv attempt [-1 0 9 10]))"
+        );
+        assert_eq!(eval_pr(&src), "[:failed 1 10 :failed]", "{form}");
+    }
+}
+
+#[test]
+fn a_map_that_is_the_whole_body_is_its_value() {
+    assert_eq!(
+        eval_pr(
+            "(defprotocol P (describe [this]))
+             (defrecord R [a] P (describe [_] {:a a}))
+             (pr-str (describe (->R 1)))"
+        ),
+        "{:a 1}"
     );
 }
 

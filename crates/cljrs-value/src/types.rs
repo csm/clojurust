@@ -3,7 +3,7 @@
 #![allow(unused)]
 
 use crate::parking::Event;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -34,6 +34,9 @@ pub struct Protocol {
     pub impls: TrackedMutex<HashMap<Arc<str>, MethodMap>>,
     #[cfg(feature = "no-gc")]
     impl_ownership: std::cell::RefCell<ImplementationOwnership>,
+    /// The type tags of the `reify` forms that implement this protocol. Their
+    /// impls are on the instances, not in `impls`.
+    reify_tags: TrackedMutex<HashSet<Arc<str>>>,
     /// `(defprotocol Name :extend-via-metadata true ...)` — when set, protocol
     /// dispatch consults the dispatch value's metadata (keyed by this
     /// protocol's `ProtocolFn`s) before falling back to type-tag impls.
@@ -54,6 +57,7 @@ impl Protocol {
             impls: TrackedMutex::new(HashMap::new()),
             #[cfg(feature = "no-gc")]
             impl_ownership: Default::default(),
+            reify_tags: TrackedMutex::new(HashSet::new()),
             extend_via_metadata,
         }
     }
@@ -104,6 +108,18 @@ impl Protocol {
     pub fn implements_type(&self, tag: &str) -> bool {
         let impls = self.impls.lock().unwrap();
         impls.contains_key(tag) || (tag != "nil" && impls.contains_key("Object"))
+    }
+
+    /// Record that the `reify` form tagged `tag` implements this protocol.
+    pub fn add_reify_tag(&self, tag: &Arc<str>) {
+        self.reify_tags.lock().unwrap().insert(tag.clone());
+    }
+
+    /// Whether the type itself extends the protocol: `extends?`, without the
+    /// Object fallback.
+    pub fn is_extended_by(&self, tag: &str) -> bool {
+        self.impls.lock().unwrap().contains_key(tag)
+            || self.reify_tags.lock().unwrap().contains(tag)
     }
 
     /// Borrow a cached implementation without allocating a composite key.
@@ -1342,7 +1358,11 @@ impl CljxFnArity {
 /// An interpreted Clojure closure with captured environment.
 #[derive(Debug, Clone)]
 pub struct CljxFn {
+    /// The name bound to this fn inside its own body.
     pub name: Option<Arc<str>>,
+    /// What errors call a fn that has no `name`. An inline protocol method has
+    /// one: a `name` there would hide the protocol fn from the body.
+    pub label: Option<Arc<str>>,
     pub arities: Vec<CljxFnArity>,
     /// Names of closed-over bindings (parallel to `closed_over_vals`).
     pub closed_over_names: Vec<Arc<str>>,
@@ -1375,6 +1395,7 @@ impl CljxFn {
     ) -> Self {
         Self {
             name,
+            label: None,
             arities,
             closed_over_names,
             closed_over_vals,
@@ -1383,6 +1404,14 @@ impl CljxFn {
             defining_ns,
             self_ptr: None,
         }
+    }
+
+    /// What to call this fn in an error message.
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.label.as_deref())
+            .unwrap_or("fn")
     }
 }
 

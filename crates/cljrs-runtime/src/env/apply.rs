@@ -598,19 +598,24 @@ fn apply_value_inner(
             }
 
             let tag = type_tag_of(dispatch_val);
-            let impl_fn = pf_ref
-                .protocol
-                .get()
-                .lookup_implementation(&tag, &pf_ref.method_name)
-                .ok_or_else(|| {
-                    let impls = pf_ref.protocol.get().impls.lock().unwrap();
-                    EvalError::Runtime(format!(
-                        "No implementation of protocol {} for type {}{}",
-                        pf_ref.protocol.get().name,
-                        tag,
-                        unqualified_impl_hint(&impls, &tag, &pf_ref.method_name)
-                    ))
-                })?;
+            let impl_fn = match dispatch_val.instance_methods() {
+                Some(methods) if methods.implements(&pf_ref.protocol) => {
+                    methods.get(&pf_ref.protocol, &pf_ref.method_name).cloned()
+                }
+                _ => pf_ref
+                    .protocol
+                    .get()
+                    .lookup_implementation(&tag, &pf_ref.method_name),
+            }
+            .ok_or_else(|| {
+                let impls = pf_ref.protocol.get().impls.lock().unwrap();
+                EvalError::Runtime(format!(
+                    "No implementation of protocol {} for type {}{}",
+                    pf_ref.protocol.get().name,
+                    tag,
+                    unqualified_impl_hint(&impls, &tag, &pf_ref.method_name)
+                ))
+            })?;
             let _impl_root = crate::env::gc_roots::root_value(&impl_fn);
             drop(_args_root);
             apply_with(&impl_fn, args, tail.take(), env)
