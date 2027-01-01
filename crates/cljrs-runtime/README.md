@@ -34,7 +34,7 @@ environment's address.
 The core bootstrap includes `lazy-cat`, `reductions`, `while`, `reset-vals!`,
 and `swap-vals!`; the atom operations return the committed old and new values.
 
-Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions.
+Protocol dispatch uses a specific type extension when present, and falls back to an `Object` extension for non-nil values. `nil` requires its own extension. `satisfies?` uses the same fallback; `extends?` and `extenders` report only direct extensions; the type of a `reify` form counts for `extends?` but not for `extenders`, as in Clojure.
 
 ## File layout
 
@@ -79,7 +79,10 @@ src/
     transients.rs       — transient collection builtins
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
+    jvm_statics.rs      — numeric statics portable libraries use (`Long/MAX_VALUE`,
+                          `Long/bitCount`, `Math/scalb`, …), interned like `Math/PI`
     new.rs              — (new Type ...) construction dispatch
+    predicates.rs       — type predicates over the native representation (bytes?)
     regex.rs            — re-pattern / re-find / re-seq / re-matches
     taps.rs             — add-tap / tap> builtins over env::taps
     time.rs             — clock and duration builtins
@@ -95,6 +98,8 @@ src/
     arity.rs            — fresh arity ID generator
     destructure.rs      — pattern destructuring (vector, map, & rest)
     macros.rs           — macro expansion helpers
+    method_impl.rs      — inline deftype / defrecord / reify method impls, one arity per body
+    reify.rs            — `(deftype* Name :reify …)`: an instance that carries its own methods
     syntax_quote.rs     — syntax-quote (backtick) expansion
     virtualize.rs       — let-chain virtualization: assoc/conj chains → transients
     versioned.rs        — (non-WASM) tree-walker entry point for versioned resolution
@@ -244,6 +249,11 @@ tests/
                                      lowering sees the EXPANDED body, so the
                                      name it must decline on is `deftype*` (own
                                      binary — forced eager lowering)
+  portable_library_support.rs      — what portable libraries expect of
+                                     `clojure.core`, found by loading
+                                     `clojure.test.check`, in the tree-walker and
+                                     the IR tier (own binary — forced eager
+                                     lowering)
   destructure_or_default_eager.rs  — `:or` destructuring defaults are evaluated
                                      eagerly (`(get m :k default)`), identically
                                      in the tree-walker and the IR tier (own
@@ -1305,8 +1315,16 @@ are eager, so a side-effecting one would fire once here and once in the prologue
 `interp::destructure::value_to_seq_vec(&Value) -> ValueResult<Vec<Value>>`
 converts a seqable value to its elements. It roots the source during realization
 and propagates lazy thunk errors, including rejected carrier waits on parked fibers.
-Non-seqable values return an empty vector. Destructuring and sequence consumers
-propagate these errors to their evaluator.
+Strings, queues and arrays are walked too. Records and non-seqable values return
+an empty vector. Destructuring and sequence consumers propagate these errors to
+their evaluator.
+
+Map destructuring looks each key up with `get`, so it also reads records, vectors
+and sets.
+
+`builtins::builtins::numeric_as_f64(&Value) -> ValueResult<f64>` converts any
+number to a double, and is an error for every other value. `clojure.math` in
+`cljrs-stdlib` reads its arguments with it.
 
 `builtins::builtins::value_to_seq(&Value) -> ValueResult<Vec<Value>>` is the
 strict form `apply` uses in every tier: it walks strings, arrays and records
@@ -1404,7 +1422,7 @@ two of the seven primitives actually do:
 
 | primitive | kind | why it is irreducible |
 |---|---|---|
-| `deftype*` | special form | mints a type tag and registers method impls with the fields in scope; returns the tag |
+| `deftype*` | special form | mints a type tag and registers method impls with the fields in scope; returns the tag. With `:reify` in place of the fields, returns an instance that carries its own methods |
 | `protocol*` | special form | mints a `Protocol` in the CURRENT namespace — `Protocol.ns` qualifies the method symbol that extend-via-metadata dispatch looks up |
 | `protocol-fn` | builtin fn | the dispatch `ProtocolFn` for one method, arity read back out of the protocol's own spec |
 | `extend` | builtin fn | writes `{method → fn}` into `Protocol.impls` under a type tag; Clojure's own signature |
@@ -1476,6 +1494,22 @@ impl position (`deftype*`, and so `reify`/`defrecord`/`deftype`) through the
 current ns's `:require :as` aliases and through its own namespace when
 qualified — not as a literal intern of the current ns.
 
+An impl fn is anonymous (`MethodImpl::build_fn` in `method_impl.rs`): a method
+name does not bind itself in its own body, so a method that calls its own name
+dispatches through the protocol, as the impls written by `extend-type` and
+`extend-protocol` do. A method name repeated in one form adds an arity to the
+same impl fn (`MethodImpl`); two bodies with the same arity are an error. The
+fn carries the method name as its `CljxFn::label`, so an arity error still
+names the method.
+
+A `:pre`/`:post` map in an impl is expanded before the field scope wraps the
+body, so the conditions are checked and can read the fields.
+
+A param shadows a field of the same name wherever its binding form binds that
+name (`method_impl::binds`), so `[_ {:keys [x]}]` hides the field `x`. When a
+later param reuses the name of the instance param, as in `[_ _]`, the instance
+param gets a hidden name, and the fields still read from it.
+
 ### `use`
 
 `(ns … (:use …))` and the `clojure.core/use` native both parse each spec with
@@ -1485,6 +1519,21 @@ qualified — not as a literal intern of the current ns.
 ordinary `load_ns`, as `RequireRefer::Use(UseFilter { only, exclude, rename })`.
 `use` is a function, not a special form, so a user `use` shadows it; the
 transaction policy denies it, as it does `require`.
+
+### Qualified special forms (`core/let`)
+
+`interp::macros::qualified_special_form(head, env) -> Option<&str>` gives the
+special form a head like `core/let` or `clojure.core/fn` names, when its
+namespace part resolves to `clojure.core`. The tree-walker, the capture scan and
+AOT's choice of forms to interpret at startup call it directly; the async
+evaluator, IR and AOT lowering get the plain name through macroexpansion.
+
+Macroexpansion looks the bare name of a special form up in `clojure.core` only,
+so a namespace that defines its own `let` macro does not capture the `let` that
+`core/let` or a core macro expands into. Such a macro is called through an
+alias (`gen/let`); its bare name means the special form in every tier. Only
+syntax quote resolves it (`` `let `` is `gen/let` in that namespace), so the
+macro can expand into itself.
 
 ### Constructor syntax (`new`, `Name.`)
 

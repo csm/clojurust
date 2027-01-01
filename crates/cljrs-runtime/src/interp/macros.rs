@@ -65,6 +65,21 @@ pub fn macroexpand_all_with_bound(
     with_expansion_reads(|| macroexpand_all_inner(form, env, &shadowed))
 }
 
+// ── Qualified special forms ───────────────────────────────────────────────────
+
+/// The special form `head` names through a namespace that resolves to
+/// `clojure.core` (`core/let`, `clojure.core/fn`), shared by every tier.
+///
+/// A library that defines its own `let` excludes the core one and then binds
+/// with `core/let`, as `clojure.test.check.generators` does.
+pub fn qualified_special_form<'a>(head: &'a str, env: &Env) -> Option<&'a str> {
+    let (ns, name) = head.split_once('/')?;
+    (!ns.is_empty()
+        && crate::interp::eval::is_special_form(name)
+        && env.resolve_ns_part(ns).as_ref() == "clojure.core")
+        .then_some(name)
+}
+
 // ── Constructor sugar ─────────────────────────────────────────────────────────
 
 /// Rewrite the constructor spellings of a call, shared by every tier:
@@ -158,13 +173,23 @@ fn class_name_var(env: &Env, class: &str) -> Option<String> {
         .map(|ns| format!("{ns}/{name}"))
 }
 
-/// The expansion of constructor sugar at the head of `form`, if it has any.
-fn expand_constructor(form: &Form, env: &Env, shadowed: &HashSet<String>) -> Option<Form> {
+/// The expansion of the sugar at the head of `form`, if it has any: a
+/// qualified special form or a constructor spelling.
+fn expand_head(form: &Form, env: &Env, shadowed: &HashSet<String>) -> Option<Form> {
     let FormKind::List(parts) = &form.kind else {
         return None;
     };
     let (head, args) = parts.split_first()?;
-    let (head, args) = rewrite_constructor(head, args, env, shadowed, true)?;
+    let special = head
+        .as_symbol()
+        .and_then(|s| qualified_special_form(s, env));
+    let (head, args) = match special {
+        Some(name) => (
+            Form::new(FormKind::Symbol(name.to_string()), head.span.clone()),
+            args.to_vec(),
+        ),
+        None => rewrite_constructor(head, args, env, shadowed, true)?,
+    };
     let mut parts = Vec::with_capacity(args.len() + 1);
     parts.push(head);
     parts.extend(args);
@@ -270,7 +295,7 @@ fn macroexpand_1_shadowed(
         let dummy = Span::new(Arc::new("<macro>".to_string()), 0, 0, 1, 1);
         return value_to_form(&expanded, dummy);
     }
-    Ok(expand_constructor(form, env, shadowed).unwrap_or_else(|| form.clone()))
+    Ok(expand_head(form, env, shadowed).unwrap_or_else(|| form.clone()))
 }
 
 /// Fully expand a form until the head is no longer a macro.
@@ -294,7 +319,7 @@ fn macroexpand_shadowed(
             FormKind::List(parts)
                 if matches!(parts.first().map(|f| &f.kind), Some(FormKind::Symbol(s)) if resolve_macro(s, env).is_some())
         );
-        if !is_macro_call && expand_constructor(&current, env, shadowed).is_none() {
+        if !is_macro_call && expand_head(&current, env, shadowed).is_none() {
             return Ok(current);
         }
 
@@ -465,9 +490,17 @@ pub(crate) fn bind_use_site_ns(env: &Env) -> Option<dynamics::BindingGuard> {
 }
 
 /// If `sym` resolves to a macro in the current env, return its CljxFn.
+///
+/// The bare name of a special form never names a macro of the current
+/// namespace: the tree walker dispatches special forms first, and the core
+/// macros expand into bare `let`, `fn` and `loop`.
 fn resolve_macro(sym: &str, env: &Env) -> Option<cljrs_value::CljxFn> {
     let parsed = Symbol::parse(sym);
-    let ns: Arc<str> = env.resolve_ns_or_current(parsed.namespace.as_deref());
+    let ns: Arc<str> = if crate::interp::eval::is_special_form(sym) {
+        Arc::from("clojure.core")
+    } else {
+        env.resolve_ns_or_current(parsed.namespace.as_deref())
+    };
     let name = parsed.name.as_ref();
 
     let v = env.globals.lookup_in_ns(&ns, name)?;

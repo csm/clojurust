@@ -34,6 +34,7 @@ use cljrs_runtime::env::env::GlobalEnv;
 mod edn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod io;
+mod math;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;
 mod set;
@@ -50,6 +51,7 @@ const CLOJURE_RUST_IO_SRC: &str = include_str!("clojure/rust/io.cljrs");
 const CLOJURE_EDN_SRC: &str = include_str!("clojure/edn.cljrs");
 #[cfg(not(target_arch = "wasm32"))]
 const CLOJURE_JAVA_SHELL_SRC: &str = include_str!("clojure/java/shell.cljrs");
+const CLOJURE_MATH_SRC: &str = include_str!("clojure/math.cljrs");
 const CLOJURE_WALK_SRC: &str = include_str!("clojure/walk.cljrs");
 const CLOJURE_PPRINT_SRC: &str = include_str!("clojure/pprint.cljrs");
 const CLOJURE_DATA_SRC: &str = include_str!("clojure/data.cljrs");
@@ -95,6 +97,10 @@ pub fn register(globals: &Arc<GlobalEnv>) {
     // clojure.set ─ same pattern.
     set::register(globals, "clojure.set");
     globals.register_builtin_source("clojure.set", CLOJURE_SET_SRC);
+
+    // clojure.math ─ same pattern.
+    math::register(globals, "clojure.math");
+    globals.register_builtin_source("clojure.math", CLOJURE_MATH_SRC);
 
     // clojure.template ─ pure Clojure, no native helpers.
     globals.register_builtin_source("clojure.template", CLOJURE_TEMPLATE_SRC);

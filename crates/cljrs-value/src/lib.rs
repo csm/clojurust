@@ -4,6 +4,7 @@ pub mod collections;
 pub mod compare;
 pub mod error;
 pub mod hash;
+pub mod instance_methods;
 pub mod intern;
 pub mod jit_hooks;
 pub mod keyword;
@@ -26,6 +27,7 @@ pub use collections::{
 pub use compare::try_compare;
 pub use error::{ExceptionInfo, ValueError, ValueResult};
 pub use hash::ClojureHash;
+pub use instance_methods::{InstanceMethod, InstanceMethods};
 pub use intern::{intern_keyword, intern_symbol};
 pub use jit_hooks::set_var_rebind_hook;
 pub use keyword::Keyword;

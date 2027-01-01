@@ -102,7 +102,11 @@ impl CaptureScan<'_> {
             return true;
         };
         let args = &parts[1..];
-        match head.as_symbol() {
+        // `core/let` binds like `let`.
+        let head = head
+            .as_symbol()
+            .map(|s| super::macros::qualified_special_form(s, self.env).unwrap_or(s));
+        match head {
             Some("quote" | "var") => true,
             Some("fn" | "fn*") => self.function(args),
             Some("let" | "let*" | "loop" | "loop*") => {

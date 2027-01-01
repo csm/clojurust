@@ -168,9 +168,9 @@ fn scan(v: &Value) -> Scan {
         Value::WithMeta(inner, meta) => scan(inner).join(scan(meta)),
         Value::Reduced(inner) => scan(inner),
 
-        // Records.
+        // Records. The methods of a reify instance are closures.
         Value::TypeInstance(p) => {
-            if p.get().mutable.is_some() {
+            if p.get().mutable.is_some() || p.get().methods.is_some() {
                 Opaque
             } else {
                 tag(p).join(scan_map(&p.get().fields))

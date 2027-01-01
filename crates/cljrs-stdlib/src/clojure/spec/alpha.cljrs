@@ -38,31 +38,12 @@
   (explain* [spec path via in x])
   (describe* [spec]))
 
-;; ── Runtime workaround: polymorphic re-dispatch inside a method body ──────────
+;; ── Aliases of the protocol fns ───────────────────────────────────────────────
 ;;
-;; DISCOVERED RUNTIME BUG (affects any protocol, not spec-specific): every
-;; extend-type method impl fn is named after its method (`build_impl_fn` in
-;; `crates/cljrs-runtime/src/interp/special.rs` sets the fn's `name` from the method
-;; symbol), and `call_cljrs_fn` (`crates/cljrs-runtime/src/interp/apply.rs:526-534`)
-;; unconditionally self-binds that name inside the fn body on every call (the
-;; mechanism that makes named `fn`/`letfn` self-recursion work). That
-;; self-binding shadows the *global* protocol fn var for the duration of the
-;; method body — so a method impl that calls its own method name again,
-;; intending ordinary polymorphic dispatch on a *different* value (e.g.
-;; `extend-type Keyword`'s `conform*` calling `(conform* resolved-spec x)`),
-;; instead re-enters the same impl. The observable symptom depends on body
-;; shape and tail position — anywhere from an infinite loop to side effects
-;; running twice to accidentally-correct results — confirmed with minimal
-;; defprotocol/extend-type repros outside this file. Calling a
-;; *different*-named protocol method recursively (e.g. `explain*` calling
-;; `conform*`) is unaffected — only same-name recursion is shadowed.
-;;
-;; Workaround (no Rust changes needed): capture each protocol fn under a
-;; private alias *before* any extend-type runs. The alias var's name never
-;; collides with any method impl fn's own self-bound name, so looking it up
-;; from inside a method body always finds the real polymorphic ProtocolFn
-;; value instead of the self-binding. Every same-name recursive call in the
-;; extend-type bodies below uses these aliases instead of calling
+;; These aliases are no longer needed. They worked around issue #278: a method
+;; impl fn was named after its method, so an impl that called its own method
+;; name on another value re-entered itself instead of dispatching. Impl fns are
+;; anonymous now, and the bodies below could call
 ;; conform*/unform*/explain*/describe* directly.
 (def ^:private conform*-dispatch conform*)
 (def ^:private unform*-dispatch unform*)
@@ -1109,31 +1090,20 @@
 ;;
 ;; NOTE: `def`/`and`/`or` are special forms in this runtime, dispatched on the
 ;; raw head-symbol text — so unqualified `(def ...)`/`(and ...)`/`(or ...)`
-;; anywhere ABOVE this point always hits the special form, never these
-;; macros. External callers only reach these via an alias, e.g.
+;; anywhere in this file always hits the special form, never these macros.
+;; External callers only reach these via an alias, e.g.
 ;; `(s/def ::x even?)`, `(s/and int? even?)`, `(s/or :i int? :s string?)`.
 ;;
-;; A second, more surprising consequence of special-form names being
-;; reserved: `defmacro` cannot itself be named `def`/`and`/`or` directly.
-;; `(defmacro def [...] ...)` builds the underlying fn via the same
-;; self-name-as-optional-first-arg logic as `fn*`, which explicitly skips
-;; treating the name as a self-reference when it's a special form
-;; (`crates/cljrs-runtime/src/interp/special.rs` — `!is_special_form(s)` guard) —
-;; but the fn-parsing code never falls back to "there's no self-name after
-;; all" in that case, so it misreads the name symbol itself as the arity
-;; clause and throws "fn* expects vector or arity clauses". Worked around by
-;; defining each macro under a `-form`-suffixed name and then re-binding the
-;; resulting `Macro` value onto the desired var with a plain `def` (`def` the
-;; special form just interns whatever value it's given — no such guard on
-;; the *target* name of a `def`, only on fn/macro self-reference names).
+;; The exception is syntax quote, which resolves `and` and `or` (but not `def`)
+;; to the macros below, as on the JVM. A template in this file that means
+;; core's must write `clojure.core/and` or `clojure.core/or`.
 
-(defmacro def-form
+(defmacro def
   "Given a namespace-qualified keyword or symbol k, and a spec, predicate, or
   regex-op form, makes an entry in the registry mapping k to the spec. Do NOT
   put a def in a defn — spec kits should be at the top level. Returns k."
   [k spec-form]
   `(def-impl '~k '~(res spec-form) ~spec-form))
-(def def def-form)
 
 (defmacro spec
   "Takes a single predicate/spec form and returns a spec object wrapping it,
@@ -1141,15 +1111,14 @@
   [pred-form]
   `(spec-impl '~(res pred-form) ~pred-form nil))
 
-(defmacro and-form
+(defmacro and
   "Takes predicate/spec-forms, e.g. (s/and int? even?), and returns a spec
   that returns the conformed value of the last predicate if all pass, else
   ::invalid."
   [& pred-forms]
   `(and-spec-impl '~(mapv res pred-forms) [~@pred-forms]))
-(def and and-form)
 
-(defmacro or-form
+(defmacro or
   "Takes key/pred-form pairs, e.g. (s/or :i int? :s string?), and returns a
   spec that returns [key conformed] for the first matching branch, else
   ::invalid."
@@ -1158,7 +1127,6 @@
         ks (mapv first pairs)
         pred-forms (mapv second pairs)]
     `(or-spec-impl '~ks '~(mapv res pred-forms) [~@pred-forms])))
-(def or or-form)
 
 ;; `keys`/`merge` are NOT special forms, so they can be defmacro'd under their
 ;; own names directly — but doing so shadows clojure.core/keys and
@@ -1821,11 +1789,9 @@
                nil)))
 
 (defn inst-in
-  "NOT IMPLEMENTED: this runtime has no Instant/Date value type and no real
-  #inst support — the reader parses the #inst tag but
-  `crates/cljrs-runtime/src/interp/eval.rs`'s `eval_tagged_literal` just returns the
-  inner string unchanged (TODO there), and there is no `inst?` predicate
-  anywhere in builtins/bootstrap. Throws immediately with a clear message
+  "NOT IMPLEMENTED: a #inst literal in source evaluates to its inner string
+  (`eval_tagged_literal` in `crates/cljrs-runtime/src/interp/eval.rs`); only
+  clojure.edn reads one as an instant. Throws immediately with a clear message
   rather than silently misbehaving."
   [start end]
   (throw (ex-info
