@@ -13,6 +13,7 @@ pub mod form;
 mod jvm_statics;
 mod new;
 mod predicates;
+mod records;
 mod regex;
 pub mod special;
 mod taps;

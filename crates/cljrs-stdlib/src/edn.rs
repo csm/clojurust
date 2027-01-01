@@ -13,8 +13,8 @@ use cljrs_reader::{Form, FormKind, Parser};
 use cljrs_runtime::builtins::form::{attach_meta, form_to_value};
 use cljrs_runtime::env::callback;
 use cljrs_value::{
-    Arity, Keyword, MapValue, PersistentHashSet, PersistentList, PersistentVector, ResourceHandle,
-    SetValue, Symbol, TypeInstance, Value, ValueError, ValueResult,
+    Arity, DatatypeKind, Keyword, MapValue, PersistentHashSet, PersistentList, PersistentVector,
+    ResourceHandle, SetValue, Symbol, TypeInstance, Value, ValueError, ValueResult,
 };
 
 use crate::io::{IoReader, StringReader};
@@ -309,6 +309,7 @@ fn instant_value(text: &str) -> ValueResult<Value> {
     );
     Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
         type_tag: Arc::from("java.util.Date"),
+        kind: DatatypeKind::Type,
         fields,
         mutable: None,
         methods: None,

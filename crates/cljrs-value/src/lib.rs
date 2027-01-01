@@ -43,7 +43,7 @@ pub use types::{
     ProtocolFn, ProtocolMethod, ReferClojureFilter, Thunk, Var, Volatile, bump_protocol_generation,
     protocol_generation,
 };
-pub use value::{MapValue, ObjectArray, SetValue, TypeInstance, Value};
+pub use value::{DatatypeKind, MapValue, ObjectArray, SetValue, TypeInstance, Value};
 
 #[cfg(all(test, feature = "no-gc"))]
 mod publication_review_tests {

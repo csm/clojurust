@@ -2879,10 +2879,7 @@ pub unsafe extern "C" fn rt_is_vector(v: *const Value) -> *const Value {
 #[unsafe(no_mangle)]
 #[cljrs_export_macro::catch_realization(throw_str, signal_error)]
 pub unsafe extern "C" fn rt_is_map(v: *const Value) -> *const Value {
-    intern_bool(matches!(
-        unsafe { val_ref(v) }.unwrap_meta(),
-        Value::Map(_) | Value::TypeInstance(_)
-    ))
+    intern_bool(unsafe { val_ref(v) }.as_map().is_some())
 }
 
 // ── Identity ────────────────────────────────────────────────────────────────

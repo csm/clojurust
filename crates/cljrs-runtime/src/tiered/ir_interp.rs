@@ -1415,10 +1415,7 @@ fn dispatch_known_fn(known_fn: &KnownFn, args: Vec<Value>, env: &mut Env) -> Eva
             args.first().map(Value::unwrap_meta),
             Some(Value::Vector(_))
         ))),
-        KnownFn::IsMap => Ok(Value::Bool(matches!(
-            args.first().map(Value::unwrap_meta),
-            Some(Value::Map(_) | Value::TypeInstance(_))
-        ))),
+        KnownFn::IsMap => Ok(Value::Bool(args.first().and_then(Value::as_map).is_some())),
         KnownFn::IsNumber => Ok(Value::Bool(matches!(
             args.first().map(Value::unwrap_meta),
             Some(

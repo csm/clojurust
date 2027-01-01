@@ -9,6 +9,7 @@ use crate::builtins::bitops::{
 };
 use crate::builtins::chunk;
 use crate::builtins::new::{builtin_exception_dot, builtin_new};
+use crate::builtins::records::{dissoc_record, make_record_instance, record_q};
 use crate::builtins::regex::{
     builtin_re_find, builtin_re_groups, builtin_re_matcher, builtin_re_matches, builtin_re_pattern,
 };
@@ -28,10 +29,11 @@ use cljrs_gc::GcPtr;
 use cljrs_value::parking::sleep;
 use cljrs_value::value::{PrintValue, SetValue};
 use cljrs_value::{
-    Arity, Atom, CljxCons, CljxPromise, ExceptionInfo, Keyword, LazySeq, MapValue, MultiFn,
-    Namespace, NativeFn, ObjectArray, PersistentHashMap, PersistentHashSet, PersistentList,
-    PersistentQueue, PersistentVector, PromoteError, ProtocolFn, SharedAtom, SortedSet, Symbol,
-    Thunk, TypeInstance, Value, ValueError, ValueResult, Volatile, demote, promote,
+    Arity, Atom, CljxCons, CljxPromise, DatatypeKind, ExceptionInfo, Keyword, LazySeq, MapValue,
+    MultiFn, Namespace, NativeFn, ObjectArray, PersistentHashMap, PersistentHashSet,
+    PersistentList, PersistentQueue, PersistentVector, PromoteError, ProtocolFn, SharedAtom,
+    SortedSet, Symbol, Thunk, TypeInstance, Value, ValueError, ValueResult, Volatile, demote,
+    promote,
 };
 use num_bigint::{BigInt, Sign, ToBigInt};
 use num_rational::Ratio;
@@ -1741,7 +1743,12 @@ pub fn register_all(globals: &Arc<GlobalEnv>, ns: &str) {
             Arity::Fixed(3),
             builtin_make_type_instance_mut,
         ),
-        ("record?", Arity::Fixed(1), builtin_record_q),
+        (
+            "make-record-instance",
+            Arity::Fixed(2),
+            make_record_instance,
+        ),
+        ("record?", Arity::Fixed(1), record_q),
         ("instance?", Arity::Fixed(2), builtin_instance_q),
         // Native objects (Phase 9 interop)
         ("native-object?", Arity::Fixed(1), builtin_native_object_q),
@@ -3565,10 +3572,7 @@ fn builtin_case_eq(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(same_numeric_type && args[0] == args[1]))
 }
 fn builtin_map_q(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Bool(matches!(
-        args[0].unwrap_meta(),
-        Value::Map(_) | Value::TypeInstance(_)
-    )))
+    Ok(Value::Bool(args[0].as_map().is_some()))
 }
 fn builtin_vector_q(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(matches!(
@@ -3603,6 +3607,7 @@ fn builtin_empty_q(args: &[Value]) -> ValueResult<Value> {
         Value::List(l) => l.get().is_empty(),
         Value::Vector(v) => v.get().is_empty(),
         Value::Map(m) => m.count() == 0,
+        Value::TypeInstance(ti) if ti.get().is_record() => ti.get().fields.count() == 0,
         Value::Set(s) => s.is_empty(),
         Value::Str(s) => s.get().is_empty(),
         Value::BooleanArray(a) => a.get().lock().unwrap().is_empty(),
@@ -3791,6 +3796,29 @@ fn builtin_hash_set(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Set(SetValue::Hash(GcPtr::new(set))))
 }
 
+/// `conj` one `[key val]` pair, or every entry of a map or a record, onto the
+/// entries of a map or a record. `nil` adds nothing.
+fn conj_entries(m: MapValue, v: &Value) -> ValueResult<MapValue> {
+    if let Some(other) = v.as_map() {
+        return other
+            .iter()
+            .try_fold(m, |m, (k, val)| m.try_assoc(k.clone(), val.clone()));
+    }
+    match v.unwrap_meta() {
+        Value::Nil => Ok(m),
+        Value::Vector(pair) => match (pair.get().count(), pair.get().nth(0), pair.get().nth(1)) {
+            (2, Some(k), Some(val)) => m.try_assoc(k.clone(), val.clone()),
+            _ => Err(ValueError::Other(
+                "conj on map requires [key val] pairs".into(),
+            )),
+        },
+        _ => Err(ValueError::WrongType {
+            expected: "map-entry",
+            got: v.type_name().to_string(),
+        }),
+    }
+}
+
 fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
     if args.is_empty() {
         return Ok(Value::Vector(GcPtr::new(PersistentVector::empty())));
@@ -3806,47 +3834,10 @@ fn builtin_conj(args: &[Value]) -> ValueResult<Value> {
             }
             Value::Vector(vec) => Value::Vector(GcPtr::new(vec.get().conj(v.clone()))),
             Value::Set(s) => Value::Set(s.try_conj(v.clone())?),
-            Value::Map(m) => {
-                // v can be a [key val] pair or another map.
-                match v.unwrap_meta() {
-                    Value::Map(other) => {
-                        let mut merged = m;
-                        for (k, val) in other.iter() {
-                            merged = merged.try_assoc(k.clone(), val.clone())?;
-                        }
-                        Value::Map(merged)
-                    }
-                    Value::Vector(_) => {
-                        // Must be a 2-element vector [key val].
-                        let seq_v = builtin_seq(std::slice::from_ref(v))?;
-                        if matches!(seq_v, Value::Nil) {
-                            return Err(ValueError::Other(
-                                "conj on map requires [key val] pairs".into(),
-                            ));
-                        }
-                        let k = builtin_first(std::slice::from_ref(&seq_v))?;
-                        let rest_v = builtin_rest(std::slice::from_ref(&seq_v))?;
-                        if matches!(builtin_seq(std::slice::from_ref(&rest_v))?, Value::Nil) {
-                            return Err(ValueError::Other(
-                                "conj on map requires [key val] pairs".into(),
-                            ));
-                        }
-                        let val = builtin_first(std::slice::from_ref(&rest_v))?;
-                        let extra = builtin_rest(std::slice::from_ref(&rest_v))?;
-                        if !matches!(builtin_seq(std::slice::from_ref(&extra))?, Value::Nil) {
-                            return Err(ValueError::Other(
-                                "conj on map requires [key val] pairs".into(),
-                            ));
-                        }
-                        Value::Map(m.try_assoc(k, val)?)
-                    }
-                    _ => {
-                        return Err(ValueError::WrongType {
-                            expected: "map-entry",
-                            got: v.type_name().to_string(),
-                        });
-                    }
-                }
+            Value::Map(m) => Value::Map(conj_entries(m, v)?),
+            Value::TypeInstance(ti) if ti.get().is_record() => {
+                let fields = conj_entries(ti.get().fields.clone(), v)?;
+                Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)?))
             }
             // Conj onto lazy seq / cons: prepend like a list.
             Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
@@ -3939,6 +3930,13 @@ fn builtin_dissoc(args: &[Value]) -> ValueResult<Value> {
                 result = result.dissoc(k);
             }
             let v = Value::Map(result);
+            Ok(match meta {
+                Some(m) => v.with_meta(m),
+                None => v,
+            })
+        }
+        Value::TypeInstance(ti) if ti.get().is_record() => {
+            let v = dissoc_record(ti.get(), &args[1..])?;
             Ok(match meta {
                 Some(m) => v.with_meta(m),
                 None => v,
@@ -4103,45 +4101,26 @@ pub(crate) fn builtin_get(args: &[Value]) -> ValueResult<Value> {
     }
 }
 
+/// `get` along a path, through everything that `get` looks into.
 fn builtin_get_in(args: &[Value]) -> ValueResult<Value> {
-    if matches!(&args[0], Value::Nil) {
-        return Ok(Value::Nil);
-    }
+    let path = value_to_seq(&args[1])?;
     let mut current = args[0].clone();
-    let default = args.get(2).cloned().unwrap_or(Value::Nil);
-    for k in ValueIter::new(args[1].clone()) {
-        current = match current {
-            Value::Map(m) => m.get(&k).unwrap_or(Value::Nil),
-            Value::Vector(v) => {
-                if let Value::Long(idx) = &k {
-                    v.get().nth(*idx as usize).cloned().unwrap_or(Value::Nil)
-                } else {
-                    Value::Nil
-                }
-            }
-            Value::Str(s) => {
-                if let Value::Long(idx) = &k {
-                    match s.get().chars().nth(*idx as usize) {
-                        Some(c) => Value::Char(c),
-                        None => return Ok(default),
-                    }
-                } else {
-                    return Ok(default);
-                }
-            }
-            Value::Nil => {
-                return Ok(default);
-            }
-            _ => {
-                return Ok(default);
-            }
-        };
+    let Some(default) = args.get(2) else {
+        for k in path {
+            current = builtin_get(&[current, k])?;
+        }
+        return Ok(current);
+    };
+    // A key whose value is nil is no miss, so a miss is told by a string that
+    // no collection can hold.
+    let missing = GcPtr::new(String::new());
+    for k in path {
+        current = builtin_get(&[current, k, Value::Str(missing.clone())])?;
+        if matches!(&current, Value::Str(s) if GcPtr::ptr_eq(s, &missing)) {
+            return Ok(default.clone());
+        }
     }
-    if current == Value::Nil {
-        Ok(default)
-    } else {
-        Ok(current)
-    }
+    Ok(current)
 }
 
 fn builtin_count(args: &[Value]) -> ValueResult<Value> {
@@ -4838,18 +4817,21 @@ fn concat_first_rest(val: &Value) -> ValueResult<(Option<Value>, Value)> {
     })
 }
 
+/// A list of the items, or `nil` when there are none.
+fn list_or_nil(items: Vec<Value>) -> Value {
+    if items.is_empty() {
+        Value::Nil
+    } else {
+        Value::List(GcPtr::new(PersistentList::from_iter(items)))
+    }
+}
+
 fn builtin_keys(args: &[Value]) -> ValueResult<Value> {
+    if let Some(m) = args[0].as_map() {
+        return Ok(list_or_nil(m.iter().map(|(k, _)| k.clone()).collect()));
+    }
     match &args[0] {
         Value::Nil => Ok(Value::Nil),
-        Value::Map(m) => {
-            let mut keys = Vec::new();
-            m.for_each(|k, _| keys.push(k.clone()));
-            if keys.is_empty() {
-                Ok(Value::Nil)
-            } else {
-                Ok(Value::List(GcPtr::new(PersistentList::from_iter(keys))))
-            }
-        }
         Value::Vector(_)
         | Value::List(_)
         | Value::Set(_)
@@ -4873,17 +4855,11 @@ fn builtin_keys(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_vals(args: &[Value]) -> ValueResult<Value> {
+    if let Some(m) = args[0].as_map() {
+        return Ok(list_or_nil(m.iter().map(|(_, v)| v.clone()).collect()));
+    }
     match &args[0] {
         Value::Nil => Ok(Value::Nil),
-        Value::Map(m) => {
-            let mut vals = Vec::new();
-            m.for_each(|_, v| vals.push(v.clone()));
-            if vals.is_empty() {
-                Ok(Value::Nil)
-            } else {
-                Ok(Value::List(GcPtr::new(PersistentList::from_iter(vals))))
-            }
-        }
         Value::List(_) => Ok(Value::Nil),
         Value::Set(_) => Ok(Value::Nil),
         Value::Vector(_) => Ok(Value::Nil),
@@ -4897,6 +4873,7 @@ fn builtin_vals(args: &[Value]) -> ValueResult<Value> {
 fn builtin_contains_q(args: &[Value]) -> ValueResult<Value> {
     Ok(Value::Bool(match args[0].unwrap_meta() {
         Value::Map(m) => m.contains_key(&args[1]),
+        Value::TypeInstance(ti) if ti.get().is_record() => ti.get().fields.contains_key(&args[1]),
         Value::Set(s) => s.contains(&args[1]),
         Value::TransientMap(m) => m.get().contains_key(&args[1]),
         Value::TransientSet(s) => s.get().contains(&args[1]),
@@ -4991,12 +4968,10 @@ fn builtin_into(args: &[Value]) -> ValueResult<Value> {
             }
             Value::Vector(v) => Value::Vector(GcPtr::new(v.get().conj(item))),
             Value::Set(s) => Value::Set(s.try_conj(item)?),
-            Value::Map(m) => {
-                let pair = value_to_seq(&item)?;
-                if pair.len() != 2 {
-                    return Err(ValueError::Other("into map requires [k v] pairs".into()));
-                }
-                Value::Map(m.try_assoc(pair[0].clone(), pair[1].clone())?)
+            Value::Map(m) => Value::Map(conj_entries(m, &item)?),
+            Value::TypeInstance(ti) if ti.get().is_record() => {
+                let fields = conj_entries(ti.get().fields.clone(), &item)?;
+                Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)?))
             }
             Value::LazySeq(_) | Value::Cons(_) | Value::ChunkedCons(_) => {
                 Value::Cons(GcPtr::new(CljxCons {
@@ -5140,6 +5115,13 @@ fn builtin_empty(args: &[Value]) -> ValueResult<Value> {
         Value::Map(_) => Value::Map(MapValue::empty()),
         Value::Set(_) => Value::Set(SetValue::Hash(GcPtr::new(PersistentHashSet::empty()))),
         Value::LazySeq(_) => Value::List(GcPtr::new(PersistentList::empty())),
+        // A record always has its fields, so there is no empty one.
+        Value::TypeInstance(ti) if ti.get().is_record() => {
+            return Err(ValueError::Other(format!(
+                "Can't create empty: {}",
+                ti.get().type_tag
+            )));
+        }
         Value::Nil => Value::Nil,
         _ => Value::Nil,
     }))
@@ -5149,7 +5131,12 @@ fn builtin_vec(args: &[Value]) -> ValueResult<Value> {
     let meta = args[0].get_meta().cloned();
     let coll = args[0].unwrap_meta();
     match coll {
-        Value::List(_)
+        Value::TypeInstance(ti) if !ti.get().is_record() => Err(ValueError::WrongType {
+            expected: "seq",
+            got: coll.type_name().to_string(),
+        }),
+        Value::TypeInstance(_)
+        | Value::List(_)
         | Value::Cons(_)
         | Value::ChunkedCons(_)
         | Value::Set(_)
@@ -5843,7 +5830,8 @@ fn builtin_set_fn(args: &[Value]) -> ValueResult<Value> {
             | Value::Vector(_)
             | Value::Str(_)
             | Value::Nil
-    ) {
+    ) && args[0].as_map().is_none()
+    {
         return Err(ValueError::WrongType {
             expected: "seq",
             got: args[0].type_name().to_string(),
@@ -5969,38 +5957,26 @@ fn builtin_subvec(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_assoc_in(args: &[Value]) -> ValueResult<Value> {
-    let keys = value_to_seq(&args[1])?;
-    let val = args[2].clone();
-    assoc_in_impl(args[0].clone(), &keys, val)
+    let path = value_to_seq(&args[1])?;
+    let (k, rest) = match path.split_first() {
+        Some((k, rest)) => (k.clone(), rest),
+        // As in Clojure, where an empty path destructures to a nil key.
+        None => (Value::Nil, &[][..]),
+    };
+    assoc_in_impl(&args[0], k, rest, args[2].clone())
 }
 
-fn assoc_in_impl(m: Value, keys: &[Value], val: Value) -> ValueResult<Value> {
-    if keys.is_empty() {
-        return Ok(val);
-    }
-    // Unwrap metadata (like `get`/`assoc` do) so a map carrying meta isn't
-    // mistaken for a non-map and blown away to a fresh single-key map.
-    let meta = m.get_meta().cloned();
-    let base = m.unwrap_meta();
-    let k = &keys[0];
-    let inner = match base {
-        Value::Map(map) => map.get(k).unwrap_or(Value::Nil),
-        Value::TypeInstance(ti) => ti.get().fields.get(k).unwrap_or(Value::Nil),
-        _ => Value::Nil,
-    };
-    let updated = assoc_in_impl(inner, &keys[1..], val)?;
-    let result = match base {
-        Value::Map(map) => Value::Map(map.try_assoc(k.clone(), updated)?),
-        Value::TypeInstance(ti) => {
-            let fields = ti.get().fields.assoc(k.clone(), updated);
-            Value::TypeInstance(GcPtr::new(ti.get().with_fields(fields)?))
+/// `assoc` at the end of the path `k` + `rest`, and on the way back up. A level
+/// that is missing becomes a map; one that `assoc` does not take is an error.
+fn assoc_in_impl(m: &Value, k: Value, rest: &[Value], val: Value) -> ValueResult<Value> {
+    let val = match rest.split_first() {
+        None => val,
+        Some((next, rest)) => {
+            let inner = builtin_get(&[m.clone(), k.clone()])?;
+            assoc_in_impl(&inner, next.clone(), rest, val)?
         }
-        _ => Value::Map(MapValue::empty().assoc(k.clone(), updated)),
     };
-    Ok(match meta {
-        Some(meta) => result.with_meta(meta),
-        None => result,
-    })
+    builtin_assoc(&[m.clone(), k, val])
 }
 
 fn builtin_update_in_stub(_args: &[Value]) -> ValueResult<Value> {
@@ -6182,6 +6158,15 @@ fn builtin_zipmap(args: &[Value]) -> ValueResult<Value> {
 
 /// Step one element from a sequence lazily. Returns `(first, rest)` or `None` if empty.
 fn seq_first_rest(v: &Value) -> ValueResult<Option<(Value, Value)>> {
+    if let Some(m) = v.as_map() {
+        let mut pairs = m
+            .iter()
+            .map(|(k, v)| Value::map_entry(k.clone(), v.clone()));
+        return Ok(pairs.next().map(|first| {
+            let rest = PersistentList::from_iter(pairs);
+            (first, Value::List(GcPtr::new(rest)))
+        }));
+    }
     match v {
         Value::Nil => Ok(None),
         Value::LazySeq(ls) => seq_first_rest(&ls.get().try_realize()?),
@@ -6223,21 +6208,6 @@ fn seq_first_rest(v: &Value) -> ValueResult<Option<(Value, Value)>> {
                 }
             }
         }
-        Value::Map(m) => {
-            let mut pairs = Vec::new();
-            m.for_each(|k, v| {
-                pairs.push(Value::map_entry(k.clone(), v.clone()));
-            });
-            if pairs.is_empty() {
-                Ok(None)
-            } else {
-                let first = pairs.remove(0);
-                Ok(Some((
-                    first,
-                    Value::List(GcPtr::new(PersistentList::from_iter(pairs))),
-                )))
-            }
-        }
         Value::Str(s) => {
             let mut chars = s.get().chars();
             match chars.next() {
@@ -6260,8 +6230,8 @@ fn seq_first_rest(v: &Value) -> ValueResult<Option<(Value, Value)>> {
 
 fn builtin_select_keys(args: &[Value]) -> ValueResult<Value> {
     let mut map = PersistentHashMap::empty();
-    match &args[0] {
-        Value::Map(src) => {
+    match args[0].as_map().ok_or(&args[0]) {
+        Ok(src) => {
             if matches!(
                 &args[1],
                 Value::Map(_)
@@ -6286,13 +6256,13 @@ fn builtin_select_keys(args: &[Value]) -> ValueResult<Value> {
                 })
             }
         }
-        Value::Set(_) => match &args[1] {
+        Err(Value::Set(_)) => match &args[1] {
             Value::Vector(v) if v.get().is_empty() => Ok(Value::Map(MapValue::empty())),
             Value::Map(m) if m.count() == 0 => Ok(Value::Map(MapValue::empty())),
             _ => Err(ValueError::Other("nth not supported for set".to_string())),
         },
-        Value::Nil => Ok(Value::Map(MapValue::empty())),
-        _ => Err(ValueError::WrongType {
+        Err(Value::Nil) => Ok(Value::Map(MapValue::empty())),
+        Err(_) => Err(ValueError::WrongType {
             expected: "map",
             got: args[0].type_name().to_string(),
         }),
@@ -6300,14 +6270,13 @@ fn builtin_select_keys(args: &[Value]) -> ValueResult<Value> {
 }
 
 fn builtin_find(args: &[Value]) -> ValueResult<Value> {
-    match &args[0] {
-        Value::Map(m) => {
-            if let Some(v) = m.get(&args[1]) {
-                Ok(Value::map_entry(args[1].clone(), v))
-            } else {
-                Ok(Value::Nil)
-            }
-        }
+    if let Some(m) = args[0].as_map() {
+        return Ok(match m.get(&args[1]) {
+            Some(v) => Value::map_entry(args[1].clone(), v),
+            None => Value::Nil,
+        });
+    }
+    match args[0].unwrap_meta() {
         Value::TransientMap(m) => {
             if let Some((k, v)) = m.get().find(&args[1]) {
                 Ok(Value::map_entry(k.clone(), v.clone()))
@@ -7654,13 +7623,14 @@ fn builtin_intern_sentinel(_args: &[Value]) -> ValueResult<Value> {
 // ── not-empty ────────────────────────────────────────────────────────────────
 
 fn builtin_not_empty(args: &[Value]) -> ValueResult<Value> {
-    let is_empty = match &args[0] {
+    let is_empty = match args[0].unwrap_meta() {
         Value::Nil => true,
         Value::Cons(_) | Value::ChunkedCons(_) => false,
         Value::LazySeq(_) => builtin_seq(args)? == Value::Nil,
         Value::List(l) => l.get().is_empty(),
         Value::Vector(v) => v.get().is_empty(),
         Value::Map(m) => m.count() == 0,
+        Value::TypeInstance(ti) if ti.get().is_record() => ti.get().fields.count() == 0,
         Value::Set(s) => s.count() == 0,
         Value::Str(s) => s.get().is_empty(),
         v => {
@@ -8828,7 +8798,7 @@ fn builtin_use(args: &[Value]) -> ValueResult<Value> {
 // ── Records / reify ──────────────────────────────────────────────────────────
 
 /// `(make-type-instance type-tag-str fields-map)` — low-level constructor.
-/// Used by `defrecord` constructors and `reify` implementations.
+/// Used by `deftype` constructors; `defrecord` has `make-record-instance`.
 fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
     let type_tag = match &args[0] {
         Value::Str(s) => Arc::from(s.get().as_str()),
@@ -8852,6 +8822,7 @@ fn builtin_make_type_instance(args: &[Value]) -> ValueResult<Value> {
     };
     Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
         type_tag,
+        kind: DatatypeKind::Type,
         fields,
         mutable: None,
         methods: None,
@@ -8897,15 +8868,11 @@ fn builtin_make_type_instance_mut(args: &[Value]) -> ValueResult<Value> {
     let cell = GcPtr::new_isolated(Atom::new(Value::Map(mut_map)));
     Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
         type_tag,
+        kind: DatatypeKind::Type,
         fields,
         mutable: Some(cell),
         methods: None,
     })))
-}
-
-/// `(record? x)` — true if x is a TypeInstance.
-fn builtin_record_q(args: &[Value]) -> ValueResult<Value> {
-    Ok(Value::Bool(matches!(args[0], Value::TypeInstance(_))))
 }
 
 /// `(instance? TypeName x)` — true if x is a TypeInstance with the given type tag.

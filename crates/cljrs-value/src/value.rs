@@ -1567,17 +1567,30 @@ impl Value {
     }
 
     fn is_coll_inner(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Value::List(_)
-                | Value::Vector(_)
-                | Value::Map(_)
-                | Value::Set(_)
-                | Value::Queue(_)
-                | Value::LazySeq(_)
-                | Value::Cons(_)
-                | Value::ChunkedCons(_)
-        )
+            | Value::Vector(_)
+            | Value::Map(_)
+            | Value::Set(_)
+            | Value::Queue(_)
+            | Value::LazySeq(_)
+            | Value::Cons(_)
+            | Value::ChunkedCons(_) => true,
+            Value::TypeInstance(ti) => ti.get().is_record(),
+            _ => false,
+        }
+    }
+
+    /// The entries of a map or a record, with or without metadata. `None` for
+    /// every other value.
+    ///
+    /// `map?` is true for exactly the values that have this view.
+    pub fn as_map(&self) -> Option<&MapValue> {
+        match self.unwrap_meta() {
+            Value::Map(m) => Some(m),
+            Value::TypeInstance(ti) if ti.get().is_record() => Some(&ti.get().fields),
+            _ => None,
+        }
     }
 }
 
@@ -1663,11 +1676,25 @@ impl cljrs_gc::Trace for MapValue {
 
 // ── TypeInstance ──────────────────────────────────────────────────────────────
 
-/// A record or reify instance.  `type_tag` identifies the concrete type;
-/// `fields` holds the key/value pairs (keyword → value).
+/// The form that made a [`TypeInstance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatatypeKind {
+    /// `defrecord`: a map with named fields.
+    Record,
+    /// `deftype`: a bare type, possibly with mutable fields.
+    Type,
+    /// `reify`: an anonymous instance of some protocols.
+    Reify,
+}
+
+/// A `defrecord`, `deftype` or `reify` instance.  `type_tag` identifies the
+/// concrete type; `fields` holds the key/value pairs (keyword → value).
 #[derive(Clone, Debug)]
 pub struct TypeInstance {
     pub type_tag: Arc<str>,
+    /// Only a `Record` is a map to Clojure code. The other two keep their
+    /// fields in the same place, but `map?` and `keys` do not see them.
+    pub kind: DatatypeKind,
     pub fields: MapValue,
     /// Mutable `deftype` fields (`^:unsynchronized-mutable` /
     /// `^:volatile-mutable`), held in an interior-mutable cell — an `Atom` over
@@ -1682,22 +1709,25 @@ pub struct TypeInstance {
 }
 
 impl TypeInstance {
-    /// The instance that `assoc` answers with: this one, holding `fields`.
+    /// True for a `defrecord` instance.
+    pub fn is_record(&self) -> bool {
+        self.kind == DatatypeKind::Record
+    }
+
+    /// An instance of the same type with other fields.
     ///
     /// A `reify` instance is an error, as in Clojure. It has no fields, and it
     /// compares by its method table, which the result would share.
     pub fn with_fields(&self, fields: MapValue) -> crate::ValueResult<Self> {
-        if self.methods.is_some() {
+        if self.kind == DatatypeKind::Reify {
             return Err(crate::ValueError::WrongType {
                 expected: "map or vector",
                 got: "reify instance".to_string(),
             });
         }
         Ok(Self {
-            type_tag: self.type_tag.clone(),
             fields,
-            mutable: self.mutable.clone(),
-            methods: None,
+            ..self.clone()
         })
     }
 }

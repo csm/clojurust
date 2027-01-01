@@ -22,7 +22,7 @@ pub fn builtin_new(args: &[Value]) -> ValueResult<Value> {
 
 /// Construct a `defrecord` or `deftype` instance from its type tag.
 fn construct_type(tag: &str, args: &[Value]) -> ValueResult<Value> {
-    let fields = capture_eval_context()
+    let (kind, fields) = capture_eval_context()
         .and_then(|(globals, _)| globals.type_fields(tag))
         .ok_or_else(|| ValueError::Other(format!("unknown type {tag}")))?;
     if args.len() != fields.len() {
@@ -49,6 +49,7 @@ fn construct_type(tag: &str, args: &[Value]) -> ValueResult<Value> {
         .then(|| GcPtr::new_isolated(Atom::new(Value::Map(mutable))));
     Ok(Value::TypeInstance(GcPtr::new(TypeInstance {
         type_tag: Arc::from(tag),
+        kind,
         fields: immutable,
         mutable,
         methods: None,
