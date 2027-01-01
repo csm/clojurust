@@ -1580,6 +1580,9 @@
 (def ^:dynamic *out* nil)
 (def ^:dynamic *err* nil)
 (def ^:dynamic *assert* true)
+;; Compiler flags of the JVM. Nothing reads them here, but portable libraries set them.
+(def ^:dynamic *warn-on-reflection* false)
+(def ^:dynamic *unchecked-math* false)
 (def ^:dynamic *print-dup* false)
 (def ^:dynamic *print-readably* true)
 (def ^:dynamic *print-length* nil)

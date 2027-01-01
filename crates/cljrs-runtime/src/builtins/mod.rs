@@ -10,6 +10,7 @@ mod bitops;
 pub mod builtins;
 pub mod chunk;
 pub mod form;
+mod jvm_statics;
 mod new;
 mod predicates;
 mod regex;

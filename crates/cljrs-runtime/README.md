@@ -79,6 +79,8 @@ src/
     transients.rs       — transient collection builtins
     array_list.rs       — java.util.ArrayList-alike interop shim
     bitops.rs           — bit-and / bit-or / bit-shift-* and friends
+    jvm_statics.rs      — numeric statics portable libraries use (`Long/MAX_VALUE`,
+                          `Long/bitCount`, `Math/scalb`, …), interned like `Math/PI`
     new.rs              — (new Type ...) construction dispatch
     predicates.rs       — type predicates over the native representation (bytes?)
     regex.rs            — re-pattern / re-find / re-seq / re-matches
@@ -245,6 +247,11 @@ tests/
                                      lowering sees the EXPANDED body, so the
                                      name it must decline on is `deftype*` (own
                                      binary — forced eager lowering)
+  portable_library_support.rs      — what portable libraries expect of
+                                     `clojure.core`, found by loading
+                                     `clojure.test.check`, in the tree-walker and
+                                     the IR tier (own binary — forced eager
+                                     lowering)
   destructure_or_default_eager.rs  — `:or` destructuring defaults are evaluated
                                      eagerly (`(get m :k default)`), identically
                                      in the tree-walker and the IR tier (own
@@ -1306,8 +1313,12 @@ are eager, so a side-effecting one would fire once here and once in the prologue
 `interp::destructure::value_to_seq_vec(&Value) -> ValueResult<Vec<Value>>`
 converts a seqable value to its elements. It roots the source during realization
 and propagates lazy thunk errors, including rejected carrier waits on parked fibers.
-Non-seqable values return an empty vector. Destructuring and sequence consumers
-propagate these errors to their evaluator.
+Strings, queues and arrays are walked too. Records and non-seqable values return
+an empty vector. Destructuring and sequence consumers propagate these errors to
+their evaluator.
+
+Map destructuring looks each key up with `get`, so it also reads records, vectors
+and sets.
 
 `builtins::builtins::numeric_as_f64(&Value) -> ValueResult<f64>` converts any
 number to a double, and is an error for every other value. `clojure.math` in
@@ -1506,6 +1517,21 @@ param gets a hidden name, and the fields still read from it.
 ordinary `load_ns`, as `RequireRefer::Use(UseFilter { only, exclude, rename })`.
 `use` is a function, not a special form, so a user `use` shadows it; the
 transaction policy denies it, as it does `require`.
+
+### Qualified special forms (`core/let`)
+
+`interp::macros::qualified_special_form(head, env) -> Option<&str>` gives the
+special form a head like `core/let` or `clojure.core/fn` names, when its
+namespace part resolves to `clojure.core`. The tree-walker, the capture scan and
+AOT's choice of forms to interpret at startup call it directly; the async
+evaluator, IR and AOT lowering get the plain name through macroexpansion.
+
+Macroexpansion looks the bare name of a special form up in `clojure.core` only,
+so a namespace that defines its own `let` macro does not capture the `let` that
+`core/let` or a core macro expands into. Such a macro is called through an
+alias (`gen/let`); its bare name means the special form in every tier. Only
+syntax quote resolves it (`` `let `` is `gen/let` in that namespace), so the
+macro can expand into itself.
 
 ### Constructor syntax (`new`, `Name.`)
 
