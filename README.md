@@ -49,7 +49,7 @@ Current capabilities:
 - **Transducers** — map, filter, take, drop, partition-all, partition-by, distinct, dedupe, etc.
 - **Rust interop** — `#[cljrs_interop::export]` proc-macro, NativeObject, FromValue/IntoValue
   marshalling, protocol dispatch, and dynamic loading of native `.so`/`.dylib`
-- **Standard library** — clojure.string, clojure.set, clojure.test, clojure.walk, clojure.edn, clojure.zip, clojure.data, clojure.template
+- **Standard library** — clojure.string, clojure.set, clojure.test, clojure.walk, clojure.edn, clojure.zip, clojure.data, clojure.math, clojure.template
 - **IR acceleration** — hot function arities are lowered to IR on a background worker and dispatched from an IR cache
 
 Tooling:

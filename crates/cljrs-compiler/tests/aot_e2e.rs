@@ -3633,6 +3633,29 @@ fn test_record_constructor_syntax() {
     );
 }
 
+// ── Qualified definition forms ───────────────────────────────────────────────
+
+/// `core/defmacro` and `core/defonce` run at startup like the bare spellings.
+/// `core` means `clojure.core` only while the entry namespace is current, and
+/// the file ends in another one.
+#[test]
+#[cfg(not(feature = "no-gc"))]
+fn test_qualified_defmacro_and_defonce() {
+    assert_output(
+        "qualified_defs",
+        r#"
+(ns qualified-defs.setup (:require [clojure.core :as core]))
+(core/defmacro twice [x] `(do ~x ~x))
+(core/defonce base 40)
+(clojure.core/defonce base 1)
+(ns qualified-defs (:require [clojure.string :as core]))
+(clojure.core/defn -main [& _]
+  (qualified-defs.setup/twice (println (+ qualified-defs.setup/base 2) (core/trim " x "))))
+"#,
+        "42 x\n42 x",
+    );
+}
+
 // ── `:use` (issue #557) ──────────────────────────────────────────────────
 
 #[test]

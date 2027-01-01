@@ -318,11 +318,16 @@ fn eval_list(site: &Form, forms: &[Form], env: &mut Env) -> EvalResult {
         forms
     };
 
-    // Check for special form.
-    if let Some(s) = forms[0].as_symbol()
-        && is_special_form(s)
-    {
-        return eval_special_at_site(site, s, &forms[1..], env);
+    // Check for special form, also one qualified with a clojure.core alias.
+    if let Some(s) = forms[0].as_symbol() {
+        let special = if is_special_form(s) {
+            Some(s)
+        } else {
+            crate::interp::macros::qualified_special_form(s, env)
+        };
+        if let Some(special) = special {
+            return eval_special_at_site(site, special, &forms[1..], env);
+        }
     }
 
     eval_call(site, &forms[0], &forms[1..], env)

@@ -555,7 +555,9 @@ reports - `ns`, `require`, `defmacro`, `defonce`, `defprotocol`, `protocol*`,
 harness as `.cljrs` files and pulled in with `include_str!`, method bodies
 included, even when the enclosing namespace compiles successfully. A namespace
 that fails lowering or codegen falls back to source the same way, and pinned
-versioned dependencies always do.
+versioned dependencies always do. A head qualified with `clojure.core` or an
+alias of it (`core/defmacro`) counts as the bare name. The alias is resolved
+once per form, in the namespace that is current when the form is expanded.
 
 `needs_interpreter` reads the form as written; `expanded_needs_interpreter`
 reads it again after macroexpansion and recurses, so a form that only *contains*
