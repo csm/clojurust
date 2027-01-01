@@ -76,7 +76,10 @@ fn eval_def(args: &[Form], env: &mut Env) -> EvalResult {
     let target = parse_def(args, env)?;
     crate::interp::eval::with_scratch(|| {
         let val = match target.value_form {
-            Some(form) => eval(form, env)?,
+            Some(form) => {
+                let _meta_root = target.meta.as_ref().map(crate::env::gc_roots::root_value);
+                eval(form, env)?
+            }
             None => Value::Nil,
         };
         intern_def(target, val, env)
@@ -190,7 +193,8 @@ fn extract_def_name(form: &Form, env: &mut Env) -> EvalResult<(String, Option<Va
         FormKind::Symbol(s) => Ok((s.clone(), None)),
         // `^:a ^:b x` nests `Meta` forms; unwrap all, outer mark winning.
         FormKind::Meta(meta_form, inner) => {
-            let meta_val = compile_meta_form(meta_form, env)?;
+            let meta_val = eval_name_meta(meta_form, env)?;
+            let _meta_root = crate::env::gc_roots::root_value(&meta_val);
             let (name, inner_meta) = extract_def_name(inner, env)?;
             Ok((name, merge_meta(inner_meta, Some(meta_val))))
         }
@@ -206,6 +210,44 @@ fn extract_def_name(form: &Form, env: &mut Env) -> EvalResult<(String, Option<Va
 /// as data instead.
 pub fn compile_meta_form(meta: &Form, env: &mut Env) -> EvalResult<Value> {
     crate::builtins::form::expand_meta_annotation(meta, &mut |f| eval(f, env))
+}
+
+/// Evaluate the `^meta` on the name a definition introduces.
+///
+/// `value_to_form` quotes metadata that comes out of a macro, but a definition
+/// evaluates the metadata of its name, as on the JVM:
+/// `clojure.test.check/defspec` puts its test there as `` {:test `(fn [] …)} ``.
+/// `:tag` names a type and stays as written.
+fn eval_name_meta(meta: &Form, env: &mut Env) -> EvalResult<Value> {
+    let FormKind::Quote(data) = &meta.kind else {
+        return compile_meta_form(meta, env);
+    };
+    let FormKind::Map(entries) = &data.kind else {
+        return compile_meta_form(meta, env);
+    };
+    let mut entries = entries.clone();
+    for [key, value] in entries.as_chunks_mut::<2>().0 {
+        if matches!(&key.kind, FormKind::Keyword(k) if k == "tag") {
+            let span = value.span.clone();
+            *value = Form::new(FormKind::Quote(Box::new(value.clone())), span);
+        }
+    }
+    eval(&Form::new(FormKind::Map(entries), data.span.clone()), env)
+}
+
+/// The metadata `defn` and `defmacro` give their var. As on the JVM, the
+/// attribute map wins over the docstring, both win over the computed
+/// `:arglists`, and all of them win over the metadata on the name.
+fn definition_meta(
+    name_meta: Option<Value>,
+    fn_val: &Value,
+    implicit_params: usize,
+    docstring: Option<&str>,
+    attr_meta: Option<Value>,
+) -> Option<Value> {
+    let meta = merge_meta(name_meta, arglists_meta(fn_val, implicit_params));
+    let meta = merge_meta(meta, docstring.map(doc_meta));
+    merge_meta(meta, attr_meta)
 }
 
 // ── fn* ───────────────────────────────────────────────────────────────────────
@@ -1333,10 +1375,12 @@ fn eval_defn_inner(args: &[Form], env: &mut Env, private: bool) -> EvalResult {
         .first()
         .ok_or_else(|| EvalError::Runtime("defn requires a symbol name".into()))?;
     let (name_metas, name_sym) = name_form.peel_meta();
-    let (name, mut is_async) = match &name_sym.kind {
-        FormKind::Symbol(s) => (s.clone(), name_metas.iter().any(|m| m.requests_async())),
-        _ => return Err(EvalError::Runtime("defn name must be a symbol".into())),
-    };
+    if !matches!(name_sym.kind, FormKind::Symbol(_)) {
+        return Err(EvalError::Runtime("defn name must be a symbol".into()));
+    }
+    let mut is_async = name_metas.iter().any(|m| m.requests_async());
+    let (name, name_meta) = extract_def_name(name_form, env)?;
+    let _name_meta_root = name_meta.as_ref().map(crate::env::gc_roots::root_value);
     // Optional docstring and/or metadata map after the name.
     // Valid orderings: (defn name body...), (defn name "doc" body...),
     // (defn name {:meta ...} body...), (defn name "doc" {:meta ...} body...).
@@ -1368,14 +1412,8 @@ fn eval_defn_inner(args: &[Form], env: &mut Env, private: bool) -> EvalResult {
     let var = env
         .globals
         .intern(&env.current_ns, Arc::from(name.as_str()), fn_val.clone());
-    let mut meta = attr_meta;
-    if let Some(doc) = &docstring {
-        meta = merge_meta(meta, Some(doc_meta(doc)));
-    }
-    meta = merge_meta(meta, arglists_meta(&fn_val, 0));
-    if private {
-        meta = merge_meta(meta, Some(private_meta()));
-    }
+    let name_meta = merge_meta(name_meta.clone(), private.then(private_meta));
+    let meta = definition_meta(name_meta, &fn_val, 0, docstring.as_deref(), attr_meta);
     if let Some(meta_val) = meta {
         var.get().set_meta(meta_val);
     }
@@ -1418,24 +1456,12 @@ fn prepend_macro_params(form: &Form) -> Form {
 fn eval_defmacro(args: &[Form], env: &mut Env) -> EvalResult {
     // The name may carry reader metadata, e.g. `(defmacro ^:private foo ...)`,
     // possibly stacked (`^:a ^:b foo`).
-    let mut current = args
+    let name_form = args
         .first()
-        .ok_or_else(|| EvalError::Runtime("defmacro requires a symbol at position 0".into()))?
-        .clone();
-    let mut name_meta: Option<Value> = None;
-    while let FormKind::Meta(meta_form, inner) = current.kind {
-        let meta_val = compile_meta_form(&meta_form, env)?;
-        name_meta = merge_meta(name_meta, Some(meta_val));
-        current = *inner;
-    }
-    let name = match &current.kind {
-        FormKind::Symbol(s) => s.clone(),
-        _ => {
-            return Err(EvalError::Runtime(
-                "defmacro requires a symbol at position 0".into(),
-            ));
-        }
-    };
+        .filter(|form| matches!(form.peel_meta().1.kind, FormKind::Symbol(_)))
+        .ok_or_else(|| EvalError::Runtime("defmacro requires a symbol at position 0".into()))?;
+    let (name, name_meta) = extract_def_name(name_form, env)?;
+    let _name_meta_root = name_meta.as_ref().map(crate::env::gc_roots::root_value);
 
     let mut rest_start = 1;
     let mut docstring: Option<String> = None;
@@ -1477,13 +1503,14 @@ fn eval_defmacro(args: &[Form], env: &mut Env) -> EvalResult {
     let var = env
         .globals
         .intern(&env.current_ns, Arc::from(name.as_str()), macro_val.clone());
-    let mut meta = merge_meta(name_meta, attr_meta);
-    if let Some(doc) = &docstring {
-        meta = merge_meta(meta, Some(doc_meta(doc)));
-    }
     // Skip the implicit &form/&env params when showing the macro's signature.
-    meta = merge_meta(meta, arglists_meta(&macro_val, 2));
-    if let Some(m) = meta {
+    if let Some(m) = definition_meta(
+        name_meta.clone(),
+        &macro_val,
+        2,
+        docstring.as_deref(),
+        attr_meta,
+    ) {
         var.get().set_meta(m);
     }
     Ok(Value::Var(var))
@@ -2677,7 +2704,8 @@ fn require_sym_meta(
             FormKind::Symbol(s) => Ok(Some((s.clone(), None))),
             // `^:a ^:b x` nests Meta forms; unwrap all, outer mark winning.
             FormKind::Meta(meta_form, inner) => {
-                let meta_val = compile_meta_form(meta_form, env)?;
+                let meta_val = eval_name_meta(meta_form, env)?;
+                let _meta_root = crate::env::gc_roots::root_value(&meta_val);
                 match peel(inner, env)? {
                     Some((name, inner_meta)) => {
                         Ok(Some((name, merge_meta(inner_meta, Some(meta_val)))))

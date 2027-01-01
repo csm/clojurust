@@ -871,7 +871,13 @@
   program can supply its own type under that name."
   [x] (instance? 'java.net.URI x))
 
-;; meta and vary-meta are native builtins (see builtins.rs)
+;; meta and with-meta are native builtins (see builtins.rs)
+
+(defn vary-meta
+  "Returns an object of the same type and value as obj, with
+  (apply f (meta obj) args) as its metadata."
+  [obj f & args]
+  (with-meta obj (apply f (meta obj) args)))
 
 (defn seqable?
   "Returns true if seq can be called on x."

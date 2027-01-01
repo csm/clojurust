@@ -214,6 +214,9 @@ tests/
   assoc_in_metadata.rs, empty_metadata.rs, into_metadata.rs, vec_metadata.rs,
   defonce_metadata.rs, defonce_metadata_properties.rs,
   core_557.rs                     — core semantics regression tests
+  var_metadata.rs                 — metadata on the name of a definition and
+                                     `vary-meta`, in the tree-walker and the IR
+                                     tier (own binary — forced eager lowering)
   auto_resolution_properties.rs   — tree-walker behavior
   gas_meter_ir.rs, versioned_ir.rs, partition_ir.rs, destructure_lowering.rs,
   osr_transfer.rs, region_phi_uaf.rs — tiered behavior
@@ -1003,7 +1006,12 @@ pub fn attach_meta(value: Value, annotation: Value) -> Value;
 
 `interp::special::compile_meta_form(meta: &Form, env: &mut Env) ->
 EvalResult<Value>` is the evaluated-position wrapper over
-`expand_meta_annotation`; `def` uses it for a `^meta` on the name.
+`expand_meta_annotation`.
+
+`eval_name_meta` in the same module evaluates a `^meta` on the name of a `def`,
+`defn`, `defmacro`, `defprotocol` and the like. It differs in one point: metadata
+that a macro put on the name is evaluated too, except `:tag`, because the JVM
+does so and `clojure.test.check/defspec` attaches its test that way.
 
 Metadata is *transparent* to type dispatch and to every `clojure.core`
 predicate: `type_tag_of` and `type_tag_matches` both unwrap (they must agree, or
@@ -1231,7 +1239,9 @@ resulting Var's metadata, merged with any reader/attr-map metadata via
 `merge_meta`.  `defn`/`defmacro` additionally derive `{:arglists (...)}` from
 the evaluated `CljxFn`'s parsed arities (`arglists_meta`, in `special.rs`);
 for `defmacro` the implicit `&form`/`&env` params are elided from the shown
-signature.  This is what `clojure.core/doc` and `doc-data` (in the `builtins`
+signature.  `definition_meta` merges the parts in the JVM's order: the attr-map
+wins over the docstring, both win over the derived `:arglists`, and all of them
+win over the metadata on the name.  This is what `clojure.core/doc` and `doc-data` (in the `builtins`
 module) read back, and what `cljrs-nrepl`'s `op_lookup` surfaces to editors.
 
 ### Recognising `:async`
@@ -1347,7 +1357,6 @@ implement sentinel operations without hitting the stub errors registered in
 | `eval_vswap_bang(args, env)` | `vswap!` — apply f to volatile value, store result |
 | `make_delay_from_fn(f, globals, ns)` | `make-delay` — wrap zero-arg fn in a `Delay` |
 | `eval_alter_var_root(args, env)` | `alter-var-root` — apply f to var root, store result |
-| `eval_vary_meta(args, env)` | `vary-meta` — apply f to obj metadata |
 | `eval_eval(args, env)` | `eval` — convert a form value back to a `Form` and evaluate it at top level of the current namespace (vars visible, caller's locals not) |
 | `eval_with_bindings_star(args, env)` | `with-bindings*` — push binding frame, call f |
 | `eval_send_to_agent(args, env)` | `send` / `send-off` — dispatch action to agent |
@@ -1971,7 +1980,6 @@ without going through the stubs:
 | `vswap!` | `dispatch_sentinel_by_name` → `eval_vswap_bang` |
 | `make-delay` | `dispatch_sentinel_by_name` → `make_delay_from_fn` |
 | `alter-var-root` | `dispatch_sentinel_by_name` → `eval_alter_var_root` |
-| `vary-meta` | `dispatch_sentinel_by_name` → `eval_vary_meta` |
 | `send` / `send-off` | `dispatch_sentinel_by_name` → `eval_send_to_agent` |
 | `with-out-str` (`KnownFn::WithOutStr`) | native: `push_output_capture` → apply body thunk → `pop_output_capture` (the clojure.core var is a nil stub and must never be called) |
 | `(.method target args…)` interop | `dispatch_sentinel_by_name` intercepts dot-prefixed `CallDirect` names → `interp::apply::dispatch_method` |
