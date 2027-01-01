@@ -124,7 +124,14 @@ replaces all occurrences and `replace-first` replaces only the first.
 
 ### clojure.set functions
 
+`set.rs` has the set algebra and `map-invert`; `clojure/set.cljrs` has the
+functions over relations. nil stands for the empty set. As in Clojure, a result
+is derived from one argument, whose type (hash or sorted) and metadata it keeps:
+the largest set for `union`, the smallest for `intersection`, the first for
+`difference`.
+
 `union`, `intersection`, `difference`, `subset?`, `superset?`,
+`project`, `rename-keys`, `rename`, `index`, `join`,
 `select`, `map-invert`
 
 ### clojure.math functions
