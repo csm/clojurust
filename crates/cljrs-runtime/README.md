@@ -187,6 +187,13 @@ tests/
                                      protocol method body; params shadow them
   deftype_types.rs                 — deftype: positional ctor, `.-field`, protocol
                                      impls, and mutable fields written with `set!`
+  syntax_quote_bare_symbols.rs     — syntax quote leaves `&`, interop (`.method`) and
+                                     class names with their package unqualified
+  local_shadows_core_macro.rs      — a local hides the core macro or special form of
+                                     its name; core macros and syntax-quoted code
+                                     never mean a local of the caller
+  assoc_conj_chain.rs              — a `let` chain of `assoc`/`conj` gives what the
+                                     calls as written give
   ns_part_resolution.rs            — one alias-resolution rule: an alias and
                                      a full namespace name agree for symbols,
                                      `var`, macros, syntax-quote, `binding`
@@ -1526,12 +1533,35 @@ namespace part resolves to `clojure.core`. The tree-walker, the capture scan and
 AOT's choice of forms to interpret at startup call it directly; the async
 evaluator, IR and AOT lowering get the plain name through macroexpansion.
 
-Macroexpansion looks the bare name of a special form up in `clojure.core` only,
-so a namespace that defines its own `let` macro does not capture the `let` that
-`core/let` or a core macro expands into. Such a macro is called through an
-alias (`gen/let`); its bare name means the special form in every tier. Only
-syntax quote resolves it (`` `let `` is `gen/let` in that namespace), so the
-macro can expand into itself.
+Macroexpansion looks the bare name of a special form up in `clojure.core` only.
+A macro called `let` that a namespace defines is called through an alias
+(`gen/let`); its bare name means the special form in every tier. Only syntax
+quote resolves it (`` `let `` is `gen/let` in that namespace), so the macro can
+expand into itself.
+
+### Locals hide macros
+
+`fn`, `let`, `loop`, `and`, `defn` and more are special forms here, and macros
+in Clojure. A local of that name hides them as it hides any macro, so
+`(let [{:keys [fn]} m] (fn 1))` calls the local. The special symbols of Clojure
+(`builtins::special::CLOJURE_SPECIAL_SYMBOLS`, such as `if` and `def`) are
+never hidden.
+
+- The tree-walker has the locals in the frames of the `Env`:
+  `eval::hidden_by_local(name, env)`.
+- Macroexpansion of a whole body runs before the locals exist. `macros::Locals`
+  follows the binding forms while it walks: `fn`, `defn`, `let`, `loop`,
+  `letfn`, `catch`, and destructuring through
+  `destructure::bind_names(pattern, names)`. `Locals::in_frames()` starts with
+  the frames of the `Env`.
+- The lowerer takes a bare `fn` for the special form, so expansion writes the
+  call of a local `fn` as `((do fn) …)`. `macros::hidden_callee(head)`
+  recognises that head for the async evaluator.
+
+Code that a macro writes must therefore not use a bare core name. The core
+macros quote `clojure.core/let` and so on. Syntax quote qualifies every name
+except Clojure's special symbols, interop and class names; it reads `@x` as `(clojure.core/deref x)` and `#'x` as `(var x)`,
+so that `x#` in them is a gensym too.
 
 ### Constructor syntax (`new`, `Name.`)
 
@@ -1541,14 +1571,15 @@ macro can expand into itself.
 (`builtins/new.rs`) builds the instance from them, so it does not go through the
 user-visible `->Name` var; a wrong field count is an `ArityError`.
 
-`interp::macros::rewrite_constructor(head, args, env, shadowed,
+`interp::macros::rewrite_constructor(head, args, env, locals,
 known_type_only)` is the single rewrite every tier uses: `(Name. args…)` →
 `(clojure.core/new Name args…)` unless `Name.` is a local or var, and a
 class-style `my.ns.Name` → `my.ns/Name`. `eval_call` and the async evaluator
 call it directly; IR and AOT reach it through macroexpansion (so the nREPL
 macroexpand ops show the `new` form too).
 `macroexpand_all_with_bound(form, env, bound)` is `macroexpand_all` for a
-function body whose params are not in `env`'s frames.
+function body: `bound` has the locals it starts with, and the frames of `env`,
+which are those of a caller, do not count.
 
 ---
 
@@ -1609,7 +1640,8 @@ pub mod lower {
 
     // Phase 10.7 — the two halves of lowering, split for background use:
     /// Macro-expand a body on the calling thread (macros need the interpreter).
-    /// `bound` names the arity's params and rest param.
+    /// `bound` has the function's name, its params and the names in their
+    /// destructuring patterns (`arity_locals`).
     pub fn macroexpand_body(body: &[Form], env: &mut Env, bound: &[Arc<str>]) -> Vec<Form>;
     /// Env-free lowering of an already-expanded body; callable off-thread.
     /// `arity_id: Some(id)` uses defn_registry::snapshot_externals (atomic

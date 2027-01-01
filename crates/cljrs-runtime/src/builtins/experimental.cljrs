@@ -9,4 +9,4 @@
 (defmacro future
   "Compatibility spelling of clojure.core/future."
   [& body]
-  (list 'clojure.core/future-call (list 'fn [] (cons 'do body))))
+  (list 'clojure.core/future-call (list 'clojure.core/fn [] (cons 'do body))))

@@ -217,6 +217,11 @@ async fn eval_async_inner(form: &Form, env: &mut Env) -> EvalResult {
         return eval_call_async(&forms[0], &forms[1..], &expanded, env).await;
     }
 
+    // `(fn (await x))` where `fn` is a local.
+    if let Some(callee) = cljrs_runtime::interp::macros::hidden_callee(&forms[0]) {
+        return eval_call_async(callee, &forms[1..], &expanded, env).await;
+    }
+
     // Non-symbol head (e.g. `((f) args)`): no yielding in Phase B.
     eval(&expanded, env)
 }
@@ -758,7 +763,7 @@ async fn eval_call_async(head: &Form, args: &[Form], whole: &Form, env: &mut Env
         head,
         args,
         env,
-        &Default::default(),
+        &cljrs_runtime::interp::macros::Locals::in_frames(),
         false,
     ) {
         let mut parts = vec![head.clone()];

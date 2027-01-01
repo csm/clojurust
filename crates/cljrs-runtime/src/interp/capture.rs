@@ -10,6 +10,7 @@ use std::sync::Arc;
 use cljrs_reader::{Form, form::FormKind};
 use cljrs_value::{CljxFnArity, Symbol, Value};
 
+use crate::builtins::special::CLOJURE_SPECIAL_SYMBOLS;
 use crate::env::env::Env;
 
 pub(super) fn capture_locals(
@@ -102,10 +103,17 @@ impl CaptureScan<'_> {
             return true;
         };
         let args = &parts[1..];
+        let head = head.as_symbol();
+        // A call of a local that is named like a special form.
+        if head.is_some_and(|s| {
+            super::eval::is_special_form(s)
+                && !CLOJURE_SPECIAL_SYMBOLS.contains(&s)
+                && (self.is_bound(s) || self.env.has_local(s))
+        }) {
+            return false;
+        }
         // `core/let` binds like `let`.
-        let head = head
-            .as_symbol()
-            .map(|s| super::macros::qualified_special_form(s, self.env).unwrap_or(s));
+        let head = head.map(|s| super::macros::qualified_special_form(s, self.env).unwrap_or(s));
         match head {
             Some("quote" | "var") => true,
             Some("fn" | "fn*") => self.function(args),

@@ -1325,6 +1325,11 @@ impl Env {
         None
     }
 
+    /// Whether a local frame binds `name`.
+    pub fn has_local(&self, name: &str) -> bool {
+        self.frames.iter().any(|f| f.lookup(name).is_some())
+    }
+
     /// Look up the Var object for `name` in the current namespace.
     pub fn lookup_var(&self, name: &str) -> Option<GcPtr<Var>> {
         self.globals.lookup_var_in_ns(&self.current_ns, name)

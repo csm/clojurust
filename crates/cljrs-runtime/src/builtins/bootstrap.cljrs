@@ -439,40 +439,40 @@
 (defmacro if-let
   "bindings => binding-form test. If test is logical true, evaluates then
   with binding-form bound to the value of test, otherwise else."
-  ([bindings then] (list 'if-let bindings then nil))
+  ([bindings then] (list 'clojure.core/if-let bindings then nil))
   ([bindings then else]
    (let [form (nth bindings 0)
          tst  (nth bindings 1)
          temp (gensym "if_let__")]
-     (list 'let (vector temp tst)
+     (list 'clojure.core/let (vector temp tst)
            (list 'if temp
-                 (list 'let (vector form temp) then)
+                 (list 'clojure.core/let (vector form temp) then)
                  else)))))
 
 (defmacro when-let
   "bindings => binding-form test. If test is logical true, evaluates body
   with binding-form bound to the value of test."
   [bindings & body]
-  (list 'if-let bindings (cons 'do body)))
+  (list 'clojure.core/if-let bindings (cons 'do body)))
 
 (defmacro if-some
   "bindings => binding-form test. If test is not nil, evaluates then with
   binding-form bound to the value of test, otherwise else."
-  ([bindings then] (list 'if-some bindings then nil))
+  ([bindings then] (list 'clojure.core/if-some bindings then nil))
   ([bindings then else]
    (let [form (nth bindings 0)
          tst  (nth bindings 1)
          temp (gensym "if_some__")]
-     (list 'let (vector temp tst)
-           (list 'if (list 'nil? temp)
+     (list 'clojure.core/let (vector temp tst)
+           (list 'if (list 'clojure.core/nil? temp)
                  else
-                 (list 'let (vector form temp) then))))))
+                 (list 'clojure.core/let (vector form temp) then))))))
 
 (defmacro when-some
   "bindings => binding-form test. When test is not nil, evaluates body with
   binding-form bound to the value of test."
   [bindings & body]
-  (list 'if-some bindings (cons 'do body)))
+  (list 'clojure.core/if-some bindings (cons 'do body)))
 
 (defmacro cond
   "Takes a set of test/expr pairs. Evaluates each test one at a time. If a
@@ -485,20 +485,20 @@
           (if (next clauses)
             (second clauses)
             (throw (ex-info "cond requires even number of clauses" {})))
-          (cons 'cond (next (next clauses))))))
+          (cons 'clojure.core/cond (next (next clauses))))))
 
 (defn- condp-clauses [pred expr clauses]
   (if (seq clauses)
     (if (next clauses)
       (if (= :>> (second clauses))
         (let [result (gensym)]
-          (list 'let (vector result (list pred (first clauses) expr))
+          (list 'clojure.core/let (vector result (list pred (first clauses) expr))
                 (list 'if result (list (nth clauses 2) result)
                       (condp-clauses pred expr (next (next (next clauses)))))))
         (list 'if (list pred (first clauses) expr)
               (second clauses) (condp-clauses pred expr (next (next clauses)))))
       (first clauses))
-    (list 'throw (list 'ex-info "condp: no matching clause" {}))))
+    (list 'throw (list 'clojure.core/ex-info "condp: no matching clause" {}))))
 
 (defmacro condp
   "Tests clauses using pred and expr, both evaluated once. A :>> clause
@@ -506,7 +506,7 @@
   and no default is supplied."
   [pred expr & clauses]
   (let [p (gensym) e (gensym)]
-    (list 'let (vector p pred e expr) (condp-clauses p e clauses))))
+    (list 'clojure.core/let (vector p pred e expr) (condp-clauses p e clauses))))
 
 (defmacro case
   "Takes an expression and a set of test-constant/result-expr clauses (test
@@ -534,20 +534,20 @@
                       (if (and (list? test-expr) (not (nil? (seq test-expr))))
                         (if (and (= 1 (count test-expr)) (list? (first test-expr)))
                           ;; ((inner-list)) — match the inner list literally
-                          (list 'if (list 'case= e (quote-const (first test-expr)))
+                          (list 'if (list 'clojure.core/case= e (quote-const (first test-expr)))
                                 then-expr
                                 (build rest-cs))
                           ;; (a b c) — match any of the alternatives
-                          (list 'if (cons 'or (map (fn [c] (list 'case= e (quote-const c))) test-expr))
+                          (list 'if (cons 'clojure.core/or (map (fn [c] (list 'clojure.core/case= e (quote-const c))) test-expr))
                                 then-expr
                                 (build rest-cs)))
-                        (list 'if (list 'case= e (quote-const test-expr))
+                        (list 'if (list 'clojure.core/case= e (quote-const test-expr))
                               then-expr
                               (build rest-cs))))
                     ;; odd trailing form = default expression
                     (first cs))
-                  (list 'throw (list 'new 'Exception (list 'str "No matching clause: " e)))))]
-    (list 'let (vector e expr)
+                  (list 'throw (list 'new 'Exception (list 'clojure.core/str "No matching clause: " e)))))]
+    (list 'clojure.core/let (vector e expr)
           (build clauses))))
 
 (defmacro ->
@@ -560,7 +560,7 @@
                     (with-meta (list* (first form) x (next form)) (meta form))
                     (list form x))]
      (if (seq more)
-       (list* '-> threaded more)
+       (list* 'clojure.core/-> threaded more)
        threaded))))
 
 (defmacro ->>
@@ -573,20 +573,20 @@
                     (with-meta (concat (list (first form)) (next form) (list x)) (meta form))
                     (list form x))]
      (if (seq more)
-       (list* '->> threaded more)
+       (list* 'clojure.core/->> threaded more)
        threaded))))
 
 (defmacro as->
   "Binds name to expr, then to each successive form's result."
   [expr name & forms]
-  (reduce (fn [acc form] (list 'let (vector name acc) form)) expr forms))
+  (reduce (fn [acc form] (list 'clojure.core/let (vector name acc) form)) expr forms))
 
 (defmacro doto
   "Evaluates x, then calls each of the forms with x as the first argument,
   presumably for side effects. Returns the evaluated x."
   [x & forms]
   (let [gx (gensym)]
-    (list 'let (vector gx x)
+    (list 'clojure.core/let (vector gx x)
           (cons 'do (map (fn [f]
                            (if (seq? f)
                              (cons (first f) (cons gx (rest f)))
@@ -599,10 +599,10 @@
   [bindings & body]
   (let [i (first bindings)
         n (second bindings)]
-    (list 'loop (vector i 0)
-          (list 'when (list '< i n)
+    (list 'clojure.core/loop (vector i 0)
+          (list 'clojure.core/when (list 'clojure.core/< i n)
                 (cons 'do body)
-                (list 'recur (list 'inc i))))))
+                (list 'recur (list 'clojure.core/inc i))))))
 
 (defmacro doseq
   "bindings => binding-form coll-expr [modifier binding-form coll-expr]*.
@@ -618,27 +618,27 @@
                   ;; :when — skip element but continue loop
                   (let [expr (second binds)]
                     (list 'do
-                          (list 'when expr (emit (next (next binds)) nil))
+                          (list 'clojure.core/when expr (emit (next (next binds)) nil))
                           recur-form))
 
                   (= :while tag)
                   ;; :while — stop loop entirely when false
                   (let [expr (second binds)]
-                    (list 'when expr (emit (next (next binds)) recur-form)))
+                    (list 'clojure.core/when expr (emit (next (next binds)) recur-form)))
 
                   (= :let tag)
                   (let [let-binds (second binds)]
-                    (list 'let let-binds (emit (next (next binds)) recur-form)))
+                    (list 'clojure.core/let let-binds (emit (next (next binds)) recur-form)))
 
                   :else
                   (let [x tag
                         coll (second binds)
                         rest-binds (next (next binds))
                         gs (gensym "s__")
-                        inner-loop (list 'loop (vector gs (list 'seq coll))
-                                         (list 'when gs
-                                               (list 'let (vector x (list 'first gs))
-                                                     (emit rest-binds (list 'recur (list 'next gs))))))]
+                        inner-loop (list 'clojure.core/loop (vector gs (list 'clojure.core/seq coll))
+                                         (list 'clojure.core/when gs
+                                               (list 'clojure.core/let (vector x (list 'clojure.core/first gs))
+                                                     (emit rest-binds (list 'recur (list 'clojure.core/next gs))))))]
                     (if recur-form
                       (list 'do inner-loop recur-form)
                       inner-loop))))
@@ -672,7 +672,7 @@
                 (let [tag (first binds)]
                   (cond
                     (= :let tag)
-                    (list 'let (second binds) (emit (next (next binds))))
+                    (list 'clojure.core/let (second binds) (emit (next (next binds))))
 
                     (= :when tag)
                     ;; Skip this element, keep iterating: nil concatenates away.
@@ -708,8 +708,8 @@
                           (list 'clojure.core/mapcat 'clojure.core/first
                                 (list 'clojure.core/take-while 'clojure.core/some?
                                       (list 'clojure.core/map
-                                            (list 'fn (vector x)
-                                                  (list 'let lets
+                                            (list 'clojure.core/fn (vector x)
+                                                  (list 'clojure.core/let lets
                                                         (list 'if (second more)
                                                               (vector (emit (next (next more))))
                                                               nil)))
@@ -717,7 +717,7 @@
 
                           (seq after)
                           (list 'clojure.core/mapcat
-                                (list 'fn (vector x) (emit after))
+                                (list 'clojure.core/fn (vector x) (emit after))
                                 coll)
 
                           :else
@@ -727,7 +727,7 @@
                           ;; gives up the pinned arity-2 map fast path in the
                           ;; IR interpreter and in codegen.
                           (list 'clojure.core/map
-                                (list 'fn (vector x) (cons 'do body))
+                                (list 'clojure.core/fn (vector x) (cons 'do body))
                                 coll))))))
                 (throw (ex-info
                         "for requires an even number of forms in the binding vector"
@@ -795,7 +795,7 @@
   seqable object that invokes the body only the first time seq is called,
   caching the result and returning it on all subsequent seq calls."
   [& body]
-  (list 'make-lazy-seq (list 'fn [] (cons 'do body))))
+  (list 'clojure.core/make-lazy-seq (list 'clojure.core/fn [] (cons 'do body))))
 
 (defn iterate
   "Returns a lazy sequence of x, (f x), (f (f x)), etc."
@@ -1071,8 +1071,8 @@
   ex-info with an optional message."
   [test & args]
   (let [msg (first args)]
-    (list 'when (list 'not test)
-          (list 'throw (list 'ex-info (or msg "assertion failed") {})))))
+    (list 'clojure.core/when (list 'clojure.core/not test)
+          (list 'throw (list 'clojure.core/ex-info (or msg "assertion failed") {})))))
 
 (defn frequencies
   "Returns a map from distinct items in coll to the number of times they
@@ -1315,7 +1315,7 @@
 ;; ── Phase 7: Concurrency primitives ──────────────────────────────────────────
 
 (defmacro delay [& body]
-  (list 'make-delay (list 'fn [] (cons 'do body))))
+  (list 'clojure.core/make-delay (list 'clojure.core/fn [] (cons 'do body))))
 
 (defn delay? [x] (= (type x) 'Delay))
 (defn promise? [x] (= (type x) 'Promise))
@@ -1366,8 +1366,8 @@
                       {:name (symbol (name mname))}))
       (list 'def bare
             (if default
-              (list 'multi-fn nsym dispatch (first default))
-              (list 'multi-fn nsym dispatch))))))
+              (list 'clojure.core/multi-fn nsym dispatch (first default))
+              (list 'clojure.core/multi-fn nsym dispatch))))))
 
 (defn defmethod-pin
   "The version pin on a `defmethod` target, or nil.
@@ -1419,8 +1419,8 @@
       ;; undefined. Letting the emitted symbol resolve is what keeps the alias,
       ;; refer and privacy rules in one place.
       :else
-      (list 'add-method mname dispatch-val
-            (cons 'fn (cons (symbol (name mname)) (cons params body)))))))
+      (list 'clojure.core/add-method mname dispatch-val
+            (cons 'clojure.core/fn (cons (symbol (name mname)) (cons params body)))))))
 
 ;; ── protocols: defprotocol as a macro over the protocol* primitive ───────────
 ;; `protocol*` mints the protocol object in the CURRENT namespace, and that is
@@ -1471,7 +1471,7 @@
                          (boolean (:extend-via-metadata opts))))]
             (map (fn [s]
                    (list 'def (symbol (:name s))
-                         (list 'protocol-fn bare (:name s))))
+                         (list 'clojure.core/protocol-fn bare (:name s))))
                  specs)
             [(list 'var bare)]))))
 
@@ -1503,7 +1503,7 @@
         names (distinct (map mname impls))]
     (zipmap (map keyword names)
             (map (fn [n]
-                   (cons 'fn (map rest (filter (fn [i] (= n (mname i))) impls))))
+                   (cons 'clojure.core/fn (map rest (filter (fn [i] (= n (mname i))) impls))))
                  names))))
 
 ;; The form naming type symbol `tsym` as a dispatch tag at run time. A record or
@@ -1531,14 +1531,14 @@
 (defmacro extend-type [tsym & specs]
   (cons 'do
         (map (fn [g]
-               (list 'extend (extend-tag-form tsym) (first g)
+               (list 'clojure.core/extend (extend-tag-form tsym) (first g)
                      (extend-impl-map (second g))))
              (extend-spec-groups specs))))
 
 (defmacro extend-protocol [psym & specs]
   (cons 'do
         (map (fn [g]
-               (list 'extend (extend-tag-form (first g)) psym
+               (list 'clojure.core/extend (extend-tag-form (first g)) psym
                      (extend-impl-map (second g))))
              (extend-spec-groups specs))))
 
@@ -1665,7 +1665,7 @@
 
 (defmacro prn-str
   [& body]
-  (list 'str (cons 'pr-str body) \newline))
+  (list 'clojure.core/str (cons 'clojure.core/pr-str body) \newline))
 
 ; (try
 ;   (do body)
@@ -1675,14 +1675,14 @@
   [precision & body]
   (if (and (= :rounding (first body))
            (symbol? (second body)))
-    (list 'do (list 'push-precision! precision (list 'quote (second body)))
+    (list 'do (list 'clojure.core/push-precision! precision (list 'quote (second body)))
           (list 'try
             (cons 'do (drop 2 body))
-            (list 'finally (list 'pop-precision!))))
-    (list 'do (list 'push-precision! precision)
+            (list 'finally (list 'clojure.core/pop-precision!))))
+    (list 'do (list 'clojure.core/push-precision! precision)
           (list 'try
             (cons 'do body)
-            (list 'finally (list 'pop-precision!))))))
+            (list 'finally (list 'clojure.core/pop-precision!))))))
 
 (defn simple-ident?
   "Returns true if x is a symbol or keyword without a namespace."
@@ -1734,15 +1734,15 @@
   [bindings & body]
   (let [x (first bindings)
         xs (second bindings)]
-    (list 'when-let [(first bindings) (list 'seq (second bindings))]
-      (list* 'let [(first bindings) (list 'first (first bindings))]
+    (list 'clojure.core/when-let [(first bindings) (list 'clojure.core/seq (second bindings))]
+      (list* 'clojure.core/let [(first bindings) (list 'clojure.core/first (first bindings))]
         body))))
 
 (defmacro bound-fn
   "Returns a function defined by the given fntail, which will preserve the
   current values of all thread-local bindings when called."
   [& fntail]
-  (list 'bound-fn* (cons 'fn fntail)))
+  (list 'clojure.core/bound-fn* (cons 'clojure.core/fn fntail)))
 
 (defmacro cond->
   "Takes an expression and a set of test/form pairs. Threads expr (via ->)
@@ -1750,9 +1750,9 @@
   logical true."
   [expr & clauses]
   (let [g (gensym)
-        steps (map (fn [[test step]] (list (quote if) test (list (quote ->) g step) g))
+        steps (map (fn [[test step]] (list (quote if) test (list (quote clojure.core/->) g step) g))
                    (partition 2 clauses))]
-    (list (quote let) (into [g expr] (interleave (repeat g) (butlast steps)))
+    (list (quote clojure.core/let) (into [g expr] (interleave (repeat g) (butlast steps)))
       (if (empty? steps) g (last steps)))))
 
 (defmacro cond->>
@@ -1761,9 +1761,9 @@
   logical true."
   [expr & clauses]
   (let [g (gensym)
-        steps (map (fn [[test step]] (list (quote if) test (list (quote ->>) g step) g))
+        steps (map (fn [[test step]] (list (quote if) test (list (quote clojure.core/->>) g step) g))
                    (partition 2 clauses))]
-    (list (quote let) (into [g expr] (interleave (repeat g) (butlast steps)))
+    (list (quote clojure.core/let) (into [g expr] (interleave (repeat g) (butlast steps)))
       (if (empty? steps)
         g
         (last steps)))))
@@ -1773,9 +1773,12 @@
   soon as a form returns nil."
   [expr & forms]
   (let [g (gensym)
-        steps (map (fn [step] (list (quote if) (list (quote nil?) g) nil (list (quote ->) g step)))
+        steps (map (fn [step]
+                     (list (quote if) (list (quote clojure.core/nil?) g)
+                       nil
+                       (list (quote clojure.core/->) g step)))
                    forms)]
-    (list (quote let) (into [g expr] (interleave (repeat g) (butlast steps)))
+    (list (quote clojure.core/let) (into [g expr] (interleave (repeat g) (butlast steps)))
       (if (empty? steps) g (last steps)))))
 
 (defmacro some->>
@@ -1783,9 +1786,12 @@
   soon as a form returns nil."
   [expr & forms]
   (let [g (gensym)
-        steps (map (fn [step] (list (quote if) (list (quote nil?) g) nil (list (quote ->>) g step)))
+        steps (map (fn [step]
+                     (list (quote if) (list (quote clojure.core/nil?) g)
+                       nil
+                       (list (quote clojure.core/->>) g step)))
                    forms)]
-    (list (quote let) (into [g expr] (interleave (repeat g) (butlast steps)))
+    (list (quote clojure.core/let) (into [g expr] (interleave (repeat g) (butlast steps)))
       (if (empty? steps) g (last steps)))))
 
 (defn re-seq
@@ -1993,7 +1999,7 @@
   `(deftype* ~(gensym "reify__") :reify ~@impls))
 
 (defmacro locking [x & body]
-  (list 'clojure.core/locking-call x (cons 'fn (cons [] body))))
+  (list 'clojure.core/locking-call x (cons 'clojure.core/fn (cons [] body))))
 
 
 ;; Argument evaluation stays on the isolate. Only typed native call bodies offload.
@@ -2010,12 +2016,12 @@
   Dereferencing parks the calling fiber. Use isolates for parallel execution.
   Cancellation discards the result without interrupting the body."
   [& body]
-  (list 'clojure.core/future-call (list 'fn [] (cons 'do body))))
+  (list 'clojure.core/future-call (list 'clojure.core/fn [] (cons 'do body))))
 
 (defmacro lazy-cat
   "Concatenates collections, evaluating each collection lazily."
   [& colls]
-  (cons 'concat (map (fn [coll] (list 'lazy-seq coll)) colls)))
+  (cons 'clojure.core/concat (map (fn [coll] (list 'clojure.core/lazy-seq coll)) colls)))
 
 (defn reductions
   "Returns the lazy intermediate results of reducing coll with f."
@@ -2035,7 +2041,7 @@
 (defmacro while
   "Evaluates body repeatedly while test is truthy, then returns nil."
   [test & body]
-  (list 'loop [] (list 'when test (cons 'do (concat body (list (list 'recur)))))))
+  (list 'clojure.core/loop [] (list 'clojure.core/when test (cons 'do (concat body (list (list 'recur)))))))
 
 (defn reset-vals!
   "Atomically sets a to new-value and returns [old new]."

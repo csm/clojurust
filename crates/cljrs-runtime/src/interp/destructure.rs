@@ -3,6 +3,7 @@
 use crate::builtins::builtins::{
     builtin_first, builtin_get, builtin_rest, builtin_seq, value_to_seq,
 };
+use crate::builtins::form::expand_reader_conds_cow;
 use cljrs_gc::GcPtr;
 use cljrs_reader::Form;
 use cljrs_reader::form::FormKind;
@@ -33,6 +34,44 @@ pub fn bind_pattern(pattern: &Form, val: Value, env: &mut Env) -> EvalResult<()>
             "unsupported binding pattern: {:?}",
             pattern.kind
         ))),
+    }
+}
+
+/// Add the names that [`bind_pattern`] binds for `pattern` to `names`.
+pub(crate) fn bind_names(pattern: &Form, names: &mut Vec<Arc<str>>) {
+    match &pattern.kind {
+        FormKind::Symbol(s) => names.push(Arc::from(s.as_str())),
+        FormKind::Vector(forms) => {
+            for form in expand_reader_conds_cow(forms).iter() {
+                bind_names(form, names);
+            }
+        }
+        FormKind::Map(entries) => {
+            for [target, source] in expand_reader_conds_cow(entries).as_chunks::<2>().0 {
+                let FormKind::Keyword(directive) = &target.kind else {
+                    bind_names(target, names);
+                    continue;
+                };
+                match (directive.as_str(), &source.kind) {
+                    ("or", _) => {}
+                    // `:keys [a :b c/d]`, and `:strs` and `:syms`.
+                    (_, FormKind::Vector(keys)) => {
+                        for key in keys {
+                            if let FormKind::Symbol(s)
+                            | FormKind::Keyword(s)
+                            | FormKind::AutoKeyword(s) = &key.kind
+                            {
+                                names.push(Symbol::parse(s).name);
+                            }
+                        }
+                    }
+                    // `:as m`
+                    _ => bind_names(source, names),
+                }
+            }
+        }
+        FormKind::Meta(_, inner) => bind_names(inner, names),
+        _ => {}
     }
 }
 

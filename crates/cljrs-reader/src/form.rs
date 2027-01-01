@@ -138,12 +138,13 @@ impl Form {
         }
     }
 
-    /// True when this form is a function form: a list headed by `fn` or `fn*`.
+    /// True when this form is a function form: a list headed by `fn`, `fn*` or
+    /// `clojure.core/fn`, which is how a syntax-quoted `fn` reads.
     pub fn is_fn_form(&self) -> bool {
         match &self.kind {
             FormKind::List(parts) => matches!(
                 parts.first().map(|f| &f.kind),
-                Some(FormKind::Symbol(s)) if s == "fn" || s == "fn*"
+                Some(FormKind::Symbol(s)) if matches!(s.as_str(), "fn" | "fn*" | "clojure.core/fn")
             ),
             _ => false,
         }

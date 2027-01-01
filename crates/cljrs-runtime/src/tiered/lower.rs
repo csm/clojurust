@@ -187,7 +187,13 @@ fn lower_arity_inner(
     // Temporarily set current_ns to the function's defining namespace so that
     // ::kw resolution in macroexpand_body uses the correct namespace.
     let prev_ns = std::mem::replace(&mut env.current_ns, ns.clone());
-    let bound: Vec<Arc<str>> = params.iter().chain(rest_param).cloned().collect();
+    let bound = arity_locals(
+        name,
+        params,
+        rest_param,
+        destructure_params,
+        destructure_rest,
+    );
     let expanded_body = macroexpand_body(body, env, &bound);
     // Auto-resolved identifiers are qualified here, the last boundary holding
     // an Env; the lowerer refuses any that survive. An unresolvable one is left
@@ -215,6 +221,24 @@ fn lower_arity_inner(
     )
 }
 
+/// The locals that the body of an arity starts with: the name of the function,
+/// its parameters, and the names in their destructuring patterns.
+pub(crate) fn arity_locals(
+    name: Option<&str>,
+    params: &[Arc<str>],
+    rest_param: Option<&Arc<str>>,
+    destructure_params: &[(usize, Form)],
+    destructure_rest: Option<&Form>,
+) -> Vec<Arc<str>> {
+    let mut names: Vec<Arc<str>> = name.map(Arc::from).into_iter().collect();
+    names.extend(params.iter().chain(rest_param).cloned());
+    let patterns = destructure_params.iter().map(|(_, pattern)| pattern);
+    for pattern in patterns.chain(destructure_rest) {
+        crate::interp::destructure::bind_names(pattern, &mut names);
+    }
+    names
+}
+
 /// Macro-expand a function body on the calling thread.
 ///
 /// Macros are user-defined Clojure functions, so expansion must run through
@@ -222,8 +246,7 @@ fn lower_arity_inner(
 /// cannot move to the background worker.  Forms that fail to expand are kept
 /// unexpanded (lowering will reject them if they matter).
 ///
-/// `bound` names the arity's parameters and captured locals, which are not in
-/// `env`'s frames.
+/// `bound` is what [`arity_locals`] gives; `env`'s frames do not hold it.
 pub fn macroexpand_body(body: &[Form], env: &mut Env, bound: &[Arc<str>]) -> Vec<Form> {
     // Guard against re-entrant lowering during macro expansion.
     use crate::tiered::apply::IR_LOWERING_ACTIVE;

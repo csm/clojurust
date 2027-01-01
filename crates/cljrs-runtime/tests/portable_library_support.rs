@@ -231,7 +231,7 @@ fn syntax_quote_names_the_macro_of_the_namespace() {
              (defn f [x] (g/let [a x b a] [a b]))
              (pr-str [(f 1) (gen/template) `let])"
         ),
-        "[[[:own 1] [:own [:own 1]]] (def gen/let fn) let]",
+        "[[[:own 1] [:own [:own 1]]] (def gen/let clojure.core/fn) clojure.core/let]",
     );
 }
 
